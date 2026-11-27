@@ -376,14 +376,14 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 
 | 对象 | 源码事实 | 判决 |
 |---|---|---|
-| magpie（`yetone/magpie`，MIT © 2026 yetone） | Go 单二进制本地网关，7269 个 go 文件；`internal/gateway/ir.go` 定义统一 IR：`Part` 的 Kind 有 text/image/file/tool_call/tool_result/thinking/search/advice，`Event` 带 Usage、Stop、RequestID、SafeguardResults 等；网关目录 1897 个 go 文件（1490 个测试）；监听 127.0.0.1:3425，说 OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini 四协议并互转；`README.md:113` 承诺原子改写 agent 配置并保留注释、顺序、格式；支持约 190 个 agent 条目；`README.md:79` 读取本机已登录订阅凭据，可用 `MAGPIE_NO_ACCOUNTS...` 关闭 | 对接，不内嵌。其 IR 思想与 heartflow `AgentEvent` 同类但覆盖更广；heartflow 已有三协议与事件面，抄它等于重做一遍 |
+| magpie（`yetone/magpie`，MIT © 2026 yetone） | Go 单二进制本地网关，7269 个 go 文件；`internal/gateway/ir.go` 定义统一 IR：`Part` 的 Kind 有 text/image/file/tool_call/tool_result/thinking/search/advice，`Event` 带 Usage、Stop、RequestID、SafeguardResults 等；网关目录 1897 个 go 文件（1490 个测试）；监听 127.0.0.1:3425，说 OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini 四协议并互转；`README.md:113` 承诺原子改写 agent 配置并保留注释、顺序、格式，实现是 `internal/edit/file.go` 的 WriteAtomic（tempfile + fsync + rename + 多文件回滚），按格式选库：go-toml/v2、tidwall/jsonc、`third_party/yaml.v3` fork；内置 agent 注册表在 `internal/agent/agents.go:326` 的 onMachineAll（94 个构造器调用），README 的支持清单更长（含插件与 profile 派生）；`README.md:79` 读取本机已登录订阅凭据，可用 `MAGPIE_NO_ACCOUNTS...` 关闭 | 对接，不内嵌。其 IR 思想与 heartflow `AgentEvent` 同类但覆盖更广；heartflow 已有三协议与事件面，抄它等于重做一遍 |
 | CC Switch（`farion1231/cc-switch`，MIT，v4.0.44） | Tauri 2 + React 18 + Vite 7，`src-tauri/src/app_config.rs` 的 AppType 有 18 个变体（README 仍写 Twelve Tools，已过时）；每应用一个 config 与 live/project 投影；`mode/operation.rs` 先内存算全部新内容再 stage 临时文件、写 pending 意图、rename 前重读比对 hash；`live/engine.rs` 首写前留字节备份并加每应用写锁；保真按格式分层：toml_edit 保 TOML 注释，json-five 保 JSONC，dotenv 逐行改，普通 JSON 走 serde_json(preserve_order) 且首次写入会规范化空白；常驻 axum 代理在 `proxy/`（约 100 个 rs 文件）做协议转换、熔断与故障转移；7 家官方 OAuth 账号管理 | 借鉴投影模型与原子写，不引入桌面壳与代理栈。核心成本集中在 mode/proxy/services 三目录，与 heartflow 的终端形态冲突 |
 
 采纳（借鉴思想，不复制代码）。
 
 1. 关键字段投影。CC Switch 的 `live/project/claude.rs` 文件头写明：供应商行只投影到关键字段，其余键（插件、hooks、用户设置）归用户与客户端。heartflow 的 `provider::persist_selection`（`crates/provider/src/load.rs:636-703`）已经是同一思想：toml_edit 布局保留写入，只改 name 与 model，跨 provider 切换额外移除五个传输绑定键。后续任何配置写入都沿这条纪律，不整体重写用户文件。
 2. 格式感知的保真承诺。CC Switch 按 TOML / JSONC / dotenv / 普通 JSON 分别承诺不同保真级别，而不是笼统说"保留注释"。heartflow 的配置面全是 TOML，继续用 toml_edit；若将来读写 JSON，要明确区分是否可保注释。
-3. 原子多文件写入与意图日志。CC Switch 的 pending 意图加前滚、首写备份、hash 复验是一套可裁剪的机制。heartflow 当前会话快照已用 temp+rename；`apply_patch` 已做事务式全量校验。若将来有跨文件配置写入，按这个顺序补：先算全部新内容，再 stage，再提交。
+3. 原子多文件写入与意图日志。magpie 的 WriteAtomic 是 tempfile 加 fsync 加 rename 加多文件回滚；CC Switch 的 pending 意图加前滚、首写备份、hash 复验是一套可裁剪的机制。heartflow 当前会话快照已用 temp+rename；`apply_patch` 已做事务式全量校验。若将来有跨文件配置写入，按这个顺序补：先算全部新内容，再 stage，再提交。
 4. 注册表单一事实源与编译期完备性。CC Switch 用 Rust 侧 `AppType::spec()` 的 shallow match 保证新增应用漏写即编译失败，前端用 `satisfies Record<AppId,...>` 镜像并做 golden 对拍。heartflow 若扩展协议枚举或 provider 注册表，沿用同一纪律。
 
 采纳（对接路径，零代码或轻代码）。
@@ -400,7 +400,7 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 明确不做。
 
 1. 不做常驻本地网关与守护进程。heartflow 当前零 daemon；引入 magpie 的 1897 个网关源文件或 CC Switch 的 100 个代理源文件会把维护面扩大一个数量级，并违背"最少隐藏行为"。
-2. 不做多 agent 配置扫描。两个工具的核心价值是管理别的 CLI；heartflow 只管理自己。扫描本机 190 个 agent 或 18 个应用的注册表对本仓无用。
+2. 不做多 agent 配置扫描。两个工具的核心价值是管理别的 CLI；heartflow 只管理自己。扫描本机 94 个内置 agent（或 CC Switch 的 18 个应用）注册表对本仓无用。
 3. 不复制协议转换 IR。magpie 的 `internal/gateway/ir.go` 是可借鉴的设计，但 heartflow 的 `AgentEvent` 已承担同类角色，且 cassette 回放依赖其 serde 保真。再造一套 IR 会造成双重事件面，违反 §10.1。
 4. 不做订阅账号池与 OAuth 托管。这是产品面而非 agent 机制；heartflow 只从环境变量或配置读取凭据，不替用户管理账号。
 5. 不做 GUI 桌面壳。见 §23。
