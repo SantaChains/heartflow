@@ -8,6 +8,8 @@ Rust 实现的终端 AI agent，二进制命令 hf。在 REPL 中通过流式输
 
 本文件是导航层。命令的语义、参数细节和设计判据见下方文档地图指向的对应页面。
 
+![show it!](image/README/show.png)
+
 ## 从这里开始
 
 五条安装通道。Windows amd64 便携包与 crates.io 包随每次发布产出。
