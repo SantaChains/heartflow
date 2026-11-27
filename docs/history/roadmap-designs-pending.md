@@ -363,3 +363,114 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 
 **来源（2026-11-27 核实）**：mise [github backend](https://mise.jdx.dev/dev-tools/backends/github)、[registry](https://mise.jdx.dev/registry)；cargo-binstall [SUPPORT.md](https://github.com/cargo-bins/cargo-binstall/blob/main/SUPPORT.md)；aqua [registry style guide](https://aquaproj.github.io/docs/develop-registry/registry-style-guide/)；WinGet [manifest](https://learn.microsoft.com/en-us/windows/package-manager/package/manifest)。
 
+
+### 22. 外部 agent 桥梁与接口统一：magpie / CC Switch 适配判决（2026-11-28 批次，源码研读定案，未落地）
+
+用户命题：调研是否给 heartflow 添加类似 magpie 或 CC Switch 的适配，使其作为桥梁或协议，统一各类 agent 工具接口或做工具适配；即使 heartflow 本体不用它们的传输，也保留适配的可能性。允许克隆与充分网络检索。
+
+总判决：不内嵌网关、不内嵌配置切换器、不做多 agent 扫描。heartflow 保持"被驱动的 agent"定位，通过三条既有接缝与这类工具对接：配置层（外部工具改 hf 的配置）、传输层（hf 把 base_url 指向外部网关）、事件层（ACP 与 JSONL 暴露事件面）。"保留适配"的含义是把这三条接缝维持为稳定公开接口，而不是把外部项目搬进仓库。
+
+判决与既有决策的关系。本条不翻案 §20（ACP 定案）、§10.1（归一化事件面）、`agents.dev.md` 的 maki 行（网关与遥测是产品面非机制）。三条已定：heartflow 不做编排器；provider 抽象保持干净、事件面单一；工具面走 MCP。本条只是把"外部桥梁"这一具体命题按同一边界裁决，并给出可执行的对接路径。
+
+对象核实（2026-11-28，浅克隆源码 + 官方文档，第三方博客仅作现状佐证）。
+
+| 对象 | 源码事实 | 判决 |
+|---|---|---|
+| magpie（`yetone/magpie`，MIT © 2026 yetone） | Go 单二进制本地网关，7269 个 go 文件；`internal/gateway/ir.go` 定义统一 IR：`Part` 的 Kind 有 text/image/file/tool_call/tool_result/thinking/search/advice，`Event` 带 Usage、Stop、RequestID、SafeguardResults 等；网关目录 1897 个 go 文件（1490 个测试）；监听 127.0.0.1:3425，说 OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini 四协议并互转；`README.md:113` 承诺原子改写 agent 配置并保留注释、顺序、格式；支持约 190 个 agent 条目；`README.md:79` 读取本机已登录订阅凭据，可用 `MAGPIE_NO_ACCOUNTS...` 关闭 | 对接，不内嵌。其 IR 思想与 heartflow `AgentEvent` 同类但覆盖更广；heartflow 已有三协议与事件面，抄它等于重做一遍 |
+| CC Switch（`farion1231/cc-switch`，MIT，v4.0.44） | Tauri 2 + React 18 + Vite 7，`src-tauri/src/app_config.rs` 的 AppType 有 18 个变体（README 仍写 Twelve Tools，已过时）；每应用一个 config 与 live/project 投影；`mode/operation.rs` 先内存算全部新内容再 stage 临时文件、写 pending 意图、rename 前重读比对 hash；`live/engine.rs` 首写前留字节备份并加每应用写锁；保真按格式分层：toml_edit 保 TOML 注释，json-five 保 JSONC，dotenv 逐行改，普通 JSON 走 serde_json(preserve_order) 且首次写入会规范化空白；常驻 axum 代理在 `proxy/`（约 100 个 rs 文件）做协议转换、熔断与故障转移；7 家官方 OAuth 账号管理 | 借鉴投影模型与原子写，不引入桌面壳与代理栈。核心成本集中在 mode/proxy/services 三目录，与 heartflow 的终端形态冲突 |
+
+采纳（借鉴思想，不复制代码）。
+
+1. 关键字段投影。CC Switch 的 `live/project/claude.rs` 文件头写明：供应商行只投影到关键字段，其余键（插件、hooks、用户设置）归用户与客户端。heartflow 的 `provider::persist_selection`（`crates/provider/src/load.rs:636-703`）已经是同一思想：toml_edit 布局保留写入，只改 name 与 model，跨 provider 切换额外移除五个传输绑定键。后续任何配置写入都沿这条纪律，不整体重写用户文件。
+2. 格式感知的保真承诺。CC Switch 按 TOML / JSONC / dotenv / 普通 JSON 分别承诺不同保真级别，而不是笼统说"保留注释"。heartflow 的配置面全是 TOML，继续用 toml_edit；若将来读写 JSON，要明确区分是否可保注释。
+3. 原子多文件写入与意图日志。CC Switch 的 pending 意图加前滚、首写备份、hash 复验是一套可裁剪的机制。heartflow 当前会话快照已用 temp+rename；`apply_patch` 已做事务式全量校验。若将来有跨文件配置写入，按这个顺序补：先算全部新内容，再 stage，再提交。
+4. 注册表单一事实源与编译期完备性。CC Switch 用 Rust 侧 `AppType::spec()` 的 shallow match 保证新增应用漏写即编译失败，前端用 `satisfies Record<AppId,...>` 镜像并做 golden 对拍。heartflow 若扩展协议枚举或 provider 注册表，沿用同一纪律。
+
+采纳（对接路径，零代码或轻代码）。
+
+1. 传输对接：magpie 用 `ANTHROPIC_BASE_URL`、`OPENAI_BASE_URL`、`GOOGLE_GEMINI_BASE_URL` 指向 127.0.0.1:3425。heartflow 已支持 `{NAME}_BASE_URL` 重定向族与 `[proxy]` 链，把 `DEEPSEEK_BASE_URL` 或自定义 provider 的 base_url 指向该地址即可走 magpie 的故障转移与订阅池，不需要改代码。这是一条可选外部通道，不是默认依赖。
+2. 配置对接：两个工具都通过改写配置文件工作。heartflow 的配置面是 `~/.heartflow/config.toml` 与 `provider.toml`，`ConfigWatcher`（`crates/cli/src/config.rs:287-343`）每回合边界按 mtime 探测五面外部写入并热重载。外部工具改这些文件后，hf 在下一回合自动生效。这是一条已存在、无需新增的接缝。
+3. 事件对接：§20 的 ACP v1 适配与 JSONL 结构化输出是 heartflow 被编排面驱动的标准接缝。`AgentEvent`（`crates/runtime/src/conversation.rs:68`）是 serde 可序列化的单一事件面，覆盖文本、思考、工具调用、工具结果、用量、回合结束；ACP 的 `session/update` 是其超集。JSONL 先暴露现有事件，ACP 再做协议映射，两者共用一套映射。
+
+改造（可选，需用户裁决后排期）。
+
+1. Gemini 协议。magpie 说四协议，heartflow 的 `ProviderProtocol`（`crates/provider/src/config.rs:24-29`）只有 Anthropic、OpenAi、OpenAiResponses 三种。若确需接 Gemini 官方端点，加一个协议枚举值与对应 SSE 解析即可，不引入网关。价值取决于是否有真实需求，当前不排期。
+2. 供应商预设结构。magpie 与 CC Switch 都有"预设 + 稳定 ID + 官方种子"的数据结构。heartflow 的 `provider.toml` 目录已有种子层与自记层（`crates/provider/src/load.rs`），结构等价，无需改。
+
+明确不做。
+
+1. 不做常驻本地网关与守护进程。heartflow 当前零 daemon；引入 magpie 的 1897 个网关源文件或 CC Switch 的 100 个代理源文件会把维护面扩大一个数量级，并违背"最少隐藏行为"。
+2. 不做多 agent 配置扫描。两个工具的核心价值是管理别的 CLI；heartflow 只管理自己。扫描本机 190 个 agent 或 18 个应用的注册表对本仓无用。
+3. 不复制协议转换 IR。magpie 的 `internal/gateway/ir.go` 是可借鉴的设计，但 heartflow 的 `AgentEvent` 已承担同类角色，且 cassette 回放依赖其 serde 保真。再造一套 IR 会造成双重事件面，违反 §10.1。
+4. 不做订阅账号池与 OAuth 托管。这是产品面而非 agent 机制；heartflow 只从环境变量或配置读取凭据，不替用户管理账号。
+5. 不做 GUI 桌面壳。见 §23。
+
+验收条件（若将对接路径固化为功能）。
+
+- 配置对接：外部工具改写 `~/.heartflow/config.toml` 的 provider 字段后，REPL 下一回合边界热重载生效，且不丢失会话与权限模式。
+- 传输对接：把 base_url 指向 magpie 网关后，三协议各自完成一次流式回合，工具调用与思考块不丢；断开网关后恢复直连不残留配置。
+- 事件对接：`hf prompt --jsonl` 每行可解析；ACP 模式下新建会话、流式文本、工具卡、权限批准与拒绝、cancel 全通（与 §20 共用验收）。
+- 明确不测订阅池与官方账号登录，因为不在范围内。
+
+回退与迁移。三条对接路径都是 additive：环境变量与 base_url 是配置值，ConfigWatcher 是既有行为，ACP 与 JSONL 是新命令。任何一条不生效都能单独关闭，不影响核心 REPL 与 provider 直连。无可迁移数据。
+
+来源（2026-11-28 核实）。magpie README.md:79/81/94-101/113 与 `internal/gateway/ir.go`、go.mod；CC Switch `src-tauri/src/app_config.rs`、`live/project/claude.rs`、`mode/operation.rs`、`live/engine.rs`、`proxy/server.rs`、`README.md:254`；ACP 官网 overview；heartflow `crates/provider/src/config.rs:24-29`、`crates/provider/src/load.rs:636-703`、`crates/cli/src/config.rs:287-343`、`crates/runtime/src/conversation.rs:68`。本地浅克隆在 `/tmp/hf-research/{magpie,cc-switch}`，不入库。
+
+### 23. GPUI GUI 封装 hf 工具的取舍（2026-11-28 批次，网络调研定案，未落地）
+
+用户命题：未来项目要不要让 heartflow 配合一个 GPUI 封装的 GUI，作为使用 hf 工具的界面。需给出合理设计取舍。
+
+总判决：可以做，但必须是独立项目，不是 heartflow .workspace 里的一个 crate。接缝走 §20 已定的 ACP 客户端协议（条件未成熟时先用 `--jsonl`），GUI 通过子进程驱动 `hf`，不链接 heartflow 内部 crate、不共享内部类型。前置条件是 §20 P1 ACP v1 适配落地；在此之前只做原型验证，不进本仓路线执行面。
+
+为什么是独立项目。
+
+1. 依赖方向。heartflow 的分层是 api → provider → runtime → cli，cli 只做装配与交互。把 GPUI 引入 workspace 会让核心 crate 背上 GPU 渲染管线、平台后端（Metal / Vulkan / DirectX / WebAssembly）与窗口系统依赖，破坏"runtime 不感知传输与界面"的边界。
+2. 版本节奏。crates.io 的 gpui 是 0.2.2（2024 edition，Apache-2.0，约一年前发布），官网明确写着 "for the near future, GPUI is tied to Zed"，贡献需在 Zed 仓库进行并与之同步。Zed 工作区内部的 `crates/gpui` 与发布版可能已分叉。把这套节奏绑进 hf 的发布链，会让一个 CLI 工具的 MSRV 与构建时间被 GUI 框架牵动。
+3. 既有形态。heartflow 已有 ratatui TUI，渲染、输入视口、键位与主题都在 cli crate 内。再叠一套 GPU 渲染等于维护两套界面语义，且两者的焦点、滚动、IME 行为不一致。
+4. 可替换性。独立 GUI 走 ACP 后，Zed、JetBrains、T3 Code、Orca 等任何 ACP 客户端都能驱动同一个 hf。为一个 GUI 定制接口会丢掉这个收益。
+
+架构设计（候选，未实施）。
+
+    GUI 进程（独立仓）  --ACP stdio-->  hf 子进程（hf acp）
+                       --ACP session/update-->  文本、思考、工具卡、plan、权限请求
+                       --session/request_permission-->  GUI 审批弹窗
+                       --MCP server 列表注入-->  hf 既有 MCP 客户端
+
+- GUI 只负责呈现与审批，不实现 agent 循环、工具执行、权限策略与会话持久化。这些都留在 hf。
+- 权限模型沿用 ACP 的 `session/request_permission`：gated 工具（bash/write/edit/apply_patch）发请求给 GUI 裁决，REPL 弹窗不复用，也不默认 full。这条与 §20 的映射一致。
+- 会话管理用 ACP 的 `session/new` 与 `session/load`，底层接 heartflow 既有的 JSON 快照与 `<id>.jsonl` 追加段，不另造会话格式。
+- 配置与密钥不进 GUI。provider 选择、模型切换、环境变量仍由 hf 的 config.toml 与目录负责；GUI 如需展示，走 ACP 的 config options（v2）或只读查询，不直接读写 hf 配置文件。
+- 工具面沿用 MCP。heartflow 已是 MCP 客户端；GUI 若要提供宿主侧工具（例如读取未保存的编辑缓冲），按 ACP 的 fs/terminal 回调或 subprocess MCP server 暴露，不扩 heartflow 原生工具集。
+
+采纳（可以做的部分）。
+
+1. 原型验证。在 §20 P1 完成后，写一个最小 ACP 客户端（新建会话、发提示、收流式文本、批准一次写操作），证明 hf 能被 GUI 驱动。这一步不需要 GPUI，用任意 ACP 客户端即可。
+2. 独立仓库的 GUI 外壳。若原型成立，另起仓库做 GPUI 应用，依赖 `gpui` 与 ACP 客户端 SDK，运行时 spawn `hf acp`。仓库内只放界面代码与集成测试。
+3. 复用 design 资产。本机 `gitmine/heartflow-ui-optimization.design` 存有配色与版式（`colors_and_type.css`、pages/、validation-report.json），可作为 GUI 视觉基线，避免重新设计。
+
+不采纳（明确不做）。
+
+1. 不把 GPUI 加进 heartflow 的 Cargo workspace 或任何 crate 的依赖。
+2. 不让 GUI 链接 `runtime`、`cli` 的 Rust 类型。跨进程只走 ACP JSON-RPC 与 JSONL。
+3. 不做内嵌式 GUI（同一进程里跑 agent 循环与渲染）。ACP 的模型是 agent 作为子进程，编辑器是能力宿主；跟随这个模型可保留崩溃隔离与权限边界。
+4. 不在本仓实现 GUI 专用的工具集或会话格式。
+5. 不复制 Zed 的 UI 组件代码。Zed 的 `crates/ui` 依赖其整套 workspace，不可直接搬用。
+
+前置条件与风险。
+
+- 前置：§20 P1 ACP v1 适配落地并通过官方 Test Compatibility Kit。未落地时 GUI 只能靠屏幕抓取或私有协议，两者都不稳定。
+- 风险一：gpui 版本号与 API 漂移。缓解 = GUI 独立仓、依赖锁定、与 hf 发布解耦。
+- 风险二：ACP v2 Preview 的能力（`usage_update`、subagent child sessions、`session/resume` 回放、elicitation）尚未稳定。GUI 首版只依赖 v1 基线方法，v2 等转稳定后再评估。
+- 风险三：本机 `gitmine` 目录下未见 ferrous 仓库或其他 GPUI 骨架可复用。GUI 需从零起，或由用户确认既有 ferrous 的位置后再决定复用。这条是事实记录，不是假设。
+- 风险四：Windows 平台的字体、IME 与 GPU 后端。heartflow 主要用户在 Windows；GPUI 的 Windows 后端成熟度需在原型阶段实测，不能只按 macOS 体验推断。
+
+验收条件（若启动 GUI 项目）。
+
+- ACP 兼容：GUI 通过 ACP 新建会话、流式显示文本与工具卡、批准与拒绝写操作、cancel、重载会话全部通过。
+- 进程隔离：GUI 崩溃不影响 hf 会话；hf 退出后 GUI 显示明确状态而不是挂起。
+- 配置边界：GUI 不直接写 `~/.heartflow/` 下任何文件；密钥不出现在 GUI 日志或进程参数里。
+- 平台：Windows 与 macOS 各跑一次完整回合，含中文输入与 CJK 宽度验证。
+
+回退与迁移。GUI 是独立项目，回退不影响 heartflow。若 ACP 适配失败，可临时用 `hf prompt --jsonl` 做只读展示型 GUI，但不得绕过权限请求直接执行工具。无数据迁移。
+
+来源（2026-11-28 核实）。crates.io gpui 0.2.2 页面（发布日期、2024 edition、Apache-2.0、仓库链接）；gpui.rs 官网（"GPUI is tied to Zed" 声明、平台文档入口）；ACP 官网 protocol/v1/overview（基线方法、可选方法、`session/update` 覆盖内容、绝对路径与 1-based 行号约束）；§20 归档节的既有判决；heartflow 分层边界见根 AGENTS.md。本机 `gitmine` 目录枚举未发现 ferrous 仓库。
