@@ -1,3 +1,5 @@
+<!-- llms-desc: hf 命令行用法：全局 flag、子命令（chat/prompt/search/system-prompt/config/doctor/init/models）、stdin 管道与退出码。 -->
+
 # CLI 用法
 
 ```text

@@ -2,13 +2,13 @@
 
 本文件登记 heartflow 已观察到的**缺陷与体验问题**。按用户指令（2026-10-22）建立的登记纪律：条目登记时一律先**只登记、不修复**（状态「登记未修复」）；修复须先真机复现并核实根因，再回填根因与 commit（状态「已修复」）。每个条目含：现象、环境·复现、影响、根因核实（登记时为「疑点·待查位置」假设，修复时回填实证）、登记日期、状态。
 
-新增条目请沿用 `KI-` 编号并追加到文末；修复后把状态改为「已修复（commit <sha>）」并从清单移除或留痕。
+新增条目请沿用 `KI-` 编号并追加到文末；修复后把状态改为「已修复（commit `<sha>`）」并从清单移除或留痕。
 
 ---
 
 ## KI-001 · Alt+Enter 在 pwsh 下触发全屏、无法进行多行续行
 
-- **现象**：在交互式命令（实际执行 PowerShell，见 `error.md` 记录：`bash` 工具在 Windows 上跑的是 PowerShell）中输入多行命令时，按 **Alt+Enter** 不会像在普通终端里那样把光标移到下一行继续输入（续行），而是触发**全屏**表现（程序进入/切换全屏），换行意图落空。
+- **现象**：在交互式命令（`bash` 工具在 Windows 上跑的是 PowerShell）中输入多行命令时，按 **Alt+Enter** 不会像在普通终端里那样把光标移到下一行继续输入（续行），而是触发**全屏**表现（程序进入/切换全屏），换行意图落空。
 - **环境·复现**：Windows + heartflow TUI（crossterm 原始模式 + 备用屏幕 `EnterAlternateScreen`）。在 TUI 内启动交互式/长运行命令（如 `bash` 工具跑 PowerShell）后，于输入态按 Alt+Enter。
 - **影响**：无法在 TUI 内输入多行草稿；Alt+Enter 被「吃掉」或上抛到全屏语义，破坏正常编辑流。
 - **根因核实（2026-10-23，代码实证）**：
@@ -61,7 +61,7 @@
 - **现象**：在 TUI（`hf chat` 的多 section 界面）会话中创建的 `interval`/`once` 定时任务到期后不派发；同一 schedule 在 REPL 会话中正常触发。
 - **环境·复现**：TUI 模式下（另开 REPL）`/schedule add` 一条 30s interval 任务，回到 TUI 空闲等待——到期任务不产生 job，`/schedule show`（REPL 侧）显示历史停在创建时刻。
 - **影响**：定时自动化在 TUI 会话内形同虚设；长时间挂着的 TUI 会话（长任务的常见形态）错过全部到期工作。
-- **根因（2026-11-27 代码实证）**：`drain_due_schedules`（`crates/cli/src/main.rs:1325`）只有两个调用点——REPL 输入循环顶部（`main.rs:1029`）与 `/schedule run-due`（`slash.rs:1494`）。TUI 的 `drive_loop`（`crates/cli/src/tui/stream.rs`）没有任何 drain 调用，也没有周期性 tick 唤醒——空闲 TUI 循环阻塞在 `select!` 的输入臂上，`ScheduleStore::run_due` 永远不被问。此外 `drain_due_schedules` 依赖 REPL 循环持有的 `ScheduleStore`/`JobRegistry`/links/`ProviderSelection` 四件套，TUI 路径未装配这些值，接线属事件循环签名级改动。
+- **根因（2026-11-27 代码实证）**：`drain_due_schedules`（`crates/cli/src/main.rs:1338`）只有两个调用点——REPL 输入循环顶部（`main.rs:1029`）与 `/schedule run-due`（`slash.rs:1494`）。TUI 的 `drive_loop`（`crates/cli/src/tui/stream.rs`）没有任何 drain 调用，也没有周期性 tick 唤醒——空闲 TUI 循环阻塞在 `select!` 的输入臂上，`ScheduleStore::run_due` 永远不被问。此外 `drain_due_schedules` 依赖 REPL 循环持有的 `ScheduleStore`/`JobRegistry`/links/`ProviderSelection` 四件套，TUI 路径未装配这些值，接线属事件循环签名级改动。
 - **修复方向（待做）**：① TUI 启动路径装配 ScheduleStore/JobRegistry/links/selection 并传入 `drive_loop`；② select 增加周期 tick 臂（~30s，`std::future::pending` 同型守卫），tick 内 `reconcile_schedule_links` + `drain_due_schedules`；③ 到期触发的 transcript 行路由到对应 section。**铁律**：TUI 派发改动须真机冒烟——本条与 §16 的 TUI autopilot S2 改动同批陪测。
 - **登记日期**：2026-11-27
 - **状态**：登记未修复（workaround：定时任务在 REPL 会话中创建/等待，或周期性切回 REPL 跑 `/schedule run-due`）
@@ -81,6 +81,17 @@
 - **修复方向（待做）**：① 流式缝修复——settled 块不经 `trim_end`（新增 untrimmed 渲染入口或按参数区分），仅 `MessageStop` 的 live tail 保留 trim；语义即恢复整文档一次渲染的块分隔。② 标题文本样式——加粗 ± `theme.heading()` 色，ANSI 与 ratatui 两投影一次同改（沿 741 行注释约定），同步更新 `heading attributes` 与 ratatui 镜像测试。③ 回归测试：按块逐次渲染拼接 == 整文档渲染（缝等价性断言）。
 - **登记日期**：2026-11-27
 - **状态**：登记未修复
+
+---
+
+## KI-007 · /mode spec 与 loop 的权限策略被降级为 workspace-write
+
+- **现象**：`/mode spec` 与 `/mode loop` 在文档与 `/mode` 帮助中列为有效权限档，但实际下发的 `PermissionPolicy` 是 `workspace-write` 的策略（`write_file`/`edit_file`/`apply_patch`/`bash` 走 Prompt gate），不是 spec 的「仅可写 `.heartflow/specs/`」硬门禁或 loop 的 full 策略。
+- **环境·复现**：阅读 `crates/cli/src/permissions.rs:58-67` 可见 `permission_policy_for_mode_in` 的第一道归一化 match 只列 `read-only | workspace-write | full | auto | plan` 五个值；`spec`（:103）与 `loop`（:120）的 `base` 分支在其后，归一化阶段被 `other` 分支替换为 `"workspace-write"` 并打印 unknown 警告，两分支永不可达。所有 `/mode`/`/spec` 路径都经 `set_runtime_mode_policy`（`permissions.rs:152`）走此函数。
+- **影响**：spec 模式的写约束靠 `SpecPrompter`（`permissions.rs:372`，对每次 PermissionRequest 一律 Deny）在回合层兜住——因此 `/spec <GOAL>` 引导流程仍正确阻止实现文件写入；但直接用 `/mode spec` 进入后无 `SpecPrompter`，写门禁失效。loop 模式靠 autopilot 自主续跑，权限实际是 workspace-write 而非文档承诺的 full，网络工具会走 Prompt gate。
+- **根因核实（2026-11-27，代码实证）**：归一化 match 与 base match 的取值集合不一致，是遗漏而非刻意。策略白名单应扩到七值（含 auto）或把 spec/loop 从归一化中放行。
+- **登记日期**：2026-11-27
+- **状态**：登记未修复（本批只做文档审计与同步，不动代码；按项目纪律修复须真机复现后单独提交）
 
 ---
 

@@ -29,8 +29,20 @@ idx="$OUT_DIR/llms.txt"
 emit_item() { # file
   local f="$SRC_DIR/$1" title desc
   title="$(grep -m1 -E '^# ' "$f" | sed -E 's/^# +//')"; [ -n "$title" ] || title="${1%.md}"
-  # 描述取 H1 之后首个正文行(跳过围栏代码块/引用/列表/表格),不做字节截断以免切断多字节字符
-  desc="$(awk '!seen&&/^# /{seen=1;next} seen{if(/^```/){f=!f;next} if(f)next; if(NF&&$0!~/^([`>|*-]|#{1,6} )/){print;exit}}' "$f")"
+  # 描述优先级:① 页面顶部的 <!-- llms-desc: ... --> 显式注释(精确,推荐给摘要
+  # 不宜从正文猜的页面);② H1 之后首个 blockquote 行(规范 v2 的摘要位);
+  # ③ 首个正文行。跳过围栏代码块/列表/表格,不做字节截断以免切断多字节字符。
+  desc="$(sed -n 's/^<!-- llms-desc: \(.*\) -->$/\1/p' "$f" | head -1)"
+  if [ -z "$desc" ]; then
+    desc="$(awk '
+      !seen && /^# / {seen=1; next}
+      seen && /^```/ {f=!f; next}
+      seen && f {next}
+      seen && /^> / && !q {q=1; sub(/^> +/, ""); print; exit}
+      seen && NF && $0!~/^([`>|*-]|#{1,6} )/ && !plain {plain=$0}
+      END {if (!q && plain) print plain}
+    ' "$f")"
+  fi
   if [ -n "$desc" ]; then printf -- '- [%s](%s/%s): %s\n' "$title" "$RAW_BASE" "$1" "$desc"
   else printf -- '- [%s](%s/%s)\n' "$title" "$RAW_BASE" "$1"; fi
 }

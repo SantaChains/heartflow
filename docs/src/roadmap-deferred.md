@@ -1,6 +1,8 @@
 # 路线图存档：先不做与研究借鉴
 
 > 本文件收纳**当前不执行**的内容：外部项目调研与借鉴判决（B 组全部）、「明确不做」清单、次级评估项。主文件 [roadmap.md](roadmap.md) 只保留活动面。任何条目升级为活动时，移回主文件并在状态总览登记。
+>
+> 状态标注约定（2026-11-27）：节标题保留原始批次描述；若该节已有部分落地，在标题末尾追加「状态：」后缀，正文原样保留作为判据来源。已知部分落地：§8（job 超时/空转看门狗已落地，ToolStuckSec 待做）、§10.8（`/bootstrap` 已落地）。完整落地状态以主文件状态总览为准。
 
 ## B. 外部调研与借鉴（只记录不执行）
 
@@ -120,7 +122,7 @@
 **明确不做/不可用**：引擎代码、kernel 库（FlashMLA/DeepGEMM/DeepEP/TileKernels/DeepSelect）、MoE EP/EPLB、PD 分离部署、KVCache 存储与负载均衡（官方明示未开源）——全部是服务端 GPU 栈，heartflow 不涉足。heartflow 与 DeepInfer 生态的真实交集只有两个：**deepseek-recipe 的协议/tokenizer 面**，以及「客户端如何对齐官方 API 行为」这一命题。
 
 
-### 8. bash job 监控 / job 超时 / 挂起检测（2026-10-21 网络调研批次）
+### 8. bash job 监控 / job 超时 / 挂起检测（2026-10-21 网络调研批次；状态：核心已落地，仅 ToolStuckSec 待做）
 
 **调研来源**：`codexmon`（tigercosmos/codexmon，Go 写的 codex CLI 监工：三层超时 + 健康分档）、IdleWatchdog 参考实现（gunbark.dev 两篇 deep-dive）、counterpoint agent（mozart-orchestration `COUNTERPOINT.md`，外部 CLI 防挂纪律）、`agentic-process-monitor` skill（sentinel+heartbeat+子代理轮询）、timetobuildbob「The Session Wasn't Idle — It Was Waiting」（子代理感知的会话看门狗）、Claude Code BashTool 内部机制拆解（CSDN oe1019/159826055：超时自动后台化/进度回调/大输出落盘）。队列与引导的官方语义对照（Qoder docs / ACP steering）已并入 §1 落地状态。
 
@@ -253,7 +255,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 
 **版权纪律**：Microsoft 代码 MIT——本条目仅取设计判据，无代码移植，无 NOTICE 义务；将来移植任何片段须按 AGENTS 追加 NOTICE。
 
-- **模型自举 ✅ 已落地（2026-10-24，`/bootstrap <provider> [model] [--reorganize]`，REPL；2026-10-24 晚补强）**：一条命令完成「换 provider/token → 热重载 → 记忆随行」。**积木已在**：`/model` 切换（自记 provider.toml）、ConfigWatcher 回合边界重建 runtime（新 base_url/api_key 生效）、MEMORY.md 模型无关自动随行。**三缺口全部补齐（2026-10-24 真机验证）**：① 编排命令 `/bootstrap <provider> [model] [--token <key>] [--reorganize]`——三段预检（resolve/可达性/runtime build）全过才切换；② `--reorganize` 由新模型在会话内重写 MEMORY.md（.bak 备份+原子写+transcript 可审计）；③ REPL 斜杠命令天然回合间隙执行（在飞处置不适用，TUI 无斜杠面为诚实边界）。**2026-10-24 晚补强（用户反馈：非 OpenAI 协议未验证就切换）**：可达性预检从「仅 OpenAI 协议、其余 build-time only」升级为**三协议全覆盖**（openai/openai-responses 同用 `/v1/models`，anthropic 走 `GET /v1/models` 带 x-api-key/anthropic-version/auth_token 头——`AnthropicClient::list_models` 新增）；探测失败 abort 不切换（真机验证：坏 token 401 → aborted，活动配置原封不动）。**点名纪律**：点名模型永不更改（仅对照端点清单验证并警告），智能选择（flash 档自动选/首模型兑底）仅作用于未点名时；probe 收敛为 `probe_models` 共享函数（`/bootstrap` 与 `hf models` 同一验证面，`hf models` 的 openai-only 限制同步放开）。**发现缓存**：bootstrap 探测后把端点自身模型清单+context 回写目录（persist_discovered），种子清单过时失效时的自动兑底；失败提示引导显式点名模型 id（透传不变）。**种子刷新（2026-10 网络核实）**：deepseek-flash（V4.1-Flash-1017，1M，官方现行 id；旧断言「deepseek-flash 不存在」已过时并修正）+ deepseek-v4-pro（1M）+ v4-flash（legacy 兼容受理）；Kimi K3.1-Pro/-highspeed（1M）；GLM-5.3/-flash/-flashx（1M，2026-08 上线）+ 5.2（1M）+ 5（200K）；Qwen3.8-max/-flash + 3.7-plus。余额查询仍为 DeepSeek base_url 限定（supports_balance 门）。`--token <key>` 支持内联凭据。**待后续**：web_search 自动查网填参（会话内模型已可用 web_search 查最新清单，工具面已就绪）。
+- **模型自举 ✅ 已落地（2026-10-24，`/bootstrap <provider> [model] [--reorganize]`，REPL；2026-10-24 晚补强；状态：已落地，保留作判据来源）**：一条命令完成「换 provider/token → 热重载 → 记忆随行」。**积木已在**：`/model` 切换（自记 provider.toml）、ConfigWatcher 回合边界重建 runtime（新 base_url/api_key 生效）、MEMORY.md 模型无关自动随行。**三缺口全部补齐（2026-10-24 真机验证）**：① 编排命令 `/bootstrap <provider> [model] [--token <key>] [--reorganize]`——三段预检（resolve/可达性/runtime build）全过才切换；② `--reorganize` 由新模型在会话内重写 MEMORY.md（.bak 备份+原子写+transcript 可审计）；③ REPL 斜杠命令天然回合间隙执行（在飞处置不适用，TUI 无斜杠面为诚实边界）。**2026-10-24 晚补强（用户反馈：非 OpenAI 协议未验证就切换）**：可达性预检从「仅 OpenAI 协议、其余 build-time only」升级为**三协议全覆盖**（openai/openai-responses 同用 `/v1/models`，anthropic 走 `GET /v1/models` 带 x-api-key/anthropic-version/auth_token 头——`AnthropicClient::list_models` 新增）；探测失败 abort 不切换（真机验证：坏 token 401 → aborted，活动配置原封不动）。**点名纪律**：点名模型永不更改（仅对照端点清单验证并警告），智能选择（flash 档自动选/首模型兑底）仅作用于未点名时；probe 收敛为 `probe_models` 共享函数（`/bootstrap` 与 `hf models` 同一验证面，`hf models` 的 openai-only 限制同步放开）。**发现缓存**：bootstrap 探测后把端点自身模型清单+context 回写目录（persist_discovered），种子清单过时失效时的自动兑底；失败提示引导显式点名模型 id（透传不变）。**种子刷新（2026-10 网络核实）**：deepseek-flash（V4.1-Flash-1017，1M，官方现行 id；旧断言「deepseek-flash 不存在」已过时并修正）+ deepseek-v4-pro（1M）+ v4-flash（legacy 兼容受理）；Kimi K3.1-Pro/-highspeed（1M）；GLM-5.3/-flash/-flashx（1M，2026-08 上线）+ 5.2（1M）+ 5（200K）；Qwen3.8-max/-flash + 3.7-plus。余额查询仍为 DeepSeek base_url 限定（supports_balance 门）。`--token <key>` 支持内联凭据。**待后续**：web_search 自动查网填参（会话内模型已可用 web_search 查最新清单，工具面已就绪）。
 #### 10.9 CLI agent 全景架构研读（2026-10-24 网络研究，只记录不执行）
 
 2026 CLI agent 全景（Claude Code/Codex CLI/Gemini CLI/opencode/Aider 等）的架构创新点，按对 heartflow 的价值分级：
@@ -269,7 +271,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 
 ### 11. windows-rs 家族对齐与增强（2026-11-21 评估，只记录不执行）
 
-**触发**：工具链切 `stable`（1.100）后 windows-registry 0.5→0.100 落地（读 WinINET，`crates/proxy/src/system.rs:30`，API 未变零适配）。借此对 windows-rs 家族做一轮全景对齐评估。
+**触发**：工具链切 `stable` 通道（当时为 1.100，MSRV 仍为 1.95）后 windows-registry 0.5→0.100 落地（读 WinINET，`crates/proxy/src/system.rs:30`，API 未变零适配）。借此对 windows-rs 家族做一轮全景对齐评估。
 
 **现状事实（代码实证）**：
 - 直接依赖仅 windows-registry 0.100（proxy 读侧）。windows-sys 三份均为**传递依赖**：0.59 ← fd-lock 4（`crates/runtime/src/filelock.rs:133` 文件锁）、0.61 ← anstyle/dirs-sys/clap 树、0.52 target-gated（需 `--target all` 才可见）；仓内**零直接引用**（旧记录「windows-sys 已在依赖树」指的这批）。

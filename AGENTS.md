@@ -5,7 +5,7 @@
 ## 定位与硬约束
 
 - crate 名 `heartflow`，二进制 `hf`，edition 2021，MSRV 1.95（2026-11 起下限来自 windows-registry 0.100 与 std `Atomic::try_update`，声明在根 `Cargo.toml` 的 `[workspace.package] rust-version`），工具链由 `rust-toolchain.toml` 指向 `stable` 跟随最新（2026-11 起不再钉版本号）+ rustfmt/clippy。
-- 身份不变量：`FRONTIER_MODEL_NAME = "heartflow"`（`crates/runtime/src/prompt.rs:39`）。系统提示词禁止模型冒充其他厂商身份，改提示词时保留该约束。
+- 身份不变量：`FRONTIER_MODEL_NAME = "heartflow"`（`crates/runtime/src/prompt.rs:18`）。系统提示词禁止模型冒充其他厂商身份，改提示词时保留该约束。
 - 版本号唯一维护点：根 `Cargo.toml` 的 `[workspace.package]`；各 crate 一律 `version.workspace = true`。
 - 分层边界不可破：`api`（传输，仅 reqwest/serde/tokio）→ `provider`（协议桥接）→ `runtime`（会话循环，不感知传输细节）；`cli` 只做装配与交互。`runtime` 不得引用具体协议类型。
 
@@ -50,13 +50,13 @@ CI 有三条链：`release.yml`（发版）、`docs.yml`（文档站，`docs/**`
 
 全局：`--provider NAME`、`--model MODEL`、`--version`（`-v`，`-V` 为可见短别名；内建版本 flag 已禁用）、`--resume[=PATH]`（`require_equals`，裸形式进选择器）、`--run CMD`（`requires = "resume"`）、`-c`/`--config PATH`（最高优先级文件层，见「配置键」节末尾的优先级说明）。
 
-子命令：`chat`、`prompt [TEXT...] [-q|--quiet] [--json]`、`search <QUERY...> [--limit N=20] [--json]`、`system-prompt [--cwd PATH] [--date YYYY-MM-DD]`、`config export [SURFACE=config|theme|keymap|settings|provider] [--output FILE]` / `config import FILE`、`doctor [--fix] [--ai]`、`init [--force]`、`models [--provider] [--model] [--balance]`。
+子命令：`chat`、`prompt [TEXT...] [-q|--quiet] [--json]`、`search <QUERY...> [--limit N=20] [--json]`、`system-prompt [--cwd PATH] [--date YYYY-MM-DD]`、`config export [SURFACE=config|theme|keymap|settings|provider] [--output FILE]` / `config import FILE`、`doctor [--fix] [--ai]`、`init [--force]`、`models [--balance]`（`--provider`/`--model` 是全局 flag，须置于子命令之前，如 `hf --provider deepseek models`）。
 
 交互契约：无参数或 `hf chat` 进 REPL（唯一可弹确认的模式）；子命令永不阻塞等人。退出码 0 成功 / 1 运行时与 provider 错误 / 2 用法错误。
 
 ### 权限策略（`crates/cli/src/permissions.rs:21` `default_permission_mode`、`:44` `permission_policy_for_mode`）
 
-默认模式：`HEARTFLOW_PERMISSION_MODE` 优先；未设时交互式 `workspace-write`、非交互 `full`。`/mode` 认 `read-only`/`workspace-write`/`full`（`auto` 归一为 `full`）；环境变量另外接受 `plan`，其硬门禁只允许写 `.heartflow/plans/*.md`。`read-only` 与 `plan` 两档把 `McpToolset::read_only_tool_names` 并入 Allow，使远程只读 MCP 可用。
+默认模式：`HEARTFLOW_PERMISSION_MODE` 优先；未设时交互式 `workspace-write`、非交互 `full`。`/mode` 认六值：`read-only`/`workspace-write`/`full`（`auto` 归一为 `full`）/`plan`/`spec`/`loop`。`plan` 硬门禁只允许写 `.heartflow/plans/*.md`；`spec` 经 `SpecPrompter` 只允许写 `.heartflow/specs/` 下的 Markdown（研究先行、不实现）；`loop` = full + autopilot 自主续跑。`read-only`/`plan`/`spec` 三档把 `McpToolset::read_only_tool_names` 并入 Allow，使远程只读 MCP 可用。注意 `permission_policy_for_mode_in`（`permissions.rs:58`）的白名单只覆盖前五个字符串，`spec`/`loop` 传入会回落到 `workspace-write` 策略；两档的实际约束分别由 `SpecPrompter` 与 autopilot 在回合层实现（已登记 KI-007）。
 
 ### REPL（`crates/cli/src/main.rs` 的 REPL 循环；slash 分发在 `crates/cli/src/slash.rs`）
 

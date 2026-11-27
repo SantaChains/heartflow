@@ -35,7 +35,7 @@ Rust 实现的终端 AI agent。二进制命令 `hf`，在 REPL 中通过流式�
 
 ## 安装
 
-Windows amd64 便携包与 crates.io 包随每次发布自动产出,四条安装通道:
+Windows amd64 便携包与 crates.io 包随每次发布自动产出,五条安装通道:
 
 **scoop(Windows,推荐,带自动更新)**
 
@@ -43,6 +43,14 @@ Windows amd64 便携包与 crates.io 包随每次发布自动产出,四条安装
 scoop bucket add heartflow https://github.com/SantaChains/heartflow
 scoop install heartflow
 ```
+
+**mise(Windows,GitHub Release 后端)**
+
+```powershell
+mise use -g github:SantaChains/heartflow
+```
+
+mise 自动选中 `heartflow-<版本>-win-amd64.zip`,按 Release 校验和与构建溯源验证,命令名仍是 `hf`;锁版本用 `mise use -g github:SantaChains/heartflow@1.6.1`。其他平台暂无预编译包。
 
 **cargo([crates.io](https://crates.io/crates/heartflow))**
 
@@ -275,12 +283,14 @@ AGENTS.md / CLAUDE.md    仓库指令（项目上下文，逐级向上聚合）
 
 ## 环境变量
 
+完整清单（31 项）见文档站《环境变量》页 `docs/src/env-vars.md`。下表只列最常用的入口：
+
 | 变量                                                          | 作用                                                                                                                                                                                                       |
 |---------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL | 环境型 provider 的密钥与基址                                                                                                                                                                               |
 | DEEPSEEK_API_KEY                                              | 内置 deepseek provider 密钥                                                                                                                                                                                |
 | HEARTFLOW_LOG                                                 | 日志级别门，默认 warn，输出至 stderr                                                                                                                                                                       |
-| HEARTFLOW_PERMISSION_MODE                                     | read-only / workspace-write（交互式默认）/ full（非交互默认），另接受 plan 与 auto（=full）；REPL 内 /mode 热切换                                                                                          |
+| HEARTFLOW_PERMISSION_MODE                                     | 六值：read-only / workspace-write（交互式默认）/ full（非交互默认）/ plan / spec / loop；auto = full。REPL 内 /mode 热切换；完整列表与语义见《环境变量》页                                                        |
 | HEARTFLOW_SHELL                                               | 覆盖 bash 工具的 shell 程序                                                                                                                                                                                |
 | HEARTFLOW_PROXY / HEARTFLOW_PROXY_MODE / HEARTFLOW_NO_PROXY   | 传输代理：代理地址（如 http://127.0.0.1:7890）/ 模式（direct、global、auto）/ 绕过列表；未设时回退到系统代理（Windows 注册表）或直连，详见《配置说明》传输代理一节 |
 | HEARTFLOW_AUTO_COMPACT_TOKENS                                 | 模型上下文窗口 tokens；设后即启用回合内 `>50%` 预压缩（越过半窗 summarize-then-compact），未设则回退到 `config.toml` 的 `[provider] context_window`，两者皆无则关闭。用 `hf --provider NAME models` 查窗口 |

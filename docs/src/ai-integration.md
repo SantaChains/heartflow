@@ -21,6 +21,29 @@
 
 改文档后重跑 `bash scripts/gen-llms.sh` 刷新根目录两份文件（注意本机 PATH 上的 `bash` 若不是 GNU bash，脚本会因缺 `mapfile` 而失败，用 Git 的 bash）。Pages 工作流跑的是 `bash scripts/gen-llms.sh docs/book docs/src`，另生成一份到站根。Cursor `#Docs` 与各家 MCP 摄取器直接添加 `https://raw.githubusercontent.com/SantaChains/heartflow/main/llms.txt`（或 `<site>/llms.txt`）即可。mdBook 另有 `mdbook-llms-txt` 后端可作原生替代，当前用零依赖脚本自足。
 
+页面若需精确控制 `llms.txt` 里的摘要，在 H1 前加一行 `<!-- llms-desc: ... -->`；脚本优先取它，否则回落 H1 后首个 blockquote 或正文首句。
+
+### 文档分层与归档（2026-11-27）
+
+`docs/` 分三层，边界是「AI 一次性读入什么」：
+
+1. `docs/src/`：mdBook 源，唯一进入 `llms-full.txt` 的内容。只放活动文档——用户手册、架构、状态总览、已知问题。
+2. `docs/history/`：归档——研究素材、未落地设计定案、已完成的执行序列、历史调研稿。**入库但不进 mdBook、不进 llms-full**（档案不喂给 AI 一次性读入，需要时按文件名定向取用）。拆分时用 `git mv` 或按行段逐字搬运，不删内容；每份归档头部注明源文档与拆出日期。
+3. `docs/book/`：构建产物，已 gitignore。
+
+`llms.txt` 是导航层（H1 + 摘要 + 文件列表），`llms-full.txt` 是拼接层，二者都是生成物，**不手工编辑**——改 `docs/src` 后重跑脚本。这一分层对应 llms.txt 规范 v2 的意图：给 AI 一份策划过的入口，而不是整站镜像。
+
+### 关于向量化（2026-11-27 调研结论：暂不做自建向量库）
+
+调研了 llms.txt 规范（llmstxt.org v2）、ADR 追加式归档（architecture-decision-record）、RAG 适用边界（多源工程实践）后的判决：
+
+- **规模不支撑**：本仓文档约 40 个文件、正文数千行，`llms-full.txt` 一次读入即可覆盖；向量索引的构建/重建/漂移维护成本大于收益。
+- **结构优于相似度**：代码与配置文档靠精确标识符、文件路径、命令名检索；grep/结构化导航（`rg`、`hf search` 的 FTS5 trigram）比语义相似度更准、更可审计。这是结构化环境的通例。
+- **已有外部向量通道**：Context7（下文）与 DeepWiki 已对外提供向量/RAG 检索，它们消费 `docs/src`，无需本仓自建索引。
+- **复核阈值**：若文档量级增长到「经常需要选片而非偶尔全读」，或实测关键词检索在真实问题集上命中率低于 90%，再考虑引入向量；届时先用 BM25 + 词干/同义词映射等无基础设施方案补差，最后才上 embedding。
+
+路线图 §18/§19 已定「不做向量/embedding 记忆，FTS5 先行够用」，与本结论一致。
+
 ## Context7
 
 Context7 把仓库文档解析→抽取代码片段→向量索引，供 AI 助手实时检索。**要求仓库含 md/mdx/txt/rst 格式的实际文档**——这正是 `docs/src/` 提供的。两步：

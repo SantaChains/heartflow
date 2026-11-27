@@ -46,11 +46,13 @@ switch with: /model NAME
 
 `provider` 是目录键（未命中目录则 `custom`，env-anthropic 路径为 `anthropic (env)`），`protocol` 是真实协议（`anthropic` | `openai` | `openai-responses`）。`key from` 是凭据来源（§12 P-A 身份可见）：环境变量名或 `inline [provider] api_key`——只报来源与变量名，**永不打印值**；端点与凭据「各来自哪一层」一眼可辨（config 层端点配 builtin 层 key 环境变量的 401 交叉事故由此直接可见）。`known models` 来自 provider/模型目录（`~/.heartflow/provider.toml` + 内置种子）；`hf models` 自举发现与 `/model NAME` 切换都会把模型回写进目录，下一回合即可补全。切换同时持久化：`/model NAME` 与 `/provider NAME [MODEL]` 成功后把 `name`/`model` 写回用户层 `~/.heartflow/config.toml` 的 `[provider]`（toml_edit 注释保留式，只动这两键，其余表与注释字节不变；项目层 config.toml 带 `[provider]` 覆盖时打印提示），下次启动仍在切换后的 provider/模型上。传输失败时看这里的 `protocol`/`base_url` 就能确认真正在用哪个协议，不会被 "anthropic" 之类字样误导。
 
-补全不止命令名：在 `/model `、`/mode `、`/open ` 后敲空格，会按命令弹出参数候选表格——分别是当前 provider 的目录模型（附上下文窗口与来源）、权限三档、近期会话序号。↑/↓ 选择，Tab 或 Enter 只补全当前参数位（不整行重置），Esc 取消高亮；候选多时表格随高亮滚动。
+补全不止命令名：在 `/model `、`/mode `、`/open ` 后敲空格，会按命令弹出参数候选表格——分别是当前 provider 的目录模型（附上下文窗口与来源）、权限六值（`/mode`）、近期会话序号。↑/↓ 选择，Tab 或 Enter 只补全当前参数位（不整行重置），Esc 取消高亮；候选多时表格随高亮滚动。
 
 ## 权限模式
 
-`read-only` / `workspace-write` / `full` 三档，工具级覆盖，REPL 内 `/mode` 热切换（`auto` 归一为 `full`；`HEARTFLOW_PERMISSION_MODE` 另接受 `plan`）。`/plan` 规划模式是硬门禁：仅可写 `.heartflow/plans/*.md`，其余写/bash 一律拒绝；审批后进入 Hermes 任务环逐任务在新鲜上下文执行，收尾把复盘写入 `.heartflow/reflections/`。`read-only` 与 `plan` 两档自动放行标注为只读的 MCP 工具。
+`/mode` 认六值：`read-only` / `workspace-write` / `full`（`auto` 归一为 `full`）三档基础权限，工具级覆盖、REPL 内热切换；另三档是工作模式——`plan` 硬门禁仅可写 `.heartflow/plans/*.md`，审批后进入 Hermes 任务环逐任务在新鲜上下文执行，收尾把复盘写入 `.heartflow/reflections/`；`spec` 经 `SpecPrompter` 仅允许写 `.heartflow/specs/` 下的 Markdown（研究先行、不实现）；`loop` = full + autopilot 自主续跑。`read-only`/`plan`/`spec` 三档自动放行标注为只读的 MCP 工具。
+
+`HEARTFLOW_PERMISSION_MODE` 接受同样的六值。注意 `permission_policy_for_mode_in` 的策略白名单只覆盖 `read-only`/`workspace-write`/`full`/`auto`/`plan`，`spec`/`loop` 传入会回落到 workspace-write 策略；两档的实际约束分别由 `SpecPrompter` 与 autopilot 在回合层实现（已知问题 KI-007）。
 
 ## 检查点（shadow-git 快照）
 
@@ -87,7 +89,7 @@ switch with: /model NAME
 - 槽位：并发默认 3（`HEARTFLOW_JOB_SLOTS`），积压上限 20（`HEARTFLOW_JOB_MAX_PENDING`），满则拒绝而非静默堆积；工人不能再派工人（深度=1，结构性护栏）；
 - 墙钟超时：单个 running job 默认 30 分钟（`HEARTFLOW_JOB_TIMEOUT_SECS` 覆盖，`0` 关闭）——到期协作式停止，终态附注明示「wall-clock timeout … NOT finished」；计时从排队进入运行开始，排队等待不计费；首个终态裁决获胜，超时裁决不会被稍后 unwind 的工人结果覆写。
 
-**刻意不做**（诚实边界）：Steer 注入在飞回合（前置 = 在飞回合可被事件循环够到，路线图 P-D）、对话回滚、工人侧 spawn 面、`partial`/`paused` 状态（需回合预算）。
+**诚实边界**：对话回滚、工人侧 spawn 面、`partial`/`paused` 状态（需回合预算）暂不做。Steer 注入在飞回合已落地：键位 `steer_submit`（默认 Ctrl+S，见配置文档 `[keymap]`），把当前输入送入运行中的回合；前置条件「在飞回合可被事件循环够到」由 §11.2 P-D 满足。
 
 ## mission 账本（§1/§4 P-A，监工的耐久任务单元）
 

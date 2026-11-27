@@ -20,7 +20,7 @@
     },
     {
       "title": "Installation & Distribution",
-      "purpose": "四条安装通道(scoop/crates.io/git/便携 zip)、从源码构建、以及 scripts/release.sh + .github/workflows/release.yml 的发布/分发流水线"
+      "purpose": "五条安装通道(scoop/mise/crates.io/git/便携 zip)、从源码构建、以及 scripts/release.sh + .github/workflows/release.yml 的发布/分发流水线"
     },
     {
       "title": "CLI Reference",
@@ -28,7 +28,7 @@
     },
     {
       "title": "REPL & Slash Commands",
-      "purpose": "REPL 内联视口交互与全部 slash 命令(/help /model /provider /models /mode /status /compact /pin /focus /save /sessions /open /remember /mcp /search /expand /checkpoints /restore /jobs /schedule /mission /init /restart /exit 与 !CMD,/plan /spec /guide /queue 等),权限三档与 plan/spec 门禁;回合末 usage 行(ctx 进度条/cache 命中/成本估算,[status] 可配置)与 OSC 133 终端标记"
+      "purpose": "REPL 内联视口交互与全部 slash 命令(/help /model /provider /models /mode /status /compact /pin /focus /save /sessions /open /remember /mcp /search /expand /checkpoints /restore /jobs /schedule /mission /init /restart /exit 与 !CMD,/plan /spec /guide /queue 等),权限六档(read-only/workspace-write/full/plan/spec/loop)与 plan/spec 门禁;回合末 usage 行(ctx 进度条/cache 命中/成本估算,[status] 可配置)与 OSC 133 终端标记"
     },
     {
       "title": "Configuration",

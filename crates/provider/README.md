@@ -4,7 +4,7 @@ provider 配置解析与 API 流式桥接层:把 `[provider]` 配置归并成传
 
 ## 模块结构
 
-- config.rs 配置解析:`CLI 参数 > 项目 .heartflow/config.toml > 用户 ~/.heartflow/config.toml > 内置 provider 表 > 环境变量` 逐字段覆盖;坏字段跳过告警,单条不阻断。`CONFIG_VERSION` 做 schema 版本锚点,老文件缺字段走默认、未知字段前向兼容。
+- config.rs 配置解析:`CLI 参数 > -c/--config 显式文件 > 项目 .heartflow/config.toml > 用户 ~/.heartflow/config.toml > 内置 provider 表 > 环境变量` 逐字段覆盖;坏字段跳过告警,单条不阻断。`CONFIG_VERSION` 做 schema 版本锚点,老文件缺字段走默认、未知字段前向兼容。
 - config.rs 协议枚举:`ProviderProtocol` 三值——Anthropic(`/v1/messages` 方言)、OpenAi(`chat/completions` 方言,DeepSeek 原生)、OpenAiResponses(OpenAI `/v1/responses` 方言)。配置别名:`openai-responses` / `responses` / `openai_responses`。
 - config.rs 内置表:七家内置 provider——`deepseek`(OpenAi 方言,`https://api.deepseek.com/v1`,密钥环境变量 `DEEPSEEK_API_KEY`)、`zai`(智谱国际,`ZAI_API_KEY`)、`zhipu`、`kimi`、`qwen`、`openai`(均 OpenAi 方言)与 `anthropic`(Anthropic 方言)。内置基址可被 `{NAME}_BASE_URL` 环境变量重定向(优先级:显式 config `base_url` > env 重定向 > 内置默认);配置层 `base_url`/`protocol` 等字段可覆盖内置项(代理端点场景)。
 - adapter.rs 传输分发:`TransportClient::from_profile` 按协议产出 Anthropic / OpenAi / OpenAiResponses 三个流式客户端;统一实现 `ApiClient::stream`,把 `ApiRequest` 转成各协议 wire body(系统提示词、工具规格、历史消息格式化),SSE 帧经 mpsc 转成 `AgentEvent`(TextDelta / ThinkingDelta / ToolUse / Usage / MessageStop)。

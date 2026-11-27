@@ -1,0 +1,365 @@
+# 路线图设计规格（未落地）
+
+源文件 docs/src/roadmap.md，2026-11-27 拆分。内容为原 §12-§21（434-791 行），逐字搬运、未删减。
+本节收录设计定案与调研结论，均未按排期实施；落地状态以 docs/src/roadmap.md 的状态总览为准。
+
+---
+
+### 12. Provider 身份与凭据链完备化（2026-10-24 批次，设计规格，未落地）
+
+**实测事故（本机，2026-10-24）**：`/bootstrap deepseek` 返回 401「令牌已过期或验证不正确」。链路还原：用户级 `config.toml` 的 `[provider]` 指向 `https://open.bigmodel.cn/api/coding/paas/v4`（model `glm-5.3`，inline api_key 在），同时 `DEEPSEEK_API_KEY` 在 User/Process 两层非空。`resolve_spec` 是**逐字段合并**：base_url 取 config 层、protocol 取 builtin、`api_key_env` 取 builtin 的 `DEEPSEEK_API_KEY`（`config.rs:544-562`）；`materialize` 里 env 优先于 inline（`config.rs:622-627`）。于是「智谱端点 + DeepSeek 环境键」被交叉成对，401 由 bigmodel 的方言返回。**key 没过期，是三件身份各自漂移**。
+
+**现状（代码实证）**：
+- 逐字段合并，builtin 只提供四个默认值（protocol/base_url/api_key_env/model，`config.rs:108-124` 与 `512-584`）；config 任意一层可静默覆盖任一项。
+- 凭据二来源 env > inline（`config.rs:597-654`），但**来源信息在合并后丢失**——`ProviderProfile` 不带来源字段，调用方无法说「这把 key 来自哪个变量」。
+- 预检只报模型数量（`main.rs:2608-2613`）；401 的 hint 却指向 model id 与 web search（`main.rs:2678-2684`），对 auth error 是错向。
+- 分类能力已存在：`ApiError::kind()` 把 401/403 归为 `auth error`（`error.rs:57-62`）。
+- 身份展示面已存在：`/model` 已打印 provider/protocol/base_url（`main.rs:2916-2937`），不必新造命令。
+
+**设计判据（三条需裁决）**：
+1. **名字即身份**：显式点名 builtin 时锁定 protocol/base_url/api_key_env 三项；config 覆盖只允许显式旗标（`--base-url`/`--api-key-env`）或自定义 `[provider] name`。逐字段静默覆盖正是混线根因。这是 breaking change，代理/网关场景必须留出口，故走「配置门控 + 版本化默认」，不硬切。
+2. **凭据来源是身份的一部分**：`CredentialSource` 进 Profile，所有展示面（启动一行、`/model`、bootstrap 预检、doctor、错误分类）都打印「来源 + 变量名 + 掩码」，绝不打印值。
+3. **诊断按失败轴分流**：auth error（401/403）→ 端点 host + 凭据来源 + `--token/--token-stdin` 出路；connect/timeout → base_url 可达性；404/400 → 协议或模型；网络类不再提 model id。
+
+**数据结构（设计，未实现）**：
+
+```rust
+struct ProviderIdentity {
+    name: String,
+    protocol: ProviderProtocol,
+    base_url: String,
+    model: String,
+    credential: CredentialSource,
+}
+
+enum CredentialSource {
+    Env { var: String },
+    Inline { file: PathBuf },
+    Prompt { scope: SessionId }, // 见 §13
+    Missing,                     // env 空且 inline 空，独立类型而非空串
+}
+```
+
+**推进相**：P-A 身份可见（Profile 增 source 字段，启动/预检/`/model`/doctor 打印，纯加法零语义变更）→ P-B 诊断分流（按 `kind()` 重写 401 分支，补 `--base-url`/`--api-key-env`/`--token-stdin`）→ P-C 语义收敛（builtin 锁全量，`HEARTFLOW_PROVIDER_STRICT=1` 先行，下一主版本默认；旧配置由 doctor 报 override 行）→ P-D 回归矩阵（builtin × config × env × inline 的组合表测试 + 401 文案快照）。
+
+**P-A 落地记录（2026-11-27）**：`ProviderProfile` 增 `credential_source: CredentialSource`（`Env{var}` | `Inline` | `Missing`，`materialize` 按二来源守卫填充——env 赢则 `Env{var}`、否则 `Inline`；`Missing` 仅测试/手工构造可达），`/model` 状态行新增 `key from:` 行（`describe()` 只报来源与变量名，永不打印值）。三个 materialize 语义测试钉住（env 赢/inline 兜底/inline-only 空名不泄入 Env 变体）。启动一行与 doctor 的接入留待 P-B 一并做（同一诊断文案面）。
+
+**回退**：P-A/P-B 纯加法；P-C 挂 env 开关，关掉即回逐字段合并；`config.toml` 结构不变。
+
+**明确不做**：不扫 keychain / 浏览器 / 其他工具 dotfiles（沿 `config.rs:598-604` 纪律）；不自动改写 `config.toml`；不做跨供应商自动择优；错误里不回显 key 的任何片段。
+
+### 13. 提示词内参数自举（in-prompt provisioning，2026-10-24 批次，设计规格，未落地）
+
+**需求**：一条消息内带 provider/base_url/api_key/model 即完成自举，不改 `config.toml`、不重启。既有能力边界：`/bootstrap ... --token <key>`（`main.rs:2569-2579`、`2600-2608`）与各 provider 的 env 变量。
+
+**威胁模型（代码实证，四条泄漏路径）**：
+1. **会话落盘**：保存时脱敏有两层——结构形规则（URL userinfo / Bearer / 标注 `api_key` / `sk-`、`ghp_`、`AKIA` 前缀，`redact.rs:33-96`）与启动时已知凭据的精确字面量（`main.rs:4378-4392` → `storage.rs:199-222`）。**新粘贴、未登记且不匹配前缀的 key（如智谱 `32hex.16+` 形）不被覆盖**。
+2. **cassette**：`RecordedEntry` 保存 system_prompt + messages（`cassette.rs:126-143`），回放逐字比对（`:410-438`）；夹具扫描只查 `sk-` 形（§11.5）——智谱形会入库。
+3. **系统提示词通道**：key 一旦进 system prompt，会随每次请求发送并被录制；§11.3 的 mission reminder 正是**追加到 system_prompt 末尾**的通道，任何 key 进该通道等于永久随行。
+4. **日志/遥测/argv**：`--token` 进 shell 历史与进程参数；stderr tracing 无脱敏层。
+
+**设计裁决**：提示词**携带**，客户端**截获**，永不上线。新增输入边界解析：`/connect <provider> [model] --base-url <url> --key <secret>`（或同义结构化围栏）在 REPL/TUI **提交前**被本地消费；命中后该行不进 messages，transcript 只留 `[connect: provider=X base=Y key=#N masked]`；key 进内存 `SecretStore`（session 作用域，进程退出即失），并在消费点立刻 `register_secret` 参与落盘脱敏。
+- 语义：prompt 是命令解析面，不是上下文面。模型看不到明文；cassette / compact / 日志零暴露。
+- 与 §12 合流：`CredentialSource::Prompt{scope}` 参与身份展示，bootstrap 预检复用同一套 diagnostic。
+- 残余风险：用户把裸 key 粘进普通聊天行时只能靠形扫描兜底——新增智谱形（`[0-9a-f]{32}\.[A-Za-z0-9]{16,}`）与「≥32 字符、字母数字混合、无常见词」的高熵保守规则；误报以 doctor 计数呈现；漏报仍可能，故 `/connect` 路径强制「只用结构化入口」。
+
+**推进相**：P-A 离线解析器 + 掩码投影（纯函数，可测）→ P-B 接 REPL/TUI 输入边界 + 消费点立即 `register_secret` → P-C `--token-stdin`（不经 argv）与 §12 身份展示合流 → P-D 真机冒烟（粘贴 key 后 transcript / 日志 / 会话文件 / cassette 四处零明文）。
+
+**回退**：整条挂 `HEARTFLOW_PROMPT_PROVISION=1`，默认关；`/bootstrap --token` 旧语义不变。
+
+**明确不做**：不把 key 写任何磁盘文件；不持久化进 mission/session；不让模型看见原文；不做 keychain；不做跨会话复用。
+
+### 14. TUI 视觉体系（nvim 借鉴，2026-10-24 批次，设计规格，未落地）
+
+**现状（代码实证，回答「色块都一样」）**：Theme 只有 10 个前景语义色（`theme.rs:90-101`），无背景/表面/边框/选中 token；所有 `Block` 边框走默认前景（`tui.rs:1411`/`1808`/`1968`/`2039`/`2119`/`2190`），仅权限浮层给了 accent（`:1967-1970`）；顶栏一行 spans（`:1644-1682`）、状态栏一行 spans（`:1823-1900`），都没有分区底色；banner 是三分色平面调色（`mascot.rs:272-283`）。即系统里只有「文字该是什么色」，没有「窗口/面板/状态分区是什么层」——换色相解决不了层次问题。
+
+**nvim 三件可借鉴（机制而非配色）**：
+1. highlight group 分层：Normal / StatusLine(NC) / TabLine(Sel) / Pmenu(Sel) / WinSeparator / FloatBorder——主题是「角色 → 样式」的映射表，不是散落常量。
+2. 模式即颜色：状态栏底色随 mode 变，不看文字也知道处于什么态。
+3. 主次与边框语法：活动/非活动分区明暗差 + 边框字符集（rounded/single/double）区分容器、浮层、分隔。
+
+**设计**：
+- Theme v2 增 surfaces：`bar_bg` / `panel_bg` / `popup_bg` / `border` / `border_focus` / `selection_bg` / `tab_active_bg` / `tab_inactive_bg`；保持「一角色一色 + 亮度阶梯」纪律，surface 由现有 Kurosawa 调色板同 hue 暗阶派生，不引第二套色相。
+- ModePalette：Normal / Insert / Plan / Approval 四态映射状态栏底色与提示字形（复用现有 `●/○` 语义）。
+- BorderGlyph：`rounded`（容器）/ `plain`（分隔）/ `heavy`（焦点浮层），与 `border_focus` 成对使用。
+- 降级链：truecolor → 256 → 16，按 `COLORTERM` 探测；无 truecolor 时禁用 bg 色块，退回「前景 + 边框字形 + 主次明暗」三件（nvim termguicolors 同款判据）。
+- 兼容：`theme.toml` 新字段全可选，缺省从现有 10 色派生并随 `hf config export theme` 输出，旧文件零改动可载。
+
+**测试（无 TTY 可验）**：样式投影纯函数返回 `Style` 矩阵做快照断言（角色 × 状态），并断言前景/背景相对亮度差 ≥ 阈值；真机只验观感，不验逻辑。
+
+**推进相**：P-A surfaces/border token + 派生默认 + 快照测试 → P-B ModePalette 接状态栏与权限弹层 → P-C 边框字形三档 + tab 主次 + 浮层底色 → P-D 真机陪测（四态 × 三档边框截图对照）。
+
+**回退**：新字段默认派生自旧 10 色，等价旧观感；单项 token 可单独回退。
+
+**明确不做**：不做 GUI/图片渲染；不做主题市场；不引第三方配色库；不改 markdown 语义色的既有映射（REPL 与 TUI 同源纪律）。
+
+**三节执行顺序**：§12 P-A 与 §13 P-A 可并行（都是纯加法 + 纯函数）；§14 P-A 独立；P-C 语义收敛与 P-D 真机均须用户裁决/陪测。
+
+#### C-1. 模式系统四态 + 采样参数面（2026-10-24 用户点名设计，采样管道实现中，模式分相落地）
+
+用户要求的四模式（Tab 切换）、采样参数、强度显示、联网开关，分层设计如下。
+
+**采样参数**（实现中，子代理执行）：config `[provider]` 新键 temperature/top_p/top_k/frequency_penalty/presence_penalty/seed → `SamplingParams` 共享体 serde(flatten) 进 MessageRequest/ChatRequest → 三协议 adapter 贯通（responses 仅 temperature/top_p）。全 None 时请求 JSON 逐字节不变（cassette 夹具仲裁）。**beam search 不适用判决**：chat API 解码在服务端，num_beams 是本地推理概念——如实记录不实现。**补遗（2026-10-24 用户核对发现的遗漏，并入采样战役）**：① **Tool Choice**（auto/required/none）——API 基础设施已在（ChatRequest.tool_choice + ChatToolChoice，当前硬编码 Auto），缺 config 键 `[provider] tool_choice` 贯通；② **Response Format**（json_object/json_schema 强制输出）——ChatRequest 尚无该字段，需加 `response_format` 贯通；两者与 SamplingParams 同战役补齐。③ **强度级别集更正**：/effort 取值按用户点名扩为 **none（关）/ low / medium / high / max（深推理）**——模型相关映射（DeepSeek/GLM 各自支持子集，不支持的态度诚实降级），非早前写的固定三档。**第二个 TUI 判决：不需要**——参数属配置面（config + `hf config export`），TUI 加参数浮层是界面税；强度用状态行显示（见下）。
+
+**四态模式**（同构复用：全部建立在现有 permission-mode + 系统提示段 + 工具过滤三件套上，不造新机制）：
+- **agent** = 现默认（workspace-write/full）——已存在。
+- **plan** = 现有 plan 权限档（写门禁到 `.heartflow/plans/*.md`——正是「不能动已有文件但可写想法」）；「省 token 强约束」补一段 plan 系统提示（禁读大文件、答案直给）。
+- **spec（自研新范式）**：网络搜索先行（web 工具保留）→ 产出 spec 文档（写门禁到 `.heartflow/specs/*.md`）+ task/todo 列表（todo_write）→ **不实现**。落点 = plan 档的姊妹权限档 + 「先搜后写」系统提示段 + spec 模板。与 §1 的 `/guide` 三段草稿同族。
+- **loop（hermes/harness 闭环，按研究定案）**：网络研究定案 = Anthropic generator-evaluator 循环 + Hermes 闭环（持久记忆→执行→自纠→避坑）。**本仓积木已全**：mission 账本（四态+判据+预算）+ 自动记账（§11.3）+ 续跑 nudge + full 权限 + MEMORY.md 避坑注入 + 停机守卫（double-Ctrl+C 仍可达）。loop 模式 = full 权限 + mission 自动续跑驱动（判据未满足即自动下一回合）+ blocked 三连检测停机。**分相**：等当前批真机测试后再建（它是权限最高的模式，需要测试过的基础）。
+- **Tab 切换判决**：Tab 已绑 toggle_fold——模式轮换用新 keymap 动作 `cycle_mode`（默认 **BackTab/Shift+Tab**，可重映射），折叠保持 Tab。轮换序 agent→plan→spec→loop。**✅ 已落地（2026-10-24）**：keymap 动作 `cycle_mode`（BackTab）+ `toggle_web`（Ctrl+O）入默认键位与可重映射面；drive_loop 消费（mode 走 `set_section_mode_policy` 泛型策略热切换 idle-only，回合中按键诚实提示完成后再切；web 走共享 AtomicU8 即时生效）；App 暂存→loop 消费的两段式与 take_submit 同构。**✅ 已落地（2026-10-24 C-1 末相）**：`/spec <goal|approve [path]|end|status|list>` 镜像 `/plan`——预留 `.heartflow/specs/` 路径、研究先行 brief、`SpecPrompter` 硬门禁、三选确认 overlay（立即执行→复用 plan 任务循环 `run_task_loop` + 反射沉淀；取消→留盘后可 `/spec approve <path>` 再执行；添加修改→`inquire::Text` 回收修订回合再审）；loop 自动续跑驱动 `crates/cli/src/autopilot.rs`——单一 active mission 判据未满足即自动下一回合（`complete` 前置门禁：机械判据复验/WeakOnly 停机），失败回合计 blocked claim（`mark_blocked` 三连翻 Blocked 停机），Ctrl+C 中断停机，硬上限 64 回合防失控。`TurnOutcome` 增 `interrupted` 区分 Ctrl+C 与真错误。
+- **思考强度**：reasoning_effort 已在 profile 贯通到请求；补 `/effort [low|medium|high]` REPL 命令（镜像 /model 重建）+ TUI 状态行显示（chrome 扩展一字段）+ keymap `cycle_effort`（默认 Ctrl+E）。
+- **联网开关（开/关/本地，2026-10-24 用户细化）**：工具面过滤——开=web_search/web_fetch 正常；关=从工具集剔除；本地=web 剔除但保留 doc_search（rga 本地文档/知识库检索，clone 仓库研读属本地读）。**plan 可搜索**（用户更正：plan 也保留 web）。shape = build_runtime 时的工具注册过滤 + 模式默认值（spec 开、loop 开、plan 开、agent 开；用户可 `/web on|off|local` 覆盖）。**界面显示**：联网态与思维强度一起进状态行（如 `web:local · effort:high`），并配 keymap 动作（联网建议 Ctrl+O、强度轮换 Ctrl+E，均可重映射；Tab 已被补全/折叠占用不参与）。
+- **spec 执行确认流（用户细化）**：spec 文档写好后**展示在界面上**（overlay 预览全文），并询问三选：**立即执行 / 取消 / 添加修改（type something）**——用户可改文档或附加内容，agent 结合情况合理修订 spec；已完成的 spec **不必立即执行**，可留在 `.heartflow/specs/` 由用户后续在 spec 模式选择执行。**模式纪律**：其他模式（agent/plan/loop）下要求做 spec 工作时，agent 须提示「这是 spec 模式的工作」并拒绝越界执行（模式职责不串）。
+- **粘贴截断缺陷**：见 known-issues.md KI-003（bracketed paste 已启用仍截断——终端未回传粘贴标记假设，待实机复现）。
+
+#### C-2. 本地小模型赛道 + 工具输出清洗（2026-10-24 用户构想批次，取舍归位）
+
+用户构想六束，逐束取舍（网络检索定案）：
+
+- **ONNX/小模型赛道（新开，评估项）**：用户构想——hf 可调用**大模型 + 非 LLM 的 ONNX 小模型**（翻译/OCR/NLP/图像语义），场景样例：一个英文词 + 几个候选翻译，小模型做语义优选、JSON 规范输出、直接替换执行，大模型只做监督。**取舍**：① **Ollama 接口零新代码**——其 OpenAI 兼容端点 + 本仓 openai-compatible provider + 回环防代理保护天然齐备，`/bootstrap ollama http://localhost:11434/v1` 即用（文档化即可）；② **ONNX 直连（ort crate）是评估项**：绑定重、模型分发（OCR=检测+识别双模型、embedding、NER 各一套）与「翻译优选」场景的收益需先以单实验验证（用 ollama 跑 embedding/翻译小模型替代 ort，零绑定成本先试场景价值）；③ **大小模型协作模式**（小模型快速分类/评分出 JSON、大模型监督裁决）记为模式设计资产，与 spec/loop 同族——小模型做「快而糙」，大模型做「慢而对」；④ **ds4 引擎本体不采维持**（Metal/CUDA 重栈判决），但其「引擎内部压缩与洗涤」的方法论已在 §4 compaction 七相落地。
+- **向量/重排序接入设计（2026-10-24 网络研究定案，用户点名「不堵塞」为第一约束）**：
+  - **两条接入路**：① **Ollama REST**——embeddings 端点原生（nomic-embed-text/mxbai-embed-large/Qwen3-embed），重排模型覆盖不全（上游 issue #17129 活跃）；② **fastembed-rs**——进程内 ONNX（dense/sparse/multivector + TextRerank cross-encoder），HF tokenizers，重依赖评估项。裁决：**先 ① 后 ②**——零绑定成本试场景，fastembed 的 TextRerank 作重排补位候选。
+  - **非阻塞架构（本仓积木直配）**：小模型推理走 spawn_blocking/专职 worker **旁路通道**——与 JobRegistry + SteerMailbox 同构，结果以注解/工具结果落回，**大模型热路径永不等待**。2026 业界收敛趋势正是此形态。
+  - **五用例（映射已录项）**：① 长期记忆语义检索（C 组「向量记忆」具体化：MEMORY.md/sessions 建 embedding 索引，语义召回增强/替代 FTS5 trigram）；② 翻译优选（用户点名场景）；③ §2 搜索结果 embed-then-rerank 两段式（Cursor 同款）；④ C-2 双轨清洗的相关性打分；⑤ 代码库语义索引——Cursor 架构（AST 分块 + Merkle 增量同步 + embeddings）与 §10.8 tree-sitter 判决联动。
+  - **vendor 特色借鉴**：Cursor（AST 分块 + Merkle 增量同步 + 两段式重排）、Continue（embedder/reranker 全可配置全本地最彻底）、本地 RAG 作 **MCP 工具**暴露（检索旁路通道的工具化形态，与 §10.3 MCP host 判决合流）。
+- **工具输出清洗（双轨制，采纳）**：省 token 清理 vs 保障原始——**呈现层/上下文层清洗、原始层保底可回取**（本仓 expand/fold 工具输出折叠机制已备双轨骨架）：① ✅ `!CMD` 与 bash 捕获输出统一 **ANSI 剥离 + NO_COLOR=1 注入子进程**（KI-004，防御性净化；2026-10-24 落地：`strip_ansi` 剥 CSI/OSC/charset 序列，前台捕获边界净化，后台 sidecar 存原始，真机验证）；② ✅ 网页内容正文提取（去导航/标签/脚本——readability 层；2026-10-24 落地：`html_to_markdown` SKIP 扩容 nav/header/footer/aside/form/iframe 整块剔除 + `collapse_link_runs` 链接簇折叠（≥4 连续链接主导行→单行标记，句法标点判据保护正文带链接句），零新依赖；真机验证 DeepSeek 定价页无导航残留）；③ md 过度符号压缩（表格/链接转紧凑形，原始可展开）；④ 剥离仅进上下文，磁盘 transcript 恒存原始（后台日志已保原始，前台工具边界的完整双轨待 ContentBlock 双版，现阶段原始保底 = checkpoint + 后台日志）。
+- **其他 AI 调用 hf**：判决已录（§10.3 loopback MCP host 按需采纳）+ **现状已可用**：`hf prompt --json`/pipe 模式即 CLI 工具形态（rg/edit/diff 同类），MCP host 是把「全套工具面」暴露给外部 agent 的升级路径。
+- **LSP/tree-sitter/ast-grep**：§6 写后诊断（cargo check）已落地；**LSP 不采维持**（进程寿命+误报治理是另一量级，用户对误报污染上下文的顾虑正是当年判决依据）；**ast-grep 轻采纳**——已装则经外部工具注入机制（prompt.rs render_external_tools）天然可用，零代码；**tree-sitter 自研集成缓**（依赖评估，等结构定位真实需求）；语法高亮（edit 工具）缓——markdown IR 管线可扩展非核心。
+- **nushell 借鉴**：轻采纳——工具输出的**结构化形态**（JSON mode 可选）与表格渲染可取；nushell 语言本身不实现。
+- **搜索/爬虫/正文提取**：§2 已有判决（MergeSearch provider 链 + crawl 工具），本轮补：readability 正文提取并入 web_fetch 清洗双轨。
+- **测试异常自动分析**：§6 写后诊断已是雏形（cargo check 失败自动回注）；扩展 = loop 模式相（测试失败 → 自动分析回合）。
+- **管道能力**：已具（`hf prompt`/pipe/`--json`/cassette 录放），增强随 §2。
+
+### 15. Agent 循环本体借鉴：凭据自动发现 + 停机保险丝 + 后台任务 + 压缩护栏（2026-11-20 批次，设计规格，未落地）
+
+**来源**：`folke/zaly`（folke，TS 终端 agent）+ `tontinton/maki`（Rust）+ `openai/codex`（Rust），本地克隆 `gitmine/{zaly,maki,codex}`（浅拷贝，不入库）。**全文（含 文件:行号 证据、B/C 档判决、长任务四层保险丝汇总）见根目录 [agents.dev.md](../../agents.dev.md)**，此处只锁方向与落点。
+
+**A1 · 环境变量自动发现凭据（零配置启动，用户点名）**：builtin 表 `api_key_env: &'static str` 升格为复数名单 `api_key_envs: &[&str]`（对齐 zaly `provider.env: string[]` 语义，`auth/manager.ts:242-249`）；`resolve_spec` 的无显式配置分支改为按固定文档化优先级扫描名单、首个非空命中构造 Resolved spec；`CredentialSource::Env{var}` 进 Profile（与 §12 P-A 合流）；doctor 报「检测到 X 凭据但 provider 配置为 Y」（§12 混线 401 的预防面）；抄 codex `env_key_instructions`（`model-provider-info/src/lib.rs:171-175`）给 builtin 加凭据缺失指引文案。落点 `crates/provider/src/config.rs`。**不做**：keychain/其他工具 dotfiles 扫描（沿 `config.rs:598-604` 二来源制）、`!command` bash 凭据求值（第三来源破坏可审计性）、跨供应商择优。
+
+**A2 · StopPolicy 停机保险丝（zaly `stop.ts` 全表）**：token 预算、连续工具错误熔断（成功清零）、同参重复调用检测（`name\0params` 哈希：连续 3 次 + 窗口 10 内重复 4 次双臂）——补进 §4 停机矩阵；现有 loop 64 回合上限只是第一根。
+
+**A3 · 后台任务 + heartbeat（zaly `tasks.ts`）**：工具超 grace（10s）转后台注册表、占位符结果、`task_poll/stop/list` 工具面、task-done 注入 system 消息、心跳注入 running 清单。是 §1 监工-工人的前置件；`bash` 工具率先 Streamable 化。
+
+**A4 · Wakeup hint 不蒸发（zaly `agent.ts:396-430`）**：被提前唤醒取消的 wakeup，hint 折叠为 `status="cancelled"` system 消息随下一注入落地；取消时机精确到 idle/paused→streaming 外部迁移。适用于 loop autopilot 续跑与 `/queue` 泳道。
+
+**A5 · 压缩护栏补强（三仓合流）**：保护尾按字节预算 64KiB 而非条数（maki `compaction.rs:29-32`，条数制被单个巨型 MCP dump 打爆的教训）；背景压缩先行 0.9/同步 0.95 双阈（zaly `agent.ts:479-503`）；同会话同尾消息压缩尝试去重 + ≤N 上限；摘要附确定性文件/bash 使用表直拷（`compactions.ts:98-108`）。全部在 §4 七相内做，不动存储层。
+
+**A6 · 取消传播（maki `cancel.rs`）**：Drop 触发 + TOCTOU 双检 + Weak 子链传播（无后台任务、子 drop 自然出链），对接 P2 并发模型的 token 取消传播。
+
+**A7 · 子代理治理**：深度达上限**滤掉 spawn 工具**而非报错（zaly `agent.ts:176`，模型看不见工具就没有错误路径）；总量与深度分开计（codex `registry.rs`）；子→父转发只带纯文本不带 reasoning/工具轨迹（`swarm.ts:234-245`）。
+
+**A8 · 会话事件上下文化**：统一 notify 队列，模型切换/凭据来源/压力档位折成一条 system 消息注入（zaly `agent.ts:372-378`），是 §12 身份可见在对话内的投影。
+
+**落地顺序建议**：A1（函数级，最高性价比）→ A2 → A5①（一行常量级）→ A6（对接 P2）→ A3（§1 前置件）→ 其余按需。**明确不做**（C 档全文见 agents.dev.md）：双运行时测试矩阵、Lua 插件层、强制单一 wire 协议、daemon/cloud 产品面。
+
+**批次二补录（2026-11-20 晚，goose / gemini-cli / aider，证据见根目录 agents.dev.md 批次二节）**：
+- **随既定相顺手带**：retry 指数退避加 ±30% 抖动（gemini `utils/retry.ts`，ST-2 落地时一行）；`hf prompt` 管道模式按 `ErrorKind` 派生退出码（goose `ExitOnError` 思路，R2 已有分级）。
+- **新增候选方向（只记录不执行）**：StopPolicy 第三臂——纯文本诵经检测（gemini `ContentChantingDetector`，hf 现在只盯工具调用）；scheduler 启动时清理崩溃遗留的 stale running job（goose `crates/goose/src/scheduler/`，长任务崩溃恢复，ST-5 候选）；keyring 双后端 + env 覆盖通道（goose `config/base.rs`，随 A1）；写类工具前 checkpoint 覆盖审计（gemini；hf checkpoint.rs 已有基建）；用户仓库自动提交纪律（aider，需显式开关，侵入性高）；fallback 模型链（gemini 429 切备用，随 A1/§12 有 provider 池后评估）；压缩自校验轮（gemini，D4.5 后评估）。
+- **大件只记录**：repo map（aider `repomap.py`，tree-sitter 符号图 + PageRank + token 预算，长任务跨文件全局视野，需独立批次）。
+- **不投入**：LLM 循环裁判（多模型基建成本不符）、多级编辑格式梯子（hf 工具协议单一）、压缩双阈值（HalfWindow 已等价，goose `context_mgmt/mod.rs:29,136-141` 佐证）。
+- **§1 子代理素材补充**：goose lead-worker 的 `AbortOnDropHandle`（tokio-util 现成件）+ spawn 信号量并发闸 + 独立 Session 模型，落地时采纳。
+
+### 16. 自身稳定性重构：回合循环止血四相（2026-11-20 批次；R2/R4/S4/S5/S6 非流式部分**已落地**，ST-0/1/2 流式部分仍待夹具）
+
+**背景**：用户实测「任务进行中不能长期稳定运行，会意外重置」。**全文（含代码实证、已排除嫌疑清单、重构方案、验收标准、落地记录）见根目录 [stability.md](../../stability.md)**，此处只锁根因与分相。
+
+**根因清单（源码实证）**：S1 流中挂断零防护（`api/client.rs:263` `chunk().await` 无 idle timeout、无 mid-stream 重连，`drive_stream` 任一错误 → 整回合死）；S2 autopilot 停机判据无错误分级（`autopilot.rs:106-127` 任意失败计 blocked claim，3 连 → mission 持久 Blocked——瞬时网络抖动即可杀死长任务）；S3 压缩护栏默认全关（`hard_trigger: false` / `tail_budget_tokens: 0`，`compact.rs:481-484`，二次 overflow 无降级路径）；S4 config 热重载清 planning/speccing 标志（`main.rs:1036-1040`）；S5 steer 静默蒸发（每回合新 mailbox drop 未消费 steer，`conversation.rs:560-565`）；S6 无 StopPolicy 三保险丝（token 预算/连续工具错误/loop 检测）；S7 流错误丢弃已收 blocks（error 分支不进 transcript，`conversation.rs:717-743`）。
+
+**重构方案**：R1 传输层韧性（idle timeout + 步级重试 ≤2 + blocks 落 transcript）→ R2 错误分级贯通（`RuntimeError.kind` 替换字符串嗅探，autopilot 按类分级 + 退避续跑 + Blocked 恢复路径）→ R3 输入零丢失（steer 回收 + 模式标志单一事实源）→ R4 压缩默认值翻转（窗口模式默认启用 tail budget + 硬触发两级降级）。
+
+**分相路线（依赖排序）**：ST-0 先录三个流故障 cassette（断流/idle 超时/overflow 二连——**先录夹具再动流式路径**是既有铁律）→ ST-1 错误分级 + idle timeout + blocks 落 transcript → ST-2 步级重试 + 压缩两级降级 → ST-3 autopilot 分级 + 退避续跑 → ST-4 steer 回收 + StopPolicy。验收 = 夹具全绿 + 真机长任务 soak。
+
+**落地进度（2026-11-20 第二批，非流式路径，clippy 零 error + workspace 测试全绿）**：R2 已落地（`ErrorKind` + `classify_stream_error` 唯一字符串匹配点 + `TurnOutcome.error_class`，turn.rs 嗅探已删）；S2 已落地（transport 类退避 30s→2m→8m 不计 blocked streak，3 次耗尽记 1 claim）；R4 已落地（窗口模式 tail budget `min(32k, window/8)` + hard trigger 默认开，env 双向覆盖）；S6 已落地（新模块 `runtime/src/stop.rs` 双臂 loop 检测 + 连续 8 批全错工具熔断，端到端测试钉死）；S4 已落地（热重载重放 policy 交换，不清标志）；S5 已落地（终回合 drain steer 入 transcript）。**未动**：S1/S7/R1（流式，夹具铁律——注：第三/四批已补 idle timeout 与 blocks 落盘，见 stability.md §7/§8）、Blocked 恢复路径（`/mission resume` 已有，2026-11-21）。
+
+**续批（2026-11-27，长任务韧性治理，全部离线可测、TUI 项挂冒烟清单）**：
+- **错误分类结构化（§12 P-B 提前落地）**：`AgentEvent::Error` 增 `kind` 字段（serde default 保旧夹具回放），三 adapter 从 `ApiError` 变体直接映射（`structured_error_kind`），runtime 优先结构化、`classify_stream_error` 退化为兜底；兜底层同时三层化（重试耗尽 → 权威状态码 → 文本标记 → 独立数字，排除 line/column 序数与 ID 内数字误判）。消除「新 provider 措辞不识别 → 误分类 → autopilot 误计 claim」事故面。
+- **悬空 `tool_use` 毒化会话修复（P0）**：熔断/流错误/取消收尾点补记 `[not executed]` 结果 + `repair_tool_pairing` 双向安全网——此前一次熔断后该会话每回合被 provider 400 拒绝。
+- **D1.2 双半边补齐**：① 驱动半边——`budget_stop`（REPL/TUI 三处）预算耗尽停 autopilot（mission 保持 Active 供提额）；② 回合半边——`set_turn_token_budget` 回合内软着陆保险丝，双宿主从账本武装（`mission::turn_token_budget`），自主驱动超支钳制在单次软着陆内。**StopPolicy 的 token 预算臂就此结案**（以 mission 预算为口径，非全局常量）。
+- **台账清账**：C1（流错误已收 usage 入账）、C3（被拒/无效批次计入熔断）、C4（摘要边路响应取消）全部落地；reflection 回注闭合学习环（任务环 fresh context 注入最近 2 份复盘，`plan.rs::reflection_seed_note`）。
+- **TUI autopilot S2 补齐**（挂真机冒烟）：传输退避定时臂 + 真失败 blocked claim + nudge 走 section 队列轮转；三层重试叠加维持现状并记录最坏墙钟（≈1.75h 到 Blocked，全程可停，见 stability.md §9）。KI-005 登记 TUI schedule 永不触发的缺口（待与 S2 同批陪测修复）。
+
+**明确不做**（本批）：后台任务注册表/wakeup/子代理（属扩容，等止血四相验收）；不重写 run_turn 为状态机（P2 一并做）；不动分层边界、不新增依赖。
+
+
+### 17. 子 agent 竞态编辑保护（2026-11-21 批次，调研定案，未落地）
+
+**背景**：并发审计（2026-11-21）确认跨执行体编辑竞态缺口。jobs 的 `JobRunner` 各建独立 conversation（own session、own client，jobs.rs:145-159）与前台 turn 并发跑，最多 `slots` 个 worker 同时工作；单 turn 内写工具虽已串行（`execute_tools` 读写分组），但**跨执行体零防护**——前台 turn、多个 job worker、甚至两个 hf 进程可同时编辑同一工作区文件。
+
+**根因清单（源码实证）**：E1 `edit_file` 是 read→modify→write_text_atomic（file_ops.rs:347-402），读改写窗口无锁，并发时 last-writer-wins **静默丢编辑**，且 `old_string` 唯一性检查基于可能已过期的读取；E2 `write_file` 全量替换语义，并发即丢更新（语义上可接受，但需知会模型）；E3 `apply_patch` 多文件批量同理；E4 `filelock.rs` 明确只护 durable stores（schedules.json/mission/job status/queue.json），不覆盖工作区文件；E5 `checkpoint::maybe_snapshot_cwd` 在每个写工具入口触发，并发写时两线程可能同时拍快照（次级）。
+
+**方案（2026-11-21 网络调研后修订为三层设计，业界对齐：Claude Code subagent `isolation: worktree` 官方机制、CAID 论文 arxiv 2603.21489 的 per-engineer worktree+merge、社区 blockedBy 任务依赖排序、agenthold/agent-coherence 的 write_cas 乐观并发）**：
+
+1. 第一层（始终开启，E1-E2 落地）：悲观逐文件 advisory 锁。`edit_file`/`apply_patch`/`write_file` 的整个读改写临界区套 `filelock::with_exclusive`，锁文件集中放 `.heartflow/locks/`（目标路径哈希命名，避免工作区散落 `.lock`）。OS advisory 锁天然覆盖双 hf 进程与非 git 目录（worktree 隔离做不到这两点，故此层不可省）。`apply_patch` 批量按排序顺序逐文件加锁避免死锁，绝不嵌套批锁。
+2. 第二层（可选增强，随 E2 落地）：锁内写前重验内容 hash（CAS），捕获绕过协调面的写入（用户编辑器、git 操作、其他工具）——锁与 worktree 都探测不到的盲区。mismatch 返回类型化冲突「文件已被并发修改，请重读后重试」，由模型侧重读重试，不自动合并。
+3. 第三层（独立演进项，E3 后评估）：git worktree per-job 隔离。git 仓库下 jobs 可选 per-job worktree（对齐 Claude Code `isolation: worktree` 语义），编辑冲突从静默丢失变成 git merge 冲突，由集成点收编。代价：分支生命周期管理、checkpoint 语义按 worktree 变化、untracked 文件不共享（node_modules 级目录需重建）、非 git 目录自动降级回第一层。重度并行（slots 多、任务粗粒度）时收益才显著，属扩容项。
+4. 明确不入工具层：blockedBy 式文件所有权分区属提示词纪律（模型自守），非强制机制；`write_file` 保持全量替换语义不引入合并。
+
+**分相路线**：E1 锁基建（locks 目录 + 包装函数，纯函数可测）→ E2 三工具接入临界区 + hash 重验 + 竞态测试（两线程同 edit 同文件，断言两次编辑都生效且无静默丢失；外加绕锁写入的 CAS 冲突测试）→ E3 checkpoint 去抖 → E4（评估后决定）per-job worktree。验收 = 竞态测试在 `--test-threads` 下稳定全绿 + 双 hf 进程手工编辑验证。
+
+**明确不做**：不做多文件原子事务、不做 CRDT/内容合并、不锁读工具（读脏页由 checkpoint + 重读兜底）。
+
+
+### 18. 会话回溯、自动命名与任务调度治理（2026-11-27 批次，网络调研定案，未落地）
+
+**背景（用户提出三课题）**：① 任务要有计时/并行不阻塞——等待并行任务时不得堵死主流程；② 历史会话、用户输入、之前的回答要不要以轻量接口暴露给 agent 自行调用回溯；③ 会话像豆包一样取大标题命名，子任务可存档/调取，以轻量方式提供给 agent。
+
+**现状盘点（源码实证）**：
+- 检索后端**已存在**：`heartflow-store`（SQLite + FTS5 trigram，CJK 免分词）已覆盖全部历史会话的全文检索、token 用量分析（`store/src/lib.rs`）；`hf search` CLI 子命令已接——**但只是操作者命令，不在 `mvp_tool_specs` 工具面**，agent 自己无法调用。
+- 会话：快照 + 活跃段 + 压缩归档（`sessions/<id>.json` / `<id>.jsonl` / `archive/<id>/`；段写入端待 P1）+ `/sessions [F]`/`/open N|TOPIC`（以**开场消息主题**截断为名，无生成式标题）。
+- 任务：jobs 已有 wall-clock watchdog（默认 30min）+ slots 并发 + timeout 事件（jobs.rs:488-527）；bash 工具有 `timeout` + `run_in_background`；mission criterion 有 `CRITERION_COMMAND_TIMEOUT`。缺：前台命令超时**转后台**语义、任务耗时在 UI 的显式呈现、TUI 的 schedule drain（KI-005）。
+- 记忆：reflections 是 plan 环专属自动注入；无 agent 自主的跨会话 memory 工具。
+
+**外部对标（2026-11-27 调研，官方文档优先）**：
+- **Claude Code**：前台命令到 timeout **自动转后台**而非终止（`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` 可关），后台完成后通知主循环；`parallel()`/`pipeline()` 工作流中单个 agent 失败置 `null` 续跑不阻塞整体；MCP 请求双层超时（连接 + 首字节，取 60s/tool timeout/`MCP_TIMEOUT` 最大值）；subagent `isolation: worktree` 并行隔离。
+- **Cursor Cloud Agents**：每 agent 独立 VM 并行无人值守；planner/worker 角色分离流水线（planner 探索并出任务，worker 只管完成不协调）；生产编排用 Temporal（持久化、超时、重试、断点恢复）。
+- **Manus**：文件系统是终极上下文——外部化记忆层，压缩必可恢复（URL 留、正文可丢）；todo.md 持续重写把目标推进到注意力末段；工具用 **masking 不增删**（保 KV cache，避免中途改工具定义打爆缓存）。
+- **Anthropic Memory tool**（官方 API 工具）：客户端 `/memories` 目录，agent 跨会话 CRUD 记忆文件；新会话开局自动读记忆恢复完整状态，不用重探重推。
+- **Claude Agent SDK**：会话 JSONL 自动落盘 + `SessionStore` 接口（append/load + 4 可选方法）+ 官方 session browser cookbook——会话管理是「产品的另一半」。
+- **会话自动命名**（豆包/ChatGPT 同型，pi-session-rename 实现可考）：首条用户消息 → **独立 best-effort 后台小模型请求**生成 3-8 词短标题；请求退出 prompt caching，不污染主对话缓存，不阻塞主回合。
+
+**设计定案（三面，全部轻量、复用现有存储）**：
+
+1. **任务计时与并行不阻塞（A 面）**：
+   - A1 前台转后台（对标 Claude Code）：bash 前台命令到 timeout 不终止——转 `run_in_background` 语义继续跑，job registry 记账，回合边界以系统事件通知完成/超时；sleep 类命令除外。
+   - A2 计时可见：回合内每工具耗时入 usage 行；job/mission 剩余 wall 预算在状态呈现（watchdog 已有，缺的是把剩余时间给人看）。
+   - A3 调度不堵主循环：TUI schedule drain 接线（KI-005 修复方向）+ 周期 tick 臂；并行等待统一走「完成事件在回合边界投递」，不在事件循环里轮询阻塞。
+2. **会话回溯工具（B 面，本批核心）**：
+   - B1 `session_search(query, limit, filter)` 原生工具：**直接复用 store FTS5**——后端零新依赖，只加工具壳 + 结果截断（每命中至多 N 行上下文，总预算封顶防撑爆上下文）。只读。
+   - B2 `session_read(session_id, offset, limit)`：按会话分页读历史片段（JSONL 已有 `read_entries` 语义）；与 B1 组成「先搜后读」回溯闭环——覆盖「之前说过什么/之前的回答怎么写的」两类诉求。
+   - B3 `memory_read/memory_write` 工具（对标 Anthropic memory tool）：`~/.heartflow/memory/` 目录文件化 CRUD，开局把目录索引注入系统提示；与 reflections 分层——reflections 是 plan 环自动注入的执行复盘，memory 是 agent 自主维护的长期事实（用户偏好、项目约定）。
+   - **接口边界原则（用户明令）**：只暴露**语义面**（搜历史/读会话/读写记忆），不暴露系统内部设计——store 的 schema、mission/job registry 内部结构、runtime 状态一律不进工具面；权限走既有 PermissionPolicy（memory_write 默认需批准或配额限制）；工具描述写「做什么」不写「怎么实现的」。
+3. **自动命名与子任务存档（C 面）**：
+   - C1 生成式标题：首回合落定后，后台 best-effort 请求（便宜参数：低 max_tokens、退出 caching）把首条用户消息压成 3-8 字标题，写进 session meta；失败/超时静默回退现有开场消息截断。不阻塞、不占回合。
+   - C2 子任务归档：mission 摘要与 job verdict 已落盘——补一个挂接点把它们关联到所属会话 meta，使 B1/B2 搜到的会话能带出其子任务记录；不做新存储，只做关联字段。
+   - C3 `/sessions` 升级：过滤从「开场消息前缀匹配」扩到「标题 + FTS5 内容命中」（后端同一 store）。
+
+**分相路线**：S1 B1+B2（工具壳，后端全现成，价值最大）→ S2 C1 自动标题（后台请求 + meta 字段）→ S3 A1 前台转后台 + A2 计时呈现 → S4 B3 memory 工具（写权限/配额面要设计）→ S5 A3/C2/C3 收尾。验收 = 工具面测试（搜得到、读得对、截得住）+ 真机：「上次怎么改的」一问能回溯。
+
+**明确不做**：向量/embedding 记忆（C 组保留候选，FTS5 先行够用）；不把 mission ledger/job registry 暴露为 agent 工具（内部面）；不做跨设备同步；标题不做多轮改写（首回合一次定稿）。
+
+
+### 19. 压缩可恢复性与持久记录面（2026-11-27 真机事故定案，未落地）
+
+**背景（真机事故，archive/会话.md 存档）**：agent 在压缩过的会话中无法还原此前用过的工具——先声称「本会话只用过 bash」后被迫收回。快照 `~/.heartflow/sessions/1795784782269-17808.json` 仅存压缩后 9 条消息，无 `.jsonl` 附加段，压缩前记录不在任何盘上；能确认的只有可见窗口事实与三个文件的改写时间戳，写入走编辑工具还是 bash 重定向无从查证。
+
+**根因（结构性，非偶发）**：R1 **压缩即销毁**——compaction 丢弃的消息没有先归档，工作上下文与持久记录没有分离，压掉即永久丢失；R2 **运行中无独立持久面**——快照 JSON 只在保存点写、只含压缩后状态，被压内容既不进 SQLite store（FTS5）也不进 sidecar；R3 **agent 无自检索工具**——`hf search`/FTS5 只是操作者 CLI，`mvp_tool_specs` 无 session 工具（§18 B 面缺口）；R4 **压缩摘要不带档案指针**——agent 不知道「更早记录在可取处」，只能基于可见窗口断言。
+
+**设计判决（对标）**：Manus「压缩策略必须可恢复」（URL 留、正文可丢）——heartflow 违反此底线；Claude Agent SDK 会话 JSONL 自动落盘是「产品的另一半」，压缩与分支都基于持久 transcript 而非工作上下文；Anthropic memory tool 状态外置文件化。判决：问题不在「要不要压缩」，而在**压缩不可逆 + 记录无独立持久面 + agent 无回溯接口**三者叠加——agent 对自己历史的认知残缺，只能猜。
+
+**方案（最小改动，三动作，与 §18 S1 互为前置）**：
+1. **压缩前归档（P0，已实施）**：compaction 落定丢弃范围时，先把被丢消息写入 `sessions/archive/<id>/NNNN.json`（带 ts/epoch/reason/removed 元数据头），并在 `manifest.jsonl` 追加一行索引；归档先于快照保存，只增不改。工作上下文缩短，持久记录不缩。
+2. **运行中落盘**：每回合结算把新增消息同步进 SQLite store——schema/FTS5 全现成，缺的只是运行时写入路径接线。
+3. **摘要带指针**：压缩摘要末尾固定注明「更早记录已归档，可用 session_search / session_read 取回」——回溯接口即 §18 S1（B1+B2）。
+
+**分相路线**：P1 压缩前归档（先于 §18 工具面，否则接口是空检索）→ P2 运行中落盘接线 → P3 摘要指针文案。验收 = 复现同场景：压缩后问「本会话用过哪些工具」，agent 经工具取回归档答对，不再需要收回。
+
+**明确不做**：不取消压缩、不无限保留上下文；归档不做全文即时索引（P2 落 store 后天然可搜）；不改快照 JSON 语义。
+
+
+### 20. 生态互操作：ACP 标准面 + 终端状态协议 + 结构化输出（2026-11-27 批次，网络调研定案，未落地）
+
+**用户命题**：评估是否结合 Orca（agent 编排 ADE）、T3 Code（agent 控制平面）、Rex（Superlogical 终端复用器）、nushell、wezterm 的设计优点与接口，提升效率、科技性、迁移性。允许克隆与充分网络检索。
+
+**总判决**：heartflow **不做编排器，做「任何编排面都能驱动的标准 agent」**。Orca/T3 已把 worktree 隔离、并行 fleet、diff review、mobile、断线续跑做深；在 hf 内重做违反 §1/§17 既定边界（明确不做通用多 agent 平台/跨机器编排），维护成本远高于实现一个标准协议。ACP 是 agent 界的 LSP——一次实现，T3 Code / Zed / JetBrains / neovim / Orca / Intelligent Terminal 全通；终端侧再用一条零依赖的 OSC 状态协议补足「被终端看见」的能力。
+
+**对象核实（2026-11-27，官方文档/仓库优先；第三方仅作现状佐证）**：
+
+| 对象 | 定位与许可 | 可借鉴/可对接的接口 | 判决 |
+|---|---|---|---|
+| **ACP**（Agent Client Protocol） | 编辑器↔agent 标准，JSON-RPC 2.0；v1 稳定、v2 自 2026-11-20 起 Preview；Rust SDK `agent-client-protocol` 5.6.x，Apache-2.0，MSRV 1.88 | `initialize`、`session/new`、`session/load`、`session/prompt`、`session/update`、`session/cancel`、`session/request_permission`；官方 Test Compatibility Kit | **采纳（P1）** |
+| **Orca**（stablyai/orca） | ADE，per-agent git worktree、并行 fleet、review、mobile；README 标 MIT（ACP 目录页标 AGPL-3.0，落地前以仓库 LICENSE 为准） | "any CLI agent"；`orca worktree create`、`orca terminal create` / `send` / `wait --for tui-idle`、computer use，全 `--json`；structured chat 按 agent 适配器；ACP clients 页列为 native ACP sessions | **采纳为「被编排」**：hf 跑在其 worktree/terminal，或经 ACP 进结构化面；不内嵌 Orca CLI |
+| **T3 Code**（pingdotgg/t3code） | control plane，MIT（商标除外）；本地/远程 thread、checkpoint、独立 worktree | providers 走 ACP；支持 **本地 ACP command**（无需 registry）；优先 ACP v2 Preview、兼容 v1；回滚后若 agent 不能回滚会话，则新会话重放保留对话 | **采纳（P1 的验收客户端）** |
+| **Rex**（Superlogical） | 终端模拟器 + 复用器，libghostty 渲染；商业 beta（macOS 客户端；Linux/FreeBSD server；Windows server 限测试角色），未见开源仓库；规范开放 | **OSC 7501 Program Status Protocol**（v0.4，2026-10-10；通用、无产品绑定）；`rex` CLI + agent skill；持久 server 会话/远程 attach | **采纳 7501（P3）**；不复刻其 server/mux |
+| **wezterm** | 终端 + 复用器（Lua 配置、GPU 渲染） | 已支持 OSC 133；OSC 9/777 通知（`notification_handling`）；`wezterm cli`（spawn/split-pane/send-text/get-text/list，JSON）；kitty 键盘协议；mux unix socket 非稳定公开 API | **轻采纳**：OSC 133 已有，补通知/标题兜底；`wezterm cli` 走外部工具零代码；**不做 mux 协议** |
+| **nushell** | 结构化 shell（表格/JSON/YAML/SQLite 管道） | `from json`、`to json`、`extern --structured`；插件走版本锁定的 `nu-plugin` 协议 | **轻采纳**：补齐 `--json`；**不做 nu 语言/插件**（沿 §C-2 既有判决） |
+
+**P1 · ACP v1 适配（采纳，最高优先级）**
+
+新增 `hf acp` 子命令：stdio JSON-RPC，复用官方 Rust SDK（`Agent.v1()`），不手写协议栈。落点 `crates/cli/src/acp/`（协议循环 + 事件映射 + 会话桥），`shell.rs` 增 `Acp`；复用现有 `build_runtime`/`ToolExecutor`/会话存储，不新增 crate、不动分层边界（cli 是装配与交互层）。唯一新依赖 = `agent-client-protocol`（Apache-2.0，与本仓许可一致）。
+
+| ACP 面 | heartflow 映射 |
+|---|---|
+| `initialize` | `agentCapabilities.loadSession=true`；`promptCapabilities` 先只开文本（图像/嵌入后评估）；`authMethods=[]`（沿用 env/config 凭据，与 §15 A1 一致）；`agentInfo={name:"heartflow",version:env!("CARGO_PKG_VERSION")}` |
+| `session/new` | 以请求的 workspace root 为 cwd 建会话；返回 hf 会话 id（`sessions/<id>.json` 同源），供 `session/load` 与 T3 的线程/checkpoint 对齐 |
+| `session/load` | 读既有快照 + 活跃段（§19 的持久面），按 `session/update` 回放 user/assistant 文本；`loadSession` 能力即此 |
+| `session/prompt` | 跑一回合；`TextDelta→agent_message_chunk`、`ThinkingDelta→agent_thought_chunk`、`ToolUse→tool_call`、`ToolResult→tool_call_update(status=completed/failed)`、`Truncated→notice`；回合结束回 `stopReason=end_turn`，取消回 `cancelled`，错误按 schema 回错误/`refusal` |
+| `session/cancel` | 直达 `TurnStream::cancel()`（已有），并复用「悬空 tool_use 补 `[not executed]` + `repair_tool_pairing`」收尾（§16 续批），保证会话不被 400 毒化 |
+| `session/request_permission` | **ACP 模式下权限由客户端裁决**：凡 gated 工具（bash/write/edit/apply_patch）都发权限请求，T3 的 Supervised/Auto/Full 与 Orca 的审批面自行决定；REPL 弹窗不复用，也不默认 full。只读工具不发请求 |
+| `ask_user` | v1 无 elicitation：把问题作为 assistant 消息发出并以 `end_turn` 结束，客户端下一次 `session/prompt` 即回答；v2 的 `elicitation/create` 留 P5 |
+| 模式/模型 | `/mode` 三档映射 ACP session modes（v1 `session/set_mode`）；模型先固定 hf 配置的 provider/model，v2 的 config options 再开放客户端切换 |
+
+硬约束：`hf acp` 的 stdout **只允许 JSON-RPC**；日志走 stderr/文件；不进 TUI、不弹确认、不发 OSC；与 `hf prompt` 一样非交互，但权限不以 `HEARTFLOW_PERMISSION_MODE` 兜底，而是走客户端裁决（无客户端时该子命令无意义）。
+
+**P2 · 流式 JSONL（采纳，低成本高复用）**
+
+现状 `hf prompt --json` 只在回合末吐一个 `{text,usage,session_id}`；终端型编排器（Orca terminal-backed、cmux/herdr、脚本、CI、nushell）需要逐行事件。新增 `hf prompt --jsonl`：每行一个 JSON 对象，首行 `{"schema_version":1,"type":"session","session_id":...}`，随后 `text_delta`/`thinking_delta`/`tool_use`/`tool_result`/`usage`/`done`/`error`（带单调 `seq`）；stdout 纯 JSONL、无 ANSI/进度/落盘提示，诊断走 stderr，退出码沿用 0/1/2。事件映射与 ACP 共用同一函数，防止两套语义漂移。
+
+**P3 · OSC 状态与终端兜底（采纳 7501，观察 9999）**
+
+新增 `editor::status_osc()`（与 `osc133`/`csi` 同一 best-effort 出口），按 OSC 7501 发 root record：回合开始 `state=working:app=hf`；等待权限 `blocked:kind=permission`、等待用户回答 `blocked:kind=question`、登录/凭据 `blocked:kind=auth`；成功 `done`、失败 `error`、Ctrl+C `idle`。`msg`/`title` 按规范 base64；单条 ≤4096 字节；`app=hf`；`/jobs` 与 §1 worker 用 `id=job/<n>` 分层（root working 与 child blocked 并存）。**不探测回复**（避免抢 REPL stdin；规范明示可直接发），仅交互 REPL 且 `[ui] status_protocol` 非 `off` 时发。兜底：对已知不实现 7501 的终端（wezterm、Windows Terminal）只在 blocked/done 发一次 OSC 777 通知（wezterm `notification_handling` 识别），不与 7501 重复；Windows 上 7501 被忽略即无害。标题（OSC 2）设为 `hf · <会话主题>`，可配置关闭，不强行恢复（复用器自管 tab 标题）。
+
+Orca 的 **OSC 9999** 目前只有第三方 agent 实现可考（Caudra 文档：Orca 从 agent 输出读取该序列，含 `sessionId` 与子代理行；teru 博客给出 `agent:start/status/stop` 形态），Orca 官方文档未公开语法——**列为观察项**，不先写；待官方或源码确认后，复用同一状态机加一个编码器即可。Rex 的 OSC 7501 已足够覆盖其「agentic inbox」价值，不需要 Rex 私有接口。
+
+**P4 · 结构化输出 / nushell（轻采纳）**
+
+补 `hf doctor --json`、`hf models --json`（`prompt`/`search` 已有），输出带 `schema_version`、stdout 纯 JSON、诊断走 stderr；`config export` 已可 JSON。文档给 nushell `extern` + `@structured [--format=json] { from json }` 片段即可零代码接入。不实现 `nu-plugin`（协议按 Nu 版本锁定，升级即断，维护成本 > 收益），不内嵌 nu 语言；`bash` 工具仍走系统 shell（POSIX/cmd/pwsh），nushell 用户自行 `nu -c`。
+
+**P5 · 观察项（不排期）**
+
+ACP v2 Preview（SDK `unstable_protocol_v2`）：`usage_update`、subagent child sessions、`session/resume` 回放、compaction update、`elicitation/create`、display-only terminal——等 v2 转稳定且 T3/Orca 实测通过再翻，届时 §1 的子代理可经 v2 child session 原生展示。Orca OSC 9999（同上）。`orca`/`wezterm cli` 作为外部工具：经既有外部工具注入（`prompt.rs render_external_tools`）与 AGENTS.md 指令即可，不在 hf 内建编排命令。T3 的 “outside agents over MCP” 与 §10.3 loopback MCP host 是反方向，按需评估。
+
+**分相路线**：P1 ACP v1（T3 本地 command 实测 → Orca 实测 → 官方 test kit）→ P2 JSONL（与 P1 共用映射）→ P3 OSC 7501 + 兜底 → P4 `--json` 补齐 → P5 观察。验收：ACP 侧新建 thread/流式文本与工具卡/权限批准与拒绝/cancel/会话重载全通；`hf prompt --jsonl | jq -c .` 每行可解析且 nushell `from json` 直通；伪终端夹具断言 OSC 字节（不依赖真实终端），真机 Rex/iTerm2/kitty 状态可见、wezterm 通知可见、`off` 时零字节；`cargo test --workspace` + clippy 零告警；REPL/`hf prompt` 旧输出不变。
+
+**明确不做**：不做编排器/任务 DAG/跨机器调度（交给 Orca/T3）；不实现 worktree fleet（§17 第三层仅在评估后考虑，且优先复用 git 而非 Orca）；不复刻 Rex server/mux 或 wezterm mux 协议；不实现 nu 语言/nu-plugin；不把 mission/job registry/store schema 暴露给 ACP/Session 工具（沿 §18 接口边界原则）；不复制任何外部项目代码（只对接协议）。
+
+**回退与迁移**：全部为新增路径——`hf acp`、`--jsonl`、OSC、`--json` 均可独立开关/不使用；无数据迁移（复用现有 session/段/归档格式）；若 ACP SDK 引入依赖冲突，P1 单独回退，不影响 P2–P4。
+
+**来源（2026-11-27 核实）**：ACP 官网 [overview](https://agentclientprotocol.com/protocol/overview)、[v2 overview](https://agentclientprotocol.com/protocol/v2/overview)、[registry](https://agentclientprotocol.com/get-started/registry)、[clients](https://agentclientprotocol.com/get-started/clients)、[Rust SDK](https://docs.rs/agent-client-protocol/5.6.0/agent_client_protocol/)；T3 Code [README](https://github.com/pingdotgg/t3code)、[providers-acp](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-acp.md)、[architecture](https://github.com/pingdotgg/t3code/blob/main/docs/internals/01_architecture.md)；Orca [README](https://github.com/stablyai/orca)、[CLI overview](https://orca.dev/docs/cli/overview)、[native chat](https://orca.dev/docs/agents/native-chat)；Rex [program-status 规范](https://www.superlogical.com/rex/docs/build/program-status) 与 [Mitchell 发布文](https://mitchellh.com/writing/program-status-osc7501)；wezterm [multiplexing](https://wezterm.org/multiplexing.html)、[cli](https://wezterm.org/cli/cli/index.html)、[notification_handling](https://wezterm.org/config/lua/config/notification_handling.html)；nushell [externs](https://www.nushell.sh/book/externs.html)、[plugins](https://www.nushell.sh/book/plugins.html)。第三方佐证仅 OSC 9999 现状：[Caudra notifications](https://caudra.ai/docs/notifications/)、[teru](https://teru.sh/blog/claude-code-terminal)。
+### 21. 发布版本与资产命名的跨平台统一（2026-11-27 批次，迁移方案，未落地）
+
+**用户命题**：当前版本/资产格式是否要提前调整，使 Windows、其他系统与其他包管理器都能统一识别；若需改动则先写入路线图，后续迁移。
+
+**结论**：**版本号与 tag 格式不改，资产命名建议改**。版本串 `1.7.0` + tag `v1.7.0` 已是各包管理器通用的 SemVer 形态；真正阻碍「多系统 + 多包管理器零配置识别」的是资产名 `heartflow-<ver>-win-amd64.zip` 只描述 Windows、且没有 Linux/macOS 资产。中间位 0..99→99 进位才升 major 的规则仍是合法 SemVer，排序（1.99.0 < 1.100.0 < 2.0.0）无歧义，不因包管理器而改。
+
+**现状（源码实证）**：
+- 版本单点：根 `Cargo.toml` 的 `[workspace.package] version`（release 提交为 `1.7.0`）；tag `v1.7.0`；`hf --version` 输出版本号；release.sh 已保证 tag = CHANGELOG = Cargo 版本。
+- 资产：`heartflow-<版本>-win-amd64.zip`（`release.yml:140`），`hf.exe` 位于包根；同发 `<zip>.sha256`（`:144`）与 `SHA256SUMS.txt`（`:167`），并签 SLSA/in-toto 构建溯源（`:172`）。
+- 消费面：scoop manifest 用 `win-amd64` URL + hash（`bucket/heartflow.json:21`）；mise 的 `github:` 后端 2026-11-14 实测可自动选中该 zip 并 `hf --version` 成功；Homebrew/WinGet/apt 等尚无对应资产或清单。
+
+**各包管理器的识别要求（官方文档核实）**：
+
+| 消费面 | 版本要求 | 资产要求 | 当前状态 | 判决 |
+|---|---|---|---|---|
+| mise `github:` | tag 去 `v` 即版本 | 按 OS/arch 打分选资产，支持 `asset_pattern`/`platforms` | Windows 可自动识别（实测） | 可零改；target triple 更稳 |
+| scoop | 任意版本字符串 + URL/hash | 任意 zip | 已可用 | 不改 |
+| cargo-binstall | crate 版本 | 默认 `{name}-{target}-v{version}` 或 `[package.metadata.binstall]` 自定义 | 不匹配默认式 | 若启用，加自定义 `pkg-url` |
+| aqua registry | 版本约束 | `asset` 模板 + `replacements`（amd64→x86_64、windows→pc-windows-msvc） | 需逐项配置 | target triple 后近零配置 |
+| Homebrew | Formula 版本 | 任意 URL，通常 `tar.gz` | 无 macOS 包 | 待构建矩阵 |
+| WinGet | 清单版本 | `InstallerUrl` + `Architecture` + `InstallerSha256`，URL 任意 | 无清单 | 待清单，与命名无关 |
+
+**推荐格式（迁移目标）**：`heartflow-<semver>-<rust-target>.<ext>`，压缩包内 `hf.exe`/`hf` 置根（mise 会自动剥单层目录）：
+
+```
+heartflow-1.7.0-x86_64-pc-windows-msvc.zip
+heartflow-1.7.0-x86_64-unknown-linux-gnu.tar.gz
+heartflow-1.7.0-aarch64-unknown-linux-gnu.tar.gz
+heartflow-1.7.0-x86_64-apple-darwin.tar.gz
+heartflow-1.7.0-aarch64-apple-darwin.tar.gz
+```
+
+`SHA256SUMS.txt` 覆盖全部资产，每个资产另发 `<asset>.sha256`；GitHub attestation 继续对全部资产签发。tag 保持 `v<semver>`，资产名内不带 `v`（`{version}` 模板与 `pkg-url` 默认式都按无 `v` 的版本取，URL 里的 tag 前缀由模板显式加）。
+
+**迁移分相（不在本批改 CI）**：
+1. **V0（现在）**：冻结当前格式，先让 mise/scoop 两条 Windows 通道稳定；不新增资产名。
+2. **V1（下一版，双写）**：release.yml 同时上传旧名与新 target-triple 名（Windows zip 一份内容两份名，约 +8MB）；`bucket/heartflow.json` 与文档切到新名，旧名保留 1–2 个版本供既有链接/缓存使用。
+3. **V2（可选，独立批次）**：加 Linux x86_64/aarch64 与 macOS x86_64/arm64 构建矩阵，统一 tar.gz；先解决交叉编译/签名/测试成本，再谈 Homebrew。
+4. **V3（按需求）**：旧名下线；启用 `cargo-binstall` 的 `[package.metadata.binstall]`；WinGet 清单 PR；aqua registry 条目。每项都消费同一套资产，不造专属包。
+
+**验收**：`mise x github:SantaChains/heartflow@<ver> -- hf --version`；scoop 装新旧名均成功；`SHA256SUMS.txt` 与逐资产 `.sha256` 对全部资产可验；双写期间旧 URL 仍 200；GitHub Release 资产数与矩阵一致；不改变 `hf --version` 输出语义。
+
+**明确不做**：不改 SemVer/tag 形态（不引入 CalVer、不加 `1.7` 短 tag、资产名不混入 `v`）；不改中间位进位规则；不为每个包管理器单独编译/打包；不把 `win-amd64` 继续扩散到新平台；不在本批动 release.yml。
+
+**回退**：V1 只增资产与改文档/manifest，旧名保留即天然回退；若新名选错，manifest 指回旧 URL 即可；V2 构建矩阵独立开关，失败不影响 Windows 发布。
+
+**来源（2026-11-27 核实）**：mise [github backend](https://mise.jdx.dev/dev-tools/backends/github)、[registry](https://mise.jdx.dev/registry)；cargo-binstall [SUPPORT.md](https://github.com/cargo-bins/cargo-binstall/blob/main/SUPPORT.md)；aqua [registry style guide](https://aquaproj.github.io/docs/develop-registry/registry-style-guide/)；WinGet [manifest](https://learn.microsoft.com/en-us/windows/package-manager/package/manifest)。
+

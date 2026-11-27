@@ -139,7 +139,25 @@ next_section = "ctrl+pagedown"  # 切换到下一个会话分区（标签页）�
 prev_section = "ctrl+pageup"    # 切换到上一个会话分区（标签页）
 new_section = "ctrl+t"          # 新建一个独立会话分区（自带运行时、会话文件与队列）
 help = "f1"                     # 打开/关闭按键参考浮层（列出每个动作的当前绑定键与说明，只读，回合运行中亦可查阅）
+steer_submit = "ctrl+s"         # 把当前输入注入运行中的回合（steer，路线图 §11.2 P-D）
+queue_panel = "ctrl+q"          # 打开/关闭队列面板
 ```
+
+`steer_submit` 与 `queue_panel` 是 §1 队列/引导面的键位；两者都可设 `[]` 解绑。
+
+## 状态行开关（config.toml `[status]`）
+
+回合末 usage 行的四段显示可独立开关，热重载生效：
+
+```toml
+[status]
+context_bar = true     # ctx 段：10 格 ▮▯ 进度条 + 百分比 + 绝对用量
+cache_hit = true       # in/out/cache 命中明细
+cost = true            # 成对 price_in/price_out 时的 req/session 成本估算
+session_total = true   # session 累计用量
+```
+
+四项的占用口径不同：进度条取最后一次请求的计费输入（事后真相），auto-compact 半窗阈值取 estimated-tokens（事前估计）；两数分叉是设计，不是 bug。
 
 ## Shell 行为（settings.toml）
 

@@ -1,3 +1,5 @@
+<!-- llms-desc: 全部环境变量清单：provider 密钥与基址、权限模式、上下文压缩、job 并发、超时、代理与诊断开关。 -->
+
 # 环境变量
 
 | 变量 | 作用 |
@@ -7,7 +9,7 @@
 | ZAI_API_KEY / ZHIPU_API_KEY / MOONSHOT_API_KEY / DASHSCOPE_API_KEY / OPENAI_API_KEY | 内置 zai（智谱国际）/ zhipu / kimi / qwen / openai provider 的密钥 |
 | DEEPSEEK_BASE_URL / ZAI_BASE_URL / ZHIPU_BASE_URL / MOONSHOT_BASE_URL / DASHSCOPE_BASE_URL / OPENAI_BASE_URL / ANTHROPIC_BASE_URL | 重定向内置 provider 的基址（镜像/自建端点免改配置切换）；优先级位于显式 config `base_url` 之下、内置默认之上 |
 | HEARTFLOW_LOG | 日志级别门，默认 warn，输出至 stderr |
-| HEARTFLOW_PERMISSION_MODE | read-only / workspace-write（交互式默认）/ full（非交互默认）；另接受 plan 与 auto（=full）。REPL 内 /mode 可切换前三个，plan 由 /plan 进入 |
+| HEARTFLOW_PERMISSION_MODE | 六值：read-only / workspace-write（交互式默认）/ full（非交互默认）/ plan / spec / loop；auto = full。REPL 内 /mode 可切全部六值；plan 另由 /plan 进入、spec 由 /spec 进入、loop 由 /mode loop 或 autopilot 进入。spec/loop 的策略白名单回落见 known-issues KI-007 |
 | HEARTFLOW_SHELL | 覆盖 bash 工具的 shell 程序 |
 | HEARTFLOW_AUTO_COMPACT_TOKENS | 模型上下文窗口 tokens；设后即启用回合内 `>50%` 预压缩，未设则回退到 `config.toml` 的 `[provider] context_window`，两者皆无则关闭。用 `hf --provider NAME models` 查窗口 |
 | HEARTFLOW_COMPACT_TRIGGER | 窗口模式下的软触发口径：`half-window`（默认，估算 ≥ 窗口/2）/ `ds4`（估算 ≥ 85%×窗口，或剩余 ≤ min(8192, 窗口/4)）。仅在窗口模式生效；绝对阈值模式不受影响 |
