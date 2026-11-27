@@ -19,6 +19,19 @@ name: Release
 on:
   push:
     branches: [main]
+    # 只在会改变二进制的路径上触发;docs/README/scripts 等单独 push 不再空跑发布链。
+    # 语义门仍由 scripts/release.sh 把关(区间内需有 feat/fix 且命中同一组代码路径)。
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "scripts/release.sh"
+      - "cliff.toml"
+      - "cliff.release.toml"
+      - ".github/workflows/release.yml"
+      - ".github/actions/**"
   workflow_dispatch: # 仅用于发布失败后重试,concurrency 锁防与 push 重叠
 
 concurrency:

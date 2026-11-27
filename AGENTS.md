@@ -269,11 +269,15 @@ ConfigWatcher 在 crates/cli/src/config.rs，每回合边界按 mtime 逐面探�
 
 版本语义：feat: 触发 minor，fix: 触发 patch。! 或 BREAKING CHANGE: 也只进 minor，中间位允许 0..99，只有 99 需要进位时才升 major。release.sh 的 plan 统一改写，cliff.toml 仍先产 major 供识别。chore、docs、test、ci、style、build 不入正文且 plan job 秒级短路。提交 scope 用 crate 名，例如 feat(tools): ...。
 
+发版代码门：区间内除 feat/fix/BREAKING 外，还必须命中 `crates/**`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 或 `.cargo/**`；纯 docs/scripts/bucket 改动即使写成 feat/fix 也不产 tag/Release。release.yml 的 push `paths` 只是同一组路径的预过滤，最终以 release.sh 的 `range_has_code_change` 为准。
+
 crates.io 上裸名 api、runtime、mcp、tools、store、commands 已被占用，内部 crate 统一挂 heartflow- 前缀发布。[lib] name 与源码 use 保持不变，靠 [workspace.dependencies] 的 package = 重命名。认证走仓库 secret CRATES_IO_TOKEN。单 crate 失败自动重试，429 退避，already uploaded 幂等跳过。版本一次性，同版本不可重发。
 
 续发场景：publish 中途失败时 tag 与 Release 已建，重跑整链会因 tag 之后无 feat/fix 判 released=false 而短路。改用 RELEASE_TAG=<tag> RELEASE_BUMP=<bump> bash scripts/release.sh publish。
 
 机器人提交 chore(release): vX.Y.Z [skip ci] 自动同步 Cargo.toml、Cargo.lock、CHANGELOG，打 tag，建 Release。勿手工仿写。
+
+发布正文分工：`release-notes.md` 用 `cliff.release.toml`，只留新功能/缺陷修复/性能优化/不兼容变更，保持短而新；`CHANGELOG.md` 用 `cliff.toml` 全量归档。`release-notes.md` 仍是 gitignored 的本地/CI 产物，不提交。
 
 Windows amd64 便携 zip 随发布上传，内含置于包根的 hf.exe、.sha256 与 SHA256SUMS。SLSA provenance 不在 release assets 里。attest-build-provenance@v4（release.yml）把它存进仓库 attestations API，用 gh attestation verify <zip> -R <repo> 验证。2026-11-21 澄清：此前文档误写为随发布上传的资产。
 

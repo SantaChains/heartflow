@@ -4,11 +4,13 @@ archive/
 .trae/
 .zcode/
 
+
+.screenshots/
 target/
 .heartflow/
 .tmp-validator
 
-# 发布脚本本地预演产物(scripts/release.sh),不入库
+# 发布脚本产物:只含当前版本,作 GitHub Release body;完整历史在已入库的 CHANGELOG.md
 release-notes.md
 
 # mdBook 构建产物与生成的 llms 索引(docs/src 才是源),不入库
@@ -20,6 +22,9 @@ mdbook_serve.err
 
 # 本地个人笔记/参考资料,不随仓库发布
 openmemory.md
+openmemory copy.md
+openmemory.bak.md
+openmemory.md.bak
 ref.md
 error.md
 
@@ -28,7 +33,6 @@ error.md
 .prompt-dump.txt
 
 .workbuddy/
-openmemory copy.md
 *.bak
 
 panic_budget.json

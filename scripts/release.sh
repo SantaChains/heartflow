@@ -8,6 +8,8 @@
 #
 # 版本语义(与 cliff.toml、AGENTS.md 对齐):
 #   feat: → minor   fix: → patch   chore/docs/test/ci/style/build 等不触发发版
+#   且区间内必须命中 crates/**、Cargo.toml、Cargo.lock、rust-toolchain.toml、.cargo/** 才发版:
+#   纯文档/脚本/清单改动即使写成 feat/fix 也不产生 tag/Release。
 #   `!` 或 BREAKING CHANGE: 同样只进 minor:中间位允许 0..99,只有它需要
 #   从 99 进位到 100 时才升major(即 1.42.0 → 1.43.0 → … → 1.99.0 → 2.0.0)
 #
@@ -99,12 +101,29 @@ range_has_release_commit() {
   grep -qE '^(feat|fix)(\([^)]*\))?:|^[a-z]+(\([^)]*\))?!:|BREAKING CHANGE' <<<"$log_src"
 }
 
+# 区间内是否动到会改变二进制或构建输入的路径。纯文档/脚本/清单改动不发版,
+# 避免 fix(docs): 或 feat(scripts): 这类提交产出空壳 Release。
+range_has_code_change() {
+  local last="$1" files
+  if [ -n "$last" ]; then
+    files="$(git diff --name-only "${last}..HEAD")"
+  else
+    files="$(git ls-files)"
+  fi
+  grep -qE '^(crates/|\.cargo/)|^Cargo\.toml$|^Cargo\.lock$|^rust-toolchain\.toml$' <<<"$files"
+}
+
 do_plan() {
   local last base raw next l lm lmi n nm nmi bump
   last="$(git describe --tags --abbrev=0 2>/dev/null || true)"
   if ! range_has_release_commit "${last:-}"; then
     emit_output released false
     note "no release-related commits since ${last:-initial}, skip release"
+    return 0
+  fi
+  if ! range_has_code_change "${last:-}"; then
+    emit_output released false
+    note "release-related commits since ${last:-initial} touch no crates/Cargo files, skip release"
     return 0
   fi
   base="${last:-v0.0.0}"
@@ -150,6 +169,12 @@ do_plan() {
     # First-ever release: 1.0.0 by design, outside the carry rule.
     next="v${raw#v}"; bump=major
   fi
+  # 防呆:本地分支落后/标签已存在时,plan 会按旧 tag 重算出已发布版本。
+  # 直接拒绝,避免 publish 阶段撞 tag 或产出空壳 Release。
+  if git rev-parse -q --verify "refs/tags/${next}" >/dev/null 2>&1; then
+    note "computed tag ${next} already exists; branch behind or tags out of sync — refusing duplicate release"
+    exit 1
+  fi
   emit_output released true
   emit_output bump "$bump"
   emit_output tag "$next"
@@ -177,7 +202,9 @@ do_publish() {
   # notes/CHANGELOG to that exact tag. Avoids git-cliff's auto-bump path (which
   # re-derives the prefix and, pre-first-release, aborts on the tag_pattern
   # check) and guarantees CHANGELOG version == tag == Cargo.toml version.
-  git-cliff --unreleased --tag "$tag" -o release-notes.md
+  # Release Notes 用短配置(只 feat/fix/perf + 破坏性变更);CHANGELOG 仍用 cliff.toml 全量归档。
+  # --unreleased --tag 固定本次版本,两条路径互不干扰。
+  git-cliff --unreleased --tag "$tag" --config cliff.release.toml -o release-notes.md
 
   if [ "$dry" = "1" ]; then
     git restore Cargo.toml Cargo.lock

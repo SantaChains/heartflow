@@ -2,6 +2,7 @@
 # 版本语义:feat→minor、fix→patch;!/BREAKING CHANGE 由 release.sh 统一归入 minor,
 # 中间位 0..99 用尽才升 major(git-cliff 仍会先给出 major,plan 阶段改写)
 # chore/docs/test/ci/style/build 及 chore(release) 机器人提交不入正文
+# 本配置产完整归档 CHANGELOG.md;GitHub Release Notes 用 cliff.release.toml(只 feat/fix/perf + 破坏性)。
 # 提交 scope 约定为 crate 名:runtime / api / tools / mcp / store / commands / cli
 
 [changelog]
