@@ -54,6 +54,16 @@ switch with: /model NAME
 
 `HEARTFLOW_PERMISSION_MODE` 接受同样的六值。注意 `permission_policy_for_mode_in` 的策略白名单只覆盖 `read-only`/`workspace-write`/`full`/`auto`/`plan`，`spec`/`loop` 传入会回落到 workspace-write 策略；两档的实际约束分别由 `SpecPrompter` 与 autopilot 在回合层实现（已知问题 KI-007）。
 
+## Hermes 任务环
+
+`/plan approve` 之后进入任务环。任务的逐条执行与验证遵循以下纪律。
+
+- 逐任务在新鲜上下文里执行。复用同一 runtime，仅重置会话消息，绝不重连 MCP。
+- 验证是确定性的，不设 judge。判据只看工具错误与完成标记。
+- 失败按三级处理：先重试，再换策略，仍失败则询问用户升级。
+
+新鲜上下文的构造细节与复盘落盘已见于权限模式节和会话文档，此处不重复。
+
 ## 检查点（shadow-git 快照）
 
 写类工具（`write_file` / `edit_file` / `apply_patch`）执行前自动把整个项目提交进一个**独立影子 git 仓库** `~/.heartflow/checkpoints/<项目哈希>`——你自己的 git 仓库不会被触碰。影子仓库始终以 `--git-dir` + `--work-tree` 显式寻址，强制 `core.autocrlf=false`（防恢复时改写行尾），身份/签名/hook 全部覆盖，项目自身 `.gitignore` 照常生效，`.heartflow/` 会话数据永不入库。

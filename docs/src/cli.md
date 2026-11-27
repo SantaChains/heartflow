@@ -23,6 +23,8 @@ hf -v | -V | --version                            打印版本号
 
 `hf -p` 是 `hf prompt` 的短写法，参数与 stdin 语义完全一致。`hf prompt` 的 TEXT 省略时从 stdin 读提示词；`hf search` 的 `--limit` 默认 20。
 
+`hf doctor` 校验配置解析、目录可写、provider 与密钥，并对历史库跑完整性体检。`--fix` 建缺失目录、把坏配置备份移开。`--ai` 请内置模型给修复建议。历史库体检的判据见 sessions.md。
+
 ## 交互契约与退出码
 
 - **交互式**：无参数或 `hf chat` 打开 REPL（唯一能弹确认的模式）。

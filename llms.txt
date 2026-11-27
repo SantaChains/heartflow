@@ -18,11 +18,13 @@
 - [Agent 资产](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/agent-assets.md): 仓库指令文件以 `AGENTS.md`（含 `AGENTS.local.md`、逐级向上到仓库根）为主注入系统提示词；仅当同目录没有 `AGENTS.md` 时才回退读取旧名 `CLAUDE.md`（排他回退，避免双注入）；`hf init` / REPL `/init` 生成中性的 `AGENTS.md` 骨架。规则与技能分用户层与项目层，项目同名覆盖用户。
 - [环境变量](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/env-vars.md): 全部环境变量清单：provider 密钥与基址、权限模式、上下文压缩、job 并发、超时、代理与诊断开关。
 - [架构](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/architecture.md): Workspace 结构（`crates/*`，依赖单向 `cli → {provider, runtime, api, tools, mcp, store, commands}`，`provider → {api, runtime}`；`runtime` 不感知传输细节）：
+- [原生工具与外部 CLI 感知](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/tools.md): 外部 CLI 工具按需感知。系统提示词只广播主机上确已安装的非交互文本过滤器：`jq`、`yq`、`gron`、`jc`、`rg`、`fd`、`tree`、`tokei`、`hyperfine`、`difft`、`xsv`、`gh`。
 - [接入 MCP 服务](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/mcp-servers.md): heartflow 既是 MCP **客户端**（挂载外部工具），本身也是一个可被别的 agent 调用的终端工具。本页讲如何给 hf 挂上现成的文档类 MCP 服务，让 agent 在写代码时拉到最新 API 文档。
 - [AI 文档集成](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/ai-integration.md): 本页记录 heartflow 面向"文档可被人和 AI 工具消费"的整套适配：文档站点（mdBook → GitHub Pages）、API 文档（rustdoc）、`llms.txt`、Context7 与 DeepWiki。地基是 `docs/` 下的 mdBook——其余各项都从中派生。
 - [路线图存档：先不做与研究借鉴](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/roadmap-deferred.md): 本文件收纳**当前不执行**的内容：外部项目调研与借鉴判决（B 组全部）、「明确不做」清单、次级评估项。主文件 [roadmap.md](roadmap.md) 只保留活动面。任何条目升级为活动时，移回主文件并在状态总览登记。
 - [已知问题登记（待修复清单）](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/known-issues.md): 本文件登记 heartflow 已观察到的**缺陷与体验问题**。按用户指令（2026-10-22）建立的登记纪律：条目登记时一律先**只登记、不修复**（状态「登记未修复」）；修复须先真机复现并核实根因，再回填根因与 commit（状态「已修复」）。每个条目含：现象、环境·复现、影响、根因核实（登记时为「疑点·待查位置」假设，修复时回填实证）、登记日期、状态。
 - [发布前 QA 清单](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/release-qa.md): ds4 `QA_BEFORE_RELEASES.md` 纪律的本仓落地（roadmap §4）：每次发版前逐项勾选。分四段——本地硬门禁、离线行为仲裁、冒烟、真机陪测与发版流程。**任何一项不过就停**：发布逻辑靠 `scripts/release.sh` 共用事实源，但质量判断在这里。
+- [致谢与第三方代码](https://raw.githubusercontent.com/SantaChains/heartflow/main/docs/src/acknowledgements.md): 本项目部分工具脚本与设计取舍参考 jcode。jcode 采用 MIT License，Copyright (c) 2025 Jeremy Huang。
 
 ## Optional
 

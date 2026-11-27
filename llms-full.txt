@@ -16,7 +16,7 @@ Rust 实现的终端 AI agent。二进制命令 `hf`，在 REPL 中通过流式�
 
 ## 它能做什么
 
-- **真流式**：SSE 增量经 mpsc 通道推送，思考与正文实时渲染，markdown 与代码高亮输出。
+- **真流式**：SSE 增量经 mpsc 通道推送，思考与正文实时渲染。markdown 做渲染，代码块按主题角色做轻量行级着色（完整语法高亮依赖已在 7d81c80 移除）。
 - **三方言**：Anthropic 消息协议、OpenAI Chat Completions 与 OpenAI Responses（`/v1/responses`）；内置 DeepSeek，自定义 provider 通过 `[provider.NAME]` 的 `protocol` 选方言，可接任意兼容端点。
 - **原生工具**：bash、read/write/edit_file、glob/grep/search_files、apply_patch、todo_write、ask_user、web_fetch（SSRF 防护）等。
 - **MCP 支持**：JSON-RPC 2.0 双传输——本地 stdio 与远程 Streamable-HTTP/SSE。
@@ -106,6 +106,8 @@ hf --provider deepseek
 
 无参数启动即进入 REPL。输入基于 ratatui 内联视口（保留原生 scrollback、真实光标供 CJK/IME 候选）：Enter 发送，Shift/Alt+Enter 或 Ctrl+J 换行，输入 `/` 在下方弹出可选命令列表，命令后敲空格（如 `/model `）进一步弹出该命令的参数候选（模型/权限模式/会话序号）（↑/↓ 选择、高亮项按 Enter 或 Tab 补全、Esc 取消高亮；无高亮时 Enter 原样发送），空闲时 ↑/↓ 翻历史，Ctrl+C 取消当前回合（空闲行则仅清空），`/exit` 退出。
 
+输入用 ratatui 内联视口，保留原生 scrollback 与真实光标，以支撑 CJK/IME 候选。命令列表需要一个高度随候选增减的内联视口。stock `Viewport::Inline` 的高度在构造时固定，一改高度就整屏 clear。因此 `crates/cli/src/viewport_term.rs` 按 astrcodey/codex 的 resize-reflow 思路实现了动态高度的行内视口终端。它只用 ratatui 公开的 `Backend`/`Buffer`，零新依赖。非 `/` 路径仍锁定 2 行。
+
 > **进不去 REPL / 输出乱码？** 几乎都是终端环境问题而非程序故障。一是密钥只在别的 shell 会话里设过：在**当前**终端重新 `export`（Windows 用 `setx` 后要重启终端），再 `hf doctor` 复核 provider 与密钥是否解析成功。二是 Windows 控制台默认 GBK 代码页把 UTF-8 显示成乱码（库内字节始终正确）：执行 `chcp 65001` 或 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`，并换用支持中文的等宽字体即可。
 
 
@@ -137,6 +139,8 @@ hf -v | -V | --version                            打印版本号
 ```
 
 `hf -p` 是 `hf prompt` 的短写法，参数与 stdin 语义完全一致。`hf prompt` 的 TEXT 省略时从 stdin 读提示词；`hf search` 的 `--limit` 默认 20。
+
+`hf doctor` 校验配置解析、目录可写、provider 与密钥，并对历史库跑完整性体检。`--fix` 建缺失目录、把坏配置备份移开。`--ai` 请内置模型给修复建议。历史库体检的判据见 sessions.md。
 
 ## 交互契约与退出码
 
@@ -211,6 +215,16 @@ switch with: /model NAME
 `/mode` 认六值：`read-only` / `workspace-write` / `full`（`auto` 归一为 `full`）三档基础权限，工具级覆盖、REPL 内热切换；另三档是工作模式——`plan` 硬门禁仅可写 `.heartflow/plans/*.md`，审批后进入 Hermes 任务环逐任务在新鲜上下文执行，收尾把复盘写入 `.heartflow/reflections/`；`spec` 经 `SpecPrompter` 仅允许写 `.heartflow/specs/` 下的 Markdown（研究先行、不实现）；`loop` = full + autopilot 自主续跑。`read-only`/`plan`/`spec` 三档自动放行标注为只读的 MCP 工具。
 
 `HEARTFLOW_PERMISSION_MODE` 接受同样的六值。注意 `permission_policy_for_mode_in` 的策略白名单只覆盖 `read-only`/`workspace-write`/`full`/`auto`/`plan`，`spec`/`loop` 传入会回落到 workspace-write 策略；两档的实际约束分别由 `SpecPrompter` 与 autopilot 在回合层实现（已知问题 KI-007）。
+
+## Hermes 任务环
+
+`/plan approve` 之后进入任务环。任务的逐条执行与验证遵循以下纪律。
+
+- 逐任务在新鲜上下文里执行。复用同一 runtime，仅重置会话消息，绝不重连 MCP。
+- 验证是确定性的，不设 judge。判据只看工具错误与完成标记。
+- 失败按三级处理：先重试，再换策略，仍失败则询问用户升级。
+
+新鲜上下文的构造细节与复盘落盘已见于权限模式节和会话文档，此处不重复。
 
 ## 检查点（shadow-git 快照）
 
@@ -326,7 +340,7 @@ protocol = "openai"          # anthropic | openai(兼容别名 openai-compatible
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"   # 只写环境变量名；也可用 api_key 直接内联明文（导出时永不写出）
 auth_token_env = "DEEPSEEK_AUTH_TOKEN"  # 可选：Bearer token 来源变量
-model = "deepseek-chat"
+model = "deepseek-flash"
 max_tokens = 4096              # 缺省 4096
 reasoning_effort = "high"      # 思考等级：openai 协议直传，anthropic 协议映射为 extended thinking 预算
 context_window = 65536         # 模型上下文窗口 tokens，驱动回合内 >50% 预压缩（等价于 HEARTFLOW_AUTO_COMPACT_TOKENS，后者优先）
@@ -345,7 +359,7 @@ env = { "NODE_OPTIONS" = "--max-old-space-size=512" }  # 子进程环境变量
 url = "https://mcp.example.com/stream" # 与 command 二选一；两者都缺则跳过并告警
 headers = { "X-Tenant" = "acme" }      # 额外请求头；值支持 ${ENV_VAR} 展开
 bearer_token_env = "SEARCH_MCP_TOKEN"  # 从此环境变量读 Bearer token（为空则不发）
-read_only = true                       # 声明该 server 工具均只读：read-only/plan 模式下也放行
+read_only = true                       # 声明该 server 工具均只读：read-only/plan/spec 三档模式下均放行
 ```
 
 `[provider]` 的字段全部可选，未识别字段仅记 debug 日志，坏字段跳过而不阻断启动；`version` 高于当前 schema（1）时按现有 schema 解析并告警。
@@ -395,6 +409,8 @@ no_proxy = ["internal.corp"]        # bypass：主机、.后缀、IP、CIDR、*
 ## provider/模型目录（provider.toml）
 
 `~/.heartflow/provider.toml` 是 provider 与模型的**目录**（已知宇宙的注册表），**不是活动配置**：它从不决定某回合打哪个端点——那始终由 `config.toml`（或 `--provider`/环境变量）解析选定。目录只服务三件事：REPL `/model` 的状态行与参数补全、`/model` 切换后的模型留档，以及给 `hf --provider NAME` 一份可发现的候选。
+
+内置目录种子随版本更新。2026-10 刷新至 GLM-5.3、Kimi-K3.1、Qwen3.8、deepseek-flash 这一代。
 
 三层合并（后者按模型 id 覆盖前者）：
 
@@ -485,6 +501,10 @@ fold_thinking = true     # 流式思考是否默认折叠（过程而非产出�
 frame_budget_ms = 80     # 重绘节流窗口（毫秒）；启动时读取，会话中改动下次运行生效
 ```
 
+## 上下文压缩
+
+压缩时生成的摘要按近期加权保留细节。每块预算 80 到 240 字。越靠近存活窗口的轮次，保留的细节越多。
+
 
 ---
 
@@ -496,7 +516,7 @@ frame_budget_ms = 80     # 重绘节流窗口（毫秒）；启动时读取，�
 
 快照旁的 `<id>.jsonl` 是只读的追加段：头部记录它所扩展的快照长度，其后每行一条 JSON 消息；段缺失、不可读或不可信时降级为只用快照并给出提示，绝不让恢复失败。
 
-镜像以每会话稳定的键写入（进程级，与 JSON 文件命名解耦），故一次对话在库中是一行、随回合**增量追加**新消息（`append_messages` 仅写尾部），而非每回合重刷一份全量快照。当回合使转录缩短（compact）或原地改动已镜像行（`/pin` 翻标志、任务环重置换种子）时自动回退全量重写。JSON 始终权威，被拒的追加从不丢失或重复历史。
+镜像以每会话稳定的键写入（进程级，与 JSON 文件命名解耦），故一次对话在库中是一行、随回合**增量追加**新消息（`append_messages` 仅写尾部），而非每回合重刷一份全量快照。当回合使转录缩短（compact）或原地改动已镜像行（`/pin` 翻标志、任务环重置换种子）时自动回退全量重写。JSON 始终权威，被拒的追加从不丢失或重复历史。逐回合镜像的开销从 O(会话长度) 降到 O(新增消息)。镜像基数漂移时，追加会在不动一行的前提下被拒绝，并即时回退全量。
 
 因为库是从 JSON 派生的缓存，`hf doctor` 会对其跑一次结构体检（只读、非破坏）：默认用完整的 `PRAGMA integrity_check`，仅当库超 64 MiB 才降级为 `quick_check`。检出损坏时不会静默改数据，而是提示"JSON 转录仍为权威，删除 `heartflow.db` 即会在下次保存时重建检索索引"。
 
@@ -586,6 +606,7 @@ crates/
 ├── commands  请求/响应数据结构
 ├── store     系统级 SQLite 历史库：FTS5 全文检索、用量聚合、事务写入、best-effort 镜像
 ├── provider  provider 配置解析与协议桥接（阻塞 api 客户端 → 异步 TurnStream）
+├── proxy     统一出站代理解析与路由：config/环境变量/系统代理优先级、Clash 风格规则匹配
 └── cli       hf 入口：REPL、配置、渲染、输入编辑
 ```
 
@@ -598,6 +619,48 @@ crates/
 ## 健壮性
 
 connect/read 双超时、子进程 `kill_on_drop`、全链路 UTF-8（BOM 剥除、非 UTF-8 字节经 `chardetng` 嗅探 + `encoding_rs` 解码 GBK 等遗留码页、CJK 宽度对齐）、工具输出 32K 截断、缓存目录剪枝；工具入参执行前用 `jsonschema` crate 做完整 JSON-Schema 校验。
+
+Windows 侧对 PowerShell 输出做编码前缀处理，避免 UTF-8 字节被错误解码成乱码。
+
+转发 provider 之前先对 MCP schema 做规整：object 类型补 `properties`，array 类型补 `items`，单元素的 type 联合折叠为单个类型。规整后的 schema 再送往 provider，避免严格校验端拒收合法但不完整的工具描述。
+
+## 终端伴侣（mascot）
+
+REPL 内置一个小机器形象，纯几何、零素材、零第三方动画库，实现在 `crates/cli/src/mascot.rs`。它呼应 agent 状态。
+
+- 启动横幅用 braille 点阵。每格 2×4 子像素，与 ratatui `Canvas`/`Marker::Braille` 同源编码。它绘出会呼吸、浮动的圆脸，并随节律眨眼。
+- 横幅右侧用同一 half-block 管线绘制项目标识 Hiraeth。3×5 像素字体 @2× 光栅化，I 用窄形单列茎。整幅纯点阵数据，零字体依赖，77 列内不折行。
+- 空闲输入框右端有一枚单行眼睛伴侣。终端过窄时自动隐藏，从不挤占输入。
+- 工具运行状态行用扫描表情替代通用 spinner。
+- 渲染借鉴 TermAVG 的像素缓冲到终端格点编码分层。
+- 动画由临界阻尼弹簧积分器驱动，与所参考的 JS 实现同一类数学。仅在时钟或状态变化时重算，配合 ratatui diff 使静帧开销近零。
+- 造型全为自绘几何与点阵，不含外部素材或商标，配色沿用主题。
+- 半块真彩合成作为 ratatui 全屏重构 P4 的升级路径预留。
+- `idle`/`thinking`/`busy`/`done`/`error` 五态状态机与多行彩色投影是就绪的公共 API。随 ratatui 状态栏 P4-c.3 接入后全量点亮。
+
+
+---
+
+<!-- file: tools.md -->
+
+# 原生工具与外部 CLI 感知
+
+## 工具行为
+
+- `apply_patch` 做跨多文件的事务式编辑。先全量校验，再写入。任一 `old_string` 缺失或有歧义，整批不落盘。
+- `web_fetch` 带 SSRF 防护。只接受 http/https。拒绝内网、回环、云元数据地址。HTML 抽取为 markdown，保留标题、列表、代码与链接结构。
+- `web_search` 是免 key 的 DuckDuckGo 文本检索。返回排序后的标题、链接与摘要引用。
+- `write_file`、`edit_file`、`apply_patch` 的输出用 `similar` 生成真正的行级带上下文 unified diff，不是整文件旧新转储。
+- `search_files` 用 `nucleo` 做模糊路径检索。
+- `search_documents` 仅当外部 `rga` 在 PATH 上时才下发。它直读 zip/tar/docx/pdf/epub 内的文本。
+
+## 外部 CLI 感知
+
+外部 CLI 工具按需感知。系统提示词只广播主机上确已安装的非交互文本过滤器：`jq`、`yq`、`gron`、`jc`、`rg`、`fd`、`tree`、`tokei`、`hyperfine`、`difft`、`xsv`、`gh`。
+
+约定首次使用前先运行 `<tool> --help` 学习当前 flag，不臆测参数。
+
+交互式与装饰性 TTY 工具归人类终端，不进 agent 提示：`fzf`、`git-delta`、`less`。原因是这些能力已由原生 `search_files` 与 `apply_patch` 覆盖。
 
 
 ---
@@ -1241,7 +1304,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - [CONTRIBUTING.md](https://github.com/SantaChains/heartflow/blob/main/CONTRIBUTING.md)：开发环境、本地质量门、panic 预算棘轮、提交规范与发版语义、PR 流程、接口面同步清单、架构边界
 - [AGENTS.md](https://github.com/SantaChains/heartflow/blob/main/AGENTS.md)：面向 agent 的完整仓库指令，两者冲突时以 AGENTS.md 为准
 
-一句话版本：提交前保证 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings -A clippy::pedantic`、`cargo test --workspace` 三条全绿，提交信息遵循 Conventional Commits（`feat:` 触发 minor、`fix:` 触发 patch，scope 用 crate 名），Issue 与 PR 使用仓库提供的模板。
+一句话版本：提交前保证 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings -A clippy::pedantic`、`cargo test --workspace`、`cargo build --release` 四条全绿，提交信息遵循 Conventional Commits（`feat:` 触发 minor、`fix:` 触发 patch，scope 用 crate 名），Issue 与 PR 使用仓库提供的模板。
 
 ## License
 
@@ -1304,3 +1367,18 @@ ds4 `QA_BEFORE_RELEASES.md` 纪律的本仓落地（roadmap §4）：每次发�
 - 2026-10-23：compact 统计损坏测试写坏**进程级全局文件**，并行测试写回「治愈」损坏致偶发失败——磁盘断言必须走私有路径，共享全局态的测试模块须 ROOT_LOCK 串行化（jobs/mission 模式）。
 - 2026-10-24：jobs 槽位测试固定 120ms sleep 断言在满载并行下饿死——时序断言一律改有界轮询，不变量是状态不是时钟。
 - 2026-10-24：全量测试出现瞬时 FAILED 先复跑 3 次再定性；隔离复现通过 = 并行竞态嫌疑，修测试而非回滚代码。
+
+
+---
+
+<!-- file: acknowledgements.md -->
+
+# 致谢与第三方代码
+
+本项目部分工具脚本与设计取舍参考 jcode。jcode 采用 MIT License，Copyright (c) 2025 Jeremy Huang。
+
+- `scripts/check_panic_budget.py` 衍生自 jcode 的同名脚本。三模式棘轮骨架（`--list`、`--update`、门禁比对）沿袭自 jcode。按花括号计数跳过内联 `#[cfg(test)]` 模块的手法也沿袭自 jcode。
+- 本项目在其上扩展了 justified 第三类与 `panic-ok: <理由>` 标注机制。刻意合理的 panic 与待消除的真债由此可区分。
+- 若干架构取舍的比对评估见 `best.dev.md`：预算棘轮、命令风险分级、压缩两档阈值、隔离影子环境。其中引用的 jcode 源码均标注文件与行号。
+- jcode 的 MIT 许可全文随仓库记录于根 `NOTICE`。上游原文在 `1jehuang/jcode/LICENSE`。
+- 本项目自身以 Apache License 2.0 开源。Apache-2.0 覆盖本项目代码，MIT 覆盖衍生部分，两者不冲突。

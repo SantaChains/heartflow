@@ -17,6 +17,7 @@
 # 架构与集成
 
 - [架构](architecture.md)
+- [原生工具与外部 CLI 感知](tools.md)
 - [接入 MCP 服务](mcp-servers.md)
 - [AI 文档集成](ai-integration.md)
 
@@ -27,3 +28,4 @@
 - [已知问题登记](known-issues.md)
 - [贡献与质量门](contributing.md)
 - [发布前 QA 清单](release-qa.md)
+- [致谢与第三方代码](acknowledgements.md)

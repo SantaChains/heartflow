@@ -12,7 +12,7 @@ protocol = "openai"          # anthropic | openai(兼容别名 openai-compatible
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"   # 只写环境变量名；也可用 api_key 直接内联明文（导出时永不写出）
 auth_token_env = "DEEPSEEK_AUTH_TOKEN"  # 可选：Bearer token 来源变量
-model = "deepseek-chat"
+model = "deepseek-flash"
 max_tokens = 4096              # 缺省 4096
 reasoning_effort = "high"      # 思考等级：openai 协议直传，anthropic 协议映射为 extended thinking 预算
 context_window = 65536         # 模型上下文窗口 tokens，驱动回合内 >50% 预压缩（等价于 HEARTFLOW_AUTO_COMPACT_TOKENS，后者优先）
@@ -31,7 +31,7 @@ env = { "NODE_OPTIONS" = "--max-old-space-size=512" }  # 子进程环境变量
 url = "https://mcp.example.com/stream" # 与 command 二选一；两者都缺则跳过并告警
 headers = { "X-Tenant" = "acme" }      # 额外请求头；值支持 ${ENV_VAR} 展开
 bearer_token_env = "SEARCH_MCP_TOKEN"  # 从此环境变量读 Bearer token（为空则不发）
-read_only = true                       # 声明该 server 工具均只读：read-only/plan 模式下也放行
+read_only = true                       # 声明该 server 工具均只读：read-only/plan/spec 三档模式下均放行
 ```
 
 `[provider]` 的字段全部可选，未识别字段仅记 debug 日志，坏字段跳过而不阻断启动；`version` 高于当前 schema（1）时按现有 schema 解析并告警。
@@ -81,6 +81,8 @@ no_proxy = ["internal.corp"]        # bypass：主机、.后缀、IP、CIDR、*
 ## provider/模型目录（provider.toml）
 
 `~/.heartflow/provider.toml` 是 provider 与模型的**目录**（已知宇宙的注册表），**不是活动配置**：它从不决定某回合打哪个端点——那始终由 `config.toml`（或 `--provider`/环境变量）解析选定。目录只服务三件事：REPL `/model` 的状态行与参数补全、`/model` 切换后的模型留档，以及给 `hf --provider NAME` 一份可发现的候选。
+
+内置目录种子随版本更新。2026-10 刷新至 GLM-5.3、Kimi-K3.1、Qwen3.8、deepseek-flash 这一代。
 
 三层合并（后者按模型 id 覆盖前者）：
 
@@ -170,3 +172,7 @@ tool_inline_lines = 3    # 工具输出行数 ≤ 此值时默认展开，否则
 fold_thinking = true     # 流式思考是否默认折叠（过程而非产出，故默认折叠）
 frame_budget_ms = 80     # 重绘节流窗口（毫秒）；启动时读取，会话中改动下次运行生效
 ```
+
+## 上下文压缩
+
+压缩时生成的摘要按近期加权保留细节。每块预算 80 到 240 字。越靠近存活窗口的轮次，保留的细节越多。
