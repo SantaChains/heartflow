@@ -6,7 +6,7 @@
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）与 §23（GPUI GUI 取舍），全文在 `docs/history/roadmap-designs-pending.md`。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）与 §25（系统提示词 v2 复盘），全文在 `docs/history/roadmap-designs-pending.md`。
 
 > **状态总览（2026-11-27）**：
 > | 工作流 | 状态 | 下一动作 |
@@ -28,6 +28,8 @@
 > | §21 发布资产命名统一 | 迁移方案 | V0 冻结，V1 双写待排期 |
 > | §22 外部 agent 桥梁与接口统一 | 调研定案 | 三条既有接缝对接；不内嵌网关与配置切换器 |
 > | §23 GPUI GUI 封装 hf | 调研定案 | 前置 §20 P1；GUI 独立仓走 ACP 客户端 |
+> | §24 长回答静默截断 | 事故定案 | P1 provider 映射 `finish_reason`/`stop_reason` → Truncated |
+> | §25 系统提示词 v2 | 复盘+调研定案 | P1 信任边界/完成判据/去冗余；P2 八场景回放验证 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |
@@ -41,7 +43,7 @@
 | 本文件（docs/src/roadmap.md） | 状态总览、活动面摘要、轻量候选 | 每次开工先读 |
 | `../history/roadmap-active-sections.md` | 原 §1/§4/§6 正文（代码实证与设计判据，状态已提炼进本文件总览） | 需要原文依据时 |
 | `../history/roadmap-research-archive.md` | 原 §1/§4 的外部项目借鉴研究（pi-subagents / kimi-code / ds4 等） | 需要设计依据时 |
-| `../history/roadmap-designs-pending.md` | 原 §12–§21 未落地设计定案 | 裁决是否实施时 |
+| `../history/roadmap-designs-pending.md` | 原 §12–§25 未落地设计定案 | 裁决是否实施时 |
 | `../history/roadmap-hardbone-archive.md` | 原 §11 已落地执行序列 | 回溯历史决策时 |
 | `roadmap-deferred.md` | 先不做清单与研究借鉴 | 评估候选时 |
 
