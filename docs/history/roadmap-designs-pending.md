@@ -579,3 +579,64 @@ P2（用户可见摘要 + 压缩质量）
 **回退**：所有新行为走配置开关；Session 新字段 serde default，旧版本读取忽略；摘要写失败只降级为“不记录”，不影响回合；压缩保护若触发断言失败，回退到旧压缩路径并明确告警。
 
 **来源（2026-11-28 核实）**：本仓上述行号与 `docs/history/系统提示词编写原则研究.md`；Anthropic《Effective context engineering for AI agents》（compaction、structured note-taking、sub-agent 三类上下文策略，https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents）；Anthropic《The components of agent memory》（transcript/log + 离线巩固/reflection，https://www.anthropic.com/research/components-of-agent-memory）；Claude Code session management（fresh context / subagent 隔离，https://claude.com/blog/using-claude-code-session-management-and-1m-context）；本仓 plan 模式的 `build_task_seeds` / `task_memory_note` 既有实现（`plan.rs:186-204`）。
+
+### 27. 分级上下文注入、去重与主动提醒：Agent 能力 vs 系统支撑能力（2026-11-28 调研定案，未落地）
+
+**现状（源码实证）**：heartflow 的上下文注入是“全量、每回合、无账本”的平面结构，规模一上来就同时踩 context rot、重复注入和提示词越权三个坑。
+- 静态提示词之后，`build()` 依次追加 project context、rules、skills、runtime config、memory、turn context（`prompt.rs:100-163`）。`AGENTS.md` / `AGENTS.local.md` 全文注入且无字节上限（`prompt.rs:278-300`）；`.agent/rules/*.md` 最多 32 个、每个 32KB，全部以 “These rules are durable instructions; they always apply” 注入（`agent_assets.rs:9-10`、`prompt.rs:354-364`）；memory 每层 3KB、总 6KB（`prompt.rs:423-425`、`480-484`）。只有 skills 做对了渐进披露：只注入名字/描述/路径，正文让模型用 `read_file` 读（`prompt.rs:366-380`、`agent_assets.rs:64-110`）。
+- 去重只做了“文件名/技能名覆盖”，没有内容级去重：同一段规范同时出现在 AGENTS.md、`.agent/rules/`、`MEMORY.md` 时会原样注入三遍；`CLAUDE.md` 只做了“同目录有 AGENTS 才排他”的路径级去重（`prompt.rs:283-297`），不解决跨层重复。
+- 工具定义是全量注入：原生工具 + 每个已连接 MCP server 的全部工具，每个请求都下发完整 schema（`tool_exec.rs:343-357`）；没有 deferred tool / tool search，MCP 越多，系统提示越大。
+- 每回合的 mission reminder、mode、todo 继续提示都以追加段注入（`turn.rs:505-524`、`conversation.rs:1452-1458`），没有“本回合已注入 / 本会话已提醒”的账本，也没有“当前输入与 mission 无关就沉默”的判据。
+- 没有注入清单：用户与开发者看不到“这一轮到底注入了哪些块、多少字节、为什么注入”，只能靠 `hf system-prompt` 看最终文本，无法定位重复和预算黑洞。
+
+**业界可借鉴的技术（按可落地性排序）**：
+1. **Agent Skills 的三级渐进披露**：元数据常驻、正文按需、资源再按需；官方明确目标是“很多技能也不淹没上下文”（Anthropic Agent Skills）。heartflow 的 skills 已经接近这一层，缺的是“触发匹配 + 全文只在命中时读”的显式契约与预算。
+2. **Claude Code 的记忆层级 + 子目录按需加载**：企业/项目/用户/会话分层，子目录 `CLAUDE.md` 在读到该目录文件时才加载，而不是启动时全量注入（Claude Code memory docs）。对应 heartflow：AGENTS/rules 按目录、按任务命中加载，不再祖先链全量常驻。
+3. **MCP 渐进式工具发现**：先用 `tools/list` 拿定义但不注入，提供轻量 `search_tools` 元工具，命中后才把完整 schema 放进上下文（MCP Client Best Practices；Claude Tool Search 的 `defer_loading`）。这是解决 MCP 工具膨胀的标准做法，且不隐藏参数。
+4. **Context engineering 四操作**：write / select / compress / isolate（LangChain）；配合 Chroma 的 Context Rot 结论——模型不会均匀使用长上下文，输入越长可靠性越差，且信息位置比“是否在场”更重要。结论：不是“能塞就塞”，而是按层选择、压缩、隔离。
+5. **主动记忆 / 提醒控制器**：Proactive Memory Agent（arXiv 2607.08716）把记忆做成独立控制器：定期从轨迹更新结构化记忆库，再决定“注入一条简洁提醒”还是“保持沉默”，专门对抗 long-horizon 的 behavioral state decay；MARS（arXiv 2503.19271）用 Ebbinghaus 遗忘曲线做记忆衰减。对应 heartflow：提醒不是每回合固定注入，而是有谓词、有冷却、有沉默默认。
+6. **指令层级与能力层防御**：Instruction Hierarchy（arXiv 2404.13208）把 system/developer/user/untrusted 分级；CaMeL（arXiv 2503.18813）把“控制流/数据流”与“能力”从模型里拿出来，用系统层 capability 限制工具调用。对应 heartflow：AGENTS/rules 是 operator 约束而非授权；安全与权限必须由系统能力保证，不能靠提示词祈使句。
+
+**架构设计：把“上下文”做成有类型、有预算、有账本的管线，而不是字符串拼接**：
+
+| 层 | 内容 | 注入时机 | 预算/去重 |
+|---|---|---|---|
+| T0 Kernel | 身份、安全、权限边界、输出契约 | 永远 | 固定小预算；不可被项目文件覆盖 |
+| T1 Session | 项目约束（AGENTS/rules 摘要）、当前任务、最近摘要、环境 | 会话开始 + 变更时 | 内容 hash 去重；同 key 高优先级胜出；变更才重注入 |
+| T2 On-demand | 技能全文、规则全文、记忆条目、文档、MCP/长工具 schema | 任务命中或工具调用时 | 不常驻；按需 `read_file` / `search_tools` / `load_context`；加载后记账 |
+| T3 Turn | 当前用户请求、mode/mission、todo diff、上下文变更/截断提醒 | 每回合，谓词为真才注入 | 当前请求永久保护；提醒去重 + 冷却 + 每回合上限 |
+
+1. **`ContextSource` 抽象**：每个来源声明 `id / trust(system|operator|project|data) / priority / budget / cache_key / when(turn) / render(turn)`；管线统一做 collect → normalize → hash 去重 → 同 key 冲突裁决 → 预算分配 → 渲染 → manifest。T0 预留预算，T1 次之，T2 只在剩余预算内加载，T3 不得挤掉当前请求。
+2. **内容级去重**：对规范化后的正文取 hash；AGENTS/rules/MEMORY/摘要出现同一段内容时只保留 trust 最高、priority 最高的一份，manifest 记录“被谁压制”。跨回合维护 `injected_hashes`，稳定块不重复下发；动态块只在内容变化时替换。
+3. **按需化改造**：AGENTS/rules 超预算时改为“目录索引 + 命中文件全文”（或把规则编译成短约束行）；memory 改为条目化索引（标题/标签/时间/来源），按当前请求关键词 + 最近使用 + 显式 pin 选 top-K；MCP 工具超过阈值走 deferred schema + `search_tools`，核心工具始终在。
+4. **提醒控制器（先确定性，后智能）**：P0 用事件谓词，不额外调模型——当前请求不在 transcript、任务状态变化、同一工具/同一文件重复操作、项目上下文 hash 变化、预算 >80%、mission 与当前输入无关；每条提醒带 `reason / ttl / cooldown`，默认沉默，每回合最多 1–2 条。P2 再评估独立小模型做“该不该提醒”的判断（Proactive Memory Agent 模式），但必须可解释、可关闭。
+5. **遗忘策略**：摘要/记忆条目带 TTL 与重要性；低价值摘要按时间衰减，约束/用户 pin 永不衰减；删除只删索引不删原始记录（可回溯）；禁止“摘要的摘要”无限递归。
+6. **可观测性**：新增 `hf system-prompt --explain`（或 `/context`）输出本轮 manifest：来源、层、trust、字节、hash、是否命中、被谁去重、剩余预算；这是调提示词和排查“为什么模型没看到”的基础设施，不靠猜。
+
+**Agent 能力 vs 系统为 Agent 支撑的能力（必须先分清，否则提示词会替系统背锅）**：
+
+| 能力 | 归属 | 现状问题 | 改造方向 |
+|---|---|---|---|
+| 权限、沙箱、危险操作拦截 | 系统保证 | 提示词里写“不要做危险操作”，但真正生效靠 permission | 系统硬门禁；提示词只解释边界，不承担执法 |
+| 上下文选择、预算、去重、缓存 | 系统保证 | 当前全量拼接，模型自己“忽略无关内容” | 本节管线；模型只收到选好的块 |
+| 截断/错误/重试检测 | 系统保证 | §24 的静默截断就是系统漏报 | provider 映射 + 运行时告警 |
+| 任务状态、todo、mission 记账 | 系统保证（结构化） | 内存态、跨请求串味 | §26 持久账本 + 请求分区；模型只读写结构化状态 |
+| 验证执行 | 共享 | 提示词要求“验证”，但没有执行器/钩子 | 系统提供 check runner/hook 并记录结果；模型选择验证项 |
+| 计划、取舍、代码修改 | Agent 判断 | 不应由系统硬编码 | 提示词给判据；系统提供工具与反馈 |
+| 记忆写入 | 共享 | 目前只有手动 `/remember` | 模型提议摘要，系统校验/落盘；用户批准写 MEMORY |
+| 安全编码（注入/XSS） | Agent 判断 + 系统能力 | 只有口号 | 系统提供参数化 API/转义工具/扫描；提示词给具体规则 |
+
+一句话：**系统负责“不可能让模型忘、不能让模型越权”的事；Agent 负责“需要判断、需要取舍”的事。** 现在很多提示词条款是在让模型模拟系统能力（记住 todo、别重复、别越权、别忘当前请求），既不可靠又浪费注意力；应把可执行部分下沉到运行时，提示词只保留选择与解释。
+
+**分阶段**：
+- P0（与 §26 P0 同批）：manifest + 内容 hash 去重 + 当前请求保护 + 提醒账本；先量化每轮各来源 token，不改注入内容。
+- P1：T0/T1/T2/T3 分层；AGENTS/rules 超预算按需加载；memory 条目化 top-K；`--explain` 可见。
+- P2：MCP/长工具 deferred schema + `search_tools`；缓存前缀稳定性测试（稳定块 hash 不变）。
+- P3：确定性提醒控制器上线；评估独立记忆控制器；TTL/衰减与 pin。
+- P4：系统能力矩阵落地（check runner/hook、任务账本、权限审计），提示词 v2 只描述判断。
+
+**验收指标**：同一请求的注入字节下降 ≥30% 且关键约束召回不降；重复块字节为 0；当前请求在压缩后保留率 100%；无关 mission 提醒注入为 0；提醒 precision（被采纳/被注入）可观测；MCP 工具 50+ 时系统提示不线性膨胀；`--explain` 能回答“为什么这轮没有某条规则”。
+
+**明确不做**：P0 不引入向量库/embedding 检索（先用 hash/关键词/结构化索引，避免依赖与隐私面）；不做隐藏式提示词改写（所有注入可解释、可关闭）；不把项目文件当授权源；不为了省 token 隐藏工具参数 schema（deferred 只延迟加载，加载后完整）；不让提醒控制器每回合额外调一次大模型（P0 确定性优先）。
+
+**来源（2026-11-28 核实）**：本仓 `prompt.rs` / `agent_assets.rs` / `tool_exec.rs` / `turn.rs` 上述行号；Anthropic Agent Skills 文档（三级加载：metadata → 全文 → 资源，https://console.anthropic.com/docs/en/agents-and-tools/agent-skills/overview）；Claude Code memory（四层记忆 + 子目录按需加载，https://code.claude.com/docs/en/memory）；MCP Client Best Practices（Progressive Tool Discovery，https://modelcontextprotocol.org/docs/develop/clients/client-best-practices）；Claude Tool Search（`defer_loading`，https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool）；LangChain《Context Engineering》（write/select/compress/isolate，https://blog.langchain.com/context-engineering-for-agents/）；Chroma《Context Rot》（https://research.trychroma.com/context-rot）；Proactive Memory Agent（arXiv 2607.08716）；MARS（arXiv 2503.19271）；Instruction Hierarchy（arXiv 2404.13208）；CaMeL（arXiv 2503.18813）；Anthropic《Effective context engineering for AI agents》。
