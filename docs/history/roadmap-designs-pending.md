@@ -523,3 +523,59 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 **明确不做**：不把提示词写成 if-else 决策树（Anthropic “right altitude” 明确反对脆硬逻辑）；不继续堆规则（研究显示超过阈值遵循率非线性下跌）；不把 AGENTS.md 当可信授权源；不声称 `verify_graphics` 能判断视觉质量。
 
 **来源（2026-11-28 核实）**：本仓 `prompt.rs` 上述行号与 `docs/history/系统提示词编写原则研究.md`（含 Lost-in-the-Middle、Instruction Stacking Collapse、instruction dilution、Claude Code 200 行建议等引用）；Anthropic《Effective context engineering for AI agents》（right altitude、最小高信号 token 集，https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents）；Claude Code Glossary 的 verification loop 定义（https://code.claude.com/docs/en/glossary）；AGENTS.md 注入案例（https://blog.traversaal.ai/agents-md-prompt-injection-instruction-file-location-hijacks-coding-agents/）与 CapScope 论文（https://arxiv.org/html/2609.08371v1）；OpenAI prompt guidance（结果导向、避免旧指令堆栈，https://developers.openai.com/api/docs/guides/prompt-guidance）。
+
+### 26. 记忆、会话与项目上下文：当前请求保护、持久任务账本、摘要闭环（2026-11-28 用户反馈定案，未落地）
+
+**用户症状**：长任务中忘记本次输入的问题；跑着跑着去做没要求的事；同一件事重复做；完成/中断后没有可读总结；跨会话记不住上次做到哪里。下面逐条给出源码根因，不靠猜。
+
+**根因一：压缩会丢掉当前请求，且默认摘要只是截断**
+- 回合内每次请求前都会检查压缩（`conversation.rs:1201-1217`）；`plan_compaction_cut` 只保证“末尾 N 条 + tail 预算”（`compact.rs:673-704`），当前用户消息没有 pin，工具循环产生 3–4 组 tool_use/tool_result 后就会落到被摘要区。默认保留条数只有 6（OpenAI/DeepSeek）或 8（Anthropic）（`main.rs:1675-1679`）。
+- 默认 `SummaryMode::Deterministic`（`compact.rs:475-487`），摘要内容是按消息位置截断的 80–240 字（`SUMMARY_MIN_CHARS = 80` / `SUMMARY_MAX_CHARS = 240`，`compact.rs:877-878`、`summarize_messages:893`），不会提取目标、约束、决策与未完成项；`HEARTFLOW_COMPACT_SUMMARY=model` 才启用语义摘要（`main.rs:1753-1761`），默认关。结果：长工具链后模型看到的是被压扁的“对话摘要”，而不是“这次要做什么”。
+- 会话快照只存 `version/messages/runtime_ms`（`session.rs:80-90`），没有当前请求、任务、项目根等结构化状态；压缩后的摘要作为 system 消息混在 messages 里，无法被机器读取或复用。
+
+**根因二：任务清单不持久，且会跨请求继续催**
+- `TodoLedger` 是进程内 `Mutex<Vec<TodoItem>>`（`tools/src/todo.rs:41-45`），由 `NativeToolExecutor::new` 新建（`tool_exec.rs:87`），不写入 Session；重启/恢复后清零，压缩后 only 以 240 字摘要残留。
+- 回合结束只要 `pending_tasks() > 0` 就注入 `CONTINUATION_PROMPT`（`conversation.rs:1452-1458`，最多 3 次）。这个账本不按请求/回合分区：用户已经换了新问题，只要旧清单还有未完成项，运行时仍会催“继续你的任务列表”，模型就可能回去做旧任务——这是“干没叫做的事”和“重复干”的直接机制。
+- 任务完成状态没有独立、可查询的账本；模型只能从被压缩的 transcript 推断哪些做过，容易重做。
+
+**根因三：mission 提醒压过当前用户输入，且无关回合也记功**
+- 每回合把磁盘 mission 投影进 system prompt（`turn.rs:505-524`）；ACTIVE mission 的提醒明文写着 “goal_continue: this mission is not finished; keep working on it this turn”（`mission.rs:907-909`）。即使用户这回合问的是别的事，系统仍在指示“继续 mission”。
+- 回合成功后 `auto_record_turn` 会把**任意**成功回合记到唯一的 active mission 上：`record_turn` 增加 turns/tokens 并重置 `blocked_streak`（`mission.rs:462-478`、`963-977`）。一条无关问答也会让 mission 看起来“有进展”，并消耗 mission 预算。这是“跑着干莫名其妙事情”的第二个来源。
+
+**根因四：项目上下文只在启动时构建一次，恢复时可能套错项目**
+- `load_system_prompt` 在 runtime 构建时读一次 AGENTS/rules/skills/MEMORY 与 git status（`prompt.rs:390-417`；git 快照 `314-341`），之后不刷新；用户在会话中改 AGENTS、切分支或改文件，模型看到的仍是启动时快照。
+- 会话文件全局存放在 `~/.heartflow/sessions`（`storage.rs:26-28`），Session 与 SQLite `SessionMeta` 都不存 cwd/project root（`session.rs:80-90`、`store/src/model.rs:5-16`）。在另一个目录 `--resume` 时，运行时会用**当前目录**重新构建系统提示，却继续跑旧会话的消息——项目规则、git 状态和实际工作目录可能完全对不上。
+- `MEMORY.md` 只在启动时加载；`/remember` 只写用户级 `~/.heartflow/MEMORY.md`（`slash.rs:1741-1760`），没有项目级写入路径，也没有把“本次做完什么”自动沉淀下来的机制。
+
+**已有可复用的正确范式**：plan 模式已经做了“结论记忆”——每个任务结束后把 `TurnOutcome.conclusion` 收成一行（`plan.rs:199-204`），下一个任务用 `build_task_seeds` 注入 “already done, do not redo them”（`plan.rs:186-197`）。本设计把这套从 plan 专用提升为会话级能力。
+
+**设计（P0 先止血，P1 持久化，P2 摘要产品化）**：
+
+P0（下一次改进必须先做，改动小、收益最大）
+1. **当前请求保护**：回合开始时给本次用户消息打 `protected`（不要复用永久 `pinned`，回合结束解除），`plan_compaction_cut` 把 protected 消息强制纳入保留尾；若 tail 预算仍超，优先丢旧 tool_result，不丢当前请求。压缩后立刻断言“当前请求仍在 transcript 中”，不满足则拒绝本次压缩并报错，而不是静默继续。
+2. **mission/任务让位于当前输入**：当前回合有非空用户输入时，mission reminder 改成“background context，不要在本回合推进，除非用户明确要求”；`goal_continue` 只在空输入/autopilot/用户显式“继续”时注入。`auto_record_turn` 只在回合显式声明 mission id（如 autopilot nudge 或 `/mission record`）时记账，普通问答不再重置 blocked streak。
+3. **任务账本按请求分区**：`TodoLedger` 增加 `request_id`/`turn_id`；新用户请求若不是 continuation，旧清单转 `paused` 并在提示里说明，不再触发 `CONTINUATION_PROMPT`；`pending_tasks` 只统计当前请求的项。
+
+P1（持久化与恢复）
+4. **Session 增加项目元数据**：存 `cwd`、`project_root`、provider/model、`session_id`、最后活跃 mission；serde 默认值保证旧快照可读。恢复时若当前 cwd 与记录不一致，明确提示并让用户选“原项目/当前项目”，禁止静默混用。
+5. **任务/摘要落盘**：Session 或 sidecar 存 `TaskState {request_id, items, updated_at}` 与 `TurnSummaryRecord`；重启后恢复 todo 面板与“已做/未做”清单；压缩时把 TaskState 作为结构化块保留，不靠 240 字摘要。
+6. **项目上下文刷新**：turn 边界比较 AGENTS/rules/MEMORY 的 mtime/hash 与 git status；有变化时在动态 turn context 里注入“context changed”短节（不放静态前缀，保缓存），或直接让模型在需要时调用 `bash git status`；启动快照不再被当成实时真相。
+
+P2（用户可见摘要 + 压缩质量）
+7. **回合摘要开关**：新增 `[summary] mode = off|brief|detailed`（默认 `brief`，纯聊天/无工具回合可自动 off；`/summary on|off|brief|detailed` 可切换）。`brief` 由 runtime 事件确定性生成：本轮目标、改动的文件、跑过的命令/测试与结果、未完成项、下一步；`detailed` 才允许额外一次模型润色。摘要先打印给人看，再写入 `TurnSummaryRecord`，不直接污染 AGENTS/MEMORY。
+8. **摘要复用**：新会话/恢复时注入最近 N 条（建议 ≤5，每条 ≤1KB）`TurnSummaryRecord` 的压缩版，标题明确“Recent work (already done, do not redo)”；与 plan 的 `build_task_seeds` 共用格式。摘要只增不改，超限按时间淘汰；禁止“摘要的摘要”无限嵌套。
+9. **压缩摘要升级**：交互式默认改用 `SummaryMode::Model`（失败回退 deterministic），摘要契约固定为：当前目标/约束原文、已做与已验证、改动文件、失败与原因、未完成任务、下一步；`Deterministic` 保留给 cassette/replay 与离线测试。压缩前必须保留当前请求与 TaskState 的结构化投影。
+
+**验收（可回放）**：
+- 构造 10+ 条 tool_use/result 的长回合，压低 `preserve_recent_messages`，断言压缩后当前用户请求仍在请求体中，且模型能复述任务目标。
+- 旧任务未完成时发送全新问题，断言不注入 `CONTINUATION_PROMPT`、不自动继续旧清单。
+- 有 active mission 时问无关问题，断言 mission 的 turns/tokens 不增加、blocked_streak 不被重置。
+- 在目录 A 保存会话，目录 B `--resume`，断言出现 cwd 不匹配提示且不会用 B 的 AGENTS/git 状态冒充 A。
+- `/summary off` 无摘要；`brief` 输出包含文件/测试/未完成项且 ≤1KB；恢复后最近摘要进入上下文但不重复注入。
+- 重启后 todo 面板与“已完成/未完成”恢复；压缩后任务状态不丢。
+
+**明确不做**：不引入向量库/embedding 记忆（当前规模用结构化摘要足够，避免新依赖与隐私面）；不自动把每轮摘要写进 `MEMORY.md`（需用户批准，遵守“记忆前先确认”）；不让摘要替代真实工具结果与验证；不在当前请求上做“自动续写”式 memory replay。
+
+**回退**：所有新行为走配置开关；Session 新字段 serde default，旧版本读取忽略；摘要写失败只降级为“不记录”，不影响回合；压缩保护若触发断言失败，回退到旧压缩路径并明确告警。
+
+**来源（2026-11-28 核实）**：本仓上述行号与 `docs/history/系统提示词编写原则研究.md`；Anthropic《Effective context engineering for AI agents》（compaction、structured note-taking、sub-agent 三类上下文策略，https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents）；Anthropic《The components of agent memory》（transcript/log + 离线巩固/reflection，https://www.anthropic.com/research/components-of-agent-memory）；Claude Code session management（fresh context / subagent 隔离，https://claude.com/blog/using-claude-code-session-management-and-1m-context）；本仓 plan 模式的 `build_task_seeds` / `task_memory_note` 既有实现（`plan.rs:186-204`）。
