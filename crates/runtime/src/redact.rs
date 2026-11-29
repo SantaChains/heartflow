@@ -160,6 +160,7 @@ fn redact_message(message: &ConversationMessage, literals: &[String]) -> Convers
             .collect(),
         usage: message.usage,
         pinned: message.pinned,
+        protected: message.protected,
     }
 }
 

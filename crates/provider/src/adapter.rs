@@ -1216,6 +1216,7 @@ mod tests {
                 }],
                 usage: None,
                 pinned: false,
+                protected: false,
             },
         ];
 
@@ -1354,6 +1355,7 @@ mod tests {
                 ],
                 usage: None,
                 pinned: false,
+                protected: false,
             },
         ];
 
@@ -1502,6 +1504,7 @@ mod tests {
                 }],
                 usage: None,
                 pinned: false,
+                protected: false,
             },
         ];
         let items = responses_input_items(&messages);
@@ -1530,6 +1533,7 @@ mod tests {
             ],
             usage: None,
             pinned: false,
+            protected: false,
         }
     }
 

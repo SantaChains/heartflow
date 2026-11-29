@@ -11,8 +11,9 @@ use std::io::{self, Write};
 use crossterm::style::Stylize;
 use provider::StatusConfig;
 use runtime::{
-    auto_record_turn, truncate_chars, turn_reminder, turn_token_budget, AgentEvent, ContentBlock,
-    ConversationMessage, ErrorKind, MessageRole, MissionLedger, PermissionPrompter, TokenUsage,
+    auto_record_turn_attributed, continue_nudge_mission_id, truncate_chars,
+    turn_reminder_with_input, turn_token_budget, AgentEvent, ContentBlock, ConversationMessage,
+    ErrorKind, MessageRole, MissionLedger, PermissionPrompter, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -507,7 +508,12 @@ pub(crate) async fn run_turn_interactive(
     // persisted — so a mission edited mid-turn is picked up next turn.
     let missions_root = crate::storage::sessions_dir().join("missions");
     let missions = MissionLedger::load(&missions_root).list();
-    let mission_section = turn_reminder(&missions);
+    // §26 P0: an autopilot nudge is an explicit continuation (same request,
+    // goal_continue still applies); any other non-empty input makes missions
+    // background context for this turn.
+    let nudge_mission_id = continue_nudge_mission_id(input_text);
+    let has_user_input = !input_text.trim().is_empty() && nudge_mission_id.is_none();
+    let mission_section = turn_reminder_with_input(&missions, has_user_input);
     // C-1 mode segment: the session's permission mode carries its own contract
     // (plan token-frugal / spec research-first / loop autonomous drive).
     let mode_section = mode_prompt_segment(&crate::storage::lock_state(state).mode);
@@ -545,7 +551,9 @@ pub(crate) async fn run_turn_interactive(
     if let Ok(summary) = &result {
         let tokens = u64::from(summary.turn_usage.input_tokens)
             .saturating_add(u64::from(summary.turn_usage.output_tokens));
-        if let Some(attention) = auto_record_turn(&missions_root, tokens) {
+        if let Some(attention) =
+            auto_record_turn_attributed(&missions_root, tokens, nudge_mission_id)
+        {
             println!("{}", format!("· {attention}").with(turn.theme.muted()));
         }
     }

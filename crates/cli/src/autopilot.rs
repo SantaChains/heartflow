@@ -258,6 +258,10 @@ mod tests {
         let nudge = continue_nudge(7);
         assert!(nudge.contains("m7"));
         assert!(nudge.contains("AUTO-CONTINUE"));
+        // Round-trip guard (§26 P0): the runtime parses this exact text to
+        // recognize an explicit continuation. If the format drifts, todo
+        // pausing and mission attribution both break silently.
+        assert_eq!(runtime::continue_nudge_mission_id(&nudge), Some(7));
     }
 
     #[test]

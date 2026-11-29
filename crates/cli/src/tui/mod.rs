@@ -79,9 +79,10 @@ use tokio_util::sync::CancellationToken;
 use tui_textarea::{CursorMove, TextArea};
 
 use runtime::{
-    auto_record_turn, turn_reminder, turn_token_budget, AgentEvent, ApiClient, ConversationRuntime,
-    MissionLedger, PermissionPromptDecision, PermissionPrompter, PermissionRequest, RuntimeError,
-    SteerMailbox, TokenUsage, ToolExecutor, TurnSummary,
+    auto_record_turn_attributed, continue_nudge_mission_id, turn_reminder_with_input,
+    turn_token_budget, AgentEvent, ApiClient, ConversationRuntime, MissionLedger,
+    PermissionPromptDecision, PermissionPrompter, PermissionRequest, RuntimeError, SteerMailbox,
+    TokenUsage, ToolExecutor, TurnSummary,
 };
 
 use crate::autopilot::{

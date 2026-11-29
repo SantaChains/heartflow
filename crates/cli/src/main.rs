@@ -41,9 +41,9 @@ use clap::Parser;
 use crossterm::style::Stylize;
 use inquire::Confirm;
 use runtime::{
-    execute_bash, is_dangerous_command, load_system_prompt, truncate_chars, AgentEvent,
-    BashCommandInput, CompactionConfig, ContentBlock, ConversationRuntime, MessageRole, Session,
-    TokenUsage, ToolSpec,
+    execute_bash, is_dangerous_command, load_system_prompt, load_system_prompt_with_manifest,
+    truncate_chars, AgentEvent, BashCommandInput, CompactionConfig, ContentBlock,
+    ConversationRuntime, MessageRole, Session, TokenUsage, ToolSpec,
 };
 use store::{role_str, SearchHit, SearchMethod, Store};
 use tokio_util::sync::CancellationToken;
@@ -298,7 +298,7 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let state = new_session_state();
     let mut restart = false;
     match cli.into_action()? {
-        Action::PrintSystemPrompt { cwd, date } => print_system_prompt(cwd, date),
+        Action::PrintSystemPrompt { cwd, date, explain } => print_system_prompt(cwd, date, explain),
         Action::ResumeSession {
             session_path,
             command,
@@ -531,8 +531,38 @@ fn os_platform() -> (String, String) {
     (info.os_type().to_string(), version)
 }
 
-fn print_system_prompt(cwd: PathBuf, date: String) {
+fn print_system_prompt(cwd: PathBuf, date: String, explain: bool) {
     let (os_name, os_version) = os_platform();
+    if explain {
+        match load_system_prompt_with_manifest(cwd, home_dir(), date, os_name, os_version) {
+            Ok((sections, manifest)) => {
+                println!("id | layer | trust | bytes | hash");
+                for section in &manifest.sections {
+                    println!(
+                        "{} | {} | {} | {} | {:08x}",
+                        section.id, section.layer, section.trust, section.bytes, section.hash
+                    );
+                }
+                println!(
+                    "total_bytes: {} / duplicate_bytes: {} / duplicate_pairs: {}",
+                    manifest.total_bytes,
+                    manifest.duplicate_bytes,
+                    manifest
+                        .duplicate_pairs
+                        .iter()
+                        .map(|(earlier, later)| format!("{earlier}={later}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                println!("{}", sections.join("\n\n"));
+            }
+            Err(error) => {
+                eprintln!("failed to build system prompt: {error}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
     match load_system_prompt(cwd, home_dir(), date, os_name, os_version) {
         Ok(sections) => println!("{}", sections.join("\n\n")),
         Err(error) => {
@@ -2167,7 +2197,8 @@ fn build_runtime_with_mcp(
 #[cfg(test)]
 mod tests {
     use super::{
-        compose_prompt, expand_attachments, mention_paths, write_agents_skeleton, Action, Cli,
+        compose_prompt, current_date, expand_attachments, mention_paths, write_agents_skeleton,
+        Action, Cli,
     };
     use clap::Parser;
     use std::path::PathBuf;
@@ -3510,6 +3541,15 @@ mod tests {
             Action::PrintSystemPrompt {
                 cwd: PathBuf::from("/tmp/project"),
                 date: "2026-04-01".to_string(),
+                explain: false,
+            }
+        );
+        assert_eq!(
+            action(&["hf", "system-prompt", "--explain"]),
+            Action::PrintSystemPrompt {
+                cwd: std::env::current_dir().expect("cwd"),
+                date: current_date(),
+                explain: true,
             }
         );
     }

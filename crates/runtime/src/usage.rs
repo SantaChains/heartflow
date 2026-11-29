@@ -153,6 +153,7 @@ mod tests {
                     cache_read_input_tokens: 0,
                 }),
                 pinned: false,
+                protected: false,
             }],
         };
 

@@ -34,6 +34,7 @@ fn fixture_transcript() -> Vec<ConversationMessage> {
             }],
             usage: None,
             pinned: false,
+            protected: false,
         });
     }
     for message in value["entries"][0]["request"]["messages"]
@@ -53,6 +54,7 @@ fn fixture_transcript() -> Vec<ConversationMessage> {
             blocks,
             usage: None,
             pinned: false,
+            protected: false,
         });
     }
     messages
@@ -97,12 +99,14 @@ fn main() {
             blocks: vec![ContentBlock::Text { text: ascii_block }],
             usage: None,
             pinned: false,
+            protected: false,
         },
         ConversationMessage {
             role: MessageRole::Tool,
             blocks: vec![ContentBlock::Text { text: cjk_block }],
             usage: None,
             pinned: false,
+            protected: false,
         },
     ];
 

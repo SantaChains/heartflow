@@ -883,6 +883,35 @@ pub fn turn_token_budget(missions: &[Mission]) -> Option<u64> {
 /// continue nudge — pausing is a deliberate choice the ledger should honor.
 #[must_use]
 pub fn turn_reminder(missions: &[Mission]) -> Option<String> {
+    // Yield mode is the safe default (roadmap §26 P0): when the caller has
+    // not told us the turn is an explicit continuation, never nudge the model
+    // away from what the operator just typed.
+    turn_reminder_with_input(missions, true)
+}
+
+/// Parse the mission id out of a loop-mode continuation
+/// message (see `crates/cli/src/autopilot.rs::continue_nudge`). Used by the
+/// turn entry and the CLI/TUI assembly to recognize an explicit continuation:
+/// it is the same request, so the todo ledger must not be paused and the turn
+/// is attributed to that mission. A malformed nudge yields `None` — never a
+/// panic — and is treated as ordinary input by callers.
+#[must_use]
+pub fn continue_nudge_mission_id(text: &str) -> Option<u64> {
+    let digits: String = text
+        .trim_start()
+        .strip_prefix("AUTO-CONTINUE: mission m")?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// Per-turn reminder with the §26 P0 attribution rule: with non-empty user
+/// input, active/blocked missions are background context only; with empty
+/// input (autopilot nudge, explicit continue) the original `goal_continue`
+/// contract is preserved so the loop can still drive the mission.
+#[must_use]
+pub fn turn_reminder_with_input(missions: &[Mission], has_user_input: bool) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     for mission in missions {
         if mission.budget_exhausted || mission.status == MissionStatus::Complete {
@@ -904,9 +933,11 @@ pub fn turn_reminder(missions: &[Mission]) -> Option<String> {
                 if let Some(attention) = budget_attention(mission) {
                     line.push_str(&format!(" — {attention}"));
                 }
-                line.push_str(
-                    " — goal_continue: this mission is not finished; keep working on it this turn",
-                );
+                line.push_str(if has_user_input {
+                    " — goal_continue: background context only; do not advance this mission unless the user explicitly asks"
+                } else {
+                    " — goal_continue: this mission is not finished; keep working on it this turn"
+                });
                 lines.push(line);
             }
             MissionStatus::Blocked => {
@@ -914,8 +945,13 @@ pub fn turn_reminder(missions: &[Mission]) -> Option<String> {
                     .blocked_reason
                     .as_deref()
                     .unwrap_or("unspecified blocker");
+                let blocked_hint = if has_user_input {
+                    " — background context; do not act unless asked: resolve the blocker, re-scope the mission, or pause it"
+                } else {
+                    " — decide this turn: resolve the blocker, re-scope the mission, or pause it"
+                };
                 lines.push(format!(
-                    "- m{} BLOCKED ({reason}): {} — criteria {satisfied}/{total} satisfied — {budget} — decide this turn: resolve the blocker, re-scope the mission, or pause it",
+                    "- m{} BLOCKED ({reason}): {} — criteria {satisfied}/{total} satisfied — {budget}{blocked_hint}",
                     mission.id, mission.objective
                 ));
             }
@@ -930,8 +966,12 @@ pub fn turn_reminder(missions: &[Mission]) -> Option<String> {
         return None;
     }
     let mut out = String::from(
-        "Mission ledger (per-turn reminder). The runtime injected this section: unfinished missions continue by default, completion requires every criterion verified. Update the ledger via /mission rather than declaring success in prose.\n",
+        "Mission ledger (per-turn reminder). The runtime injected this section: unfinished missions continue by default, completion requires every criterion verified. Update the ledger via /mission rather than declaring success in prose.",
     );
+    if has_user_input {
+        out.push_str(" The operator typed this turn: the missions below are background context only; do not advance them unless explicitly asked.");
+    }
+    out.push('\n');
     out.push_str(&lines.join("\n"));
     Some(out)
 }
@@ -961,18 +1001,29 @@ fn budget_summary(mission: &Mission) -> String {
 /// whose budget a turn burned is a guess, so the ledger is left untouched.
 /// Returns the needs-attention reminder, if any (the caller surfaces it).
 pub fn auto_record_turn(root: &Path, tokens_used: u64) -> Option<String> {
+    auto_record_turn_attributed(root, tokens_used, None)
+}
+
+/// Auto-account a finished turn against an *explicitly attributed* mission
+/// (roadmap §26 P0). Ordinary REPL turns pass `None` and are never recorded —
+/// an unrelated question must not advance a mission or reset its blocked
+/// streak. A loop-mode nudge passes its parsed mission id; the mission must
+/// still be Active, so a paused/complete mission is never billed.
+pub fn auto_record_turn_attributed(
+    root: &Path,
+    tokens_used: u64,
+    mission_id: Option<u64>,
+) -> Option<String> {
+    let id = mission_id?;
     let ledger = MissionLedger::load(root);
-    let active: Vec<u64> = ledger
-        .list()
-        .iter()
-        .filter(|mission| mission.status == MissionStatus::Active)
-        .map(|mission| mission.id)
-        .collect();
-    let [only] = active.as_slice() else {
+    if !ledger
+        .get(id)
+        .is_some_and(|mission| mission.status == MissionStatus::Active)
+    {
         return None;
-    };
+    }
     ledger
-        .record_turn(*only, tokens_used)
+        .record_turn(id, tokens_used)
         .ok()
         .and_then(|(_, attention)| attention)
 }
@@ -1188,7 +1239,46 @@ mod tests {
     }
 
     #[test]
-    fn auto_record_turn_accounts_the_single_active_mission_only() {
+    fn turn_reminder_yields_to_real_user_input_but_keeps_the_loop_nudge() {
+        let mut active = in_memory_mission(1, "ship the queue UI", MissionStatus::Active);
+        active.criteria = vec![free_criterion("feels done")];
+        let mut blocked = in_memory_mission(9, "unblock CI", MissionStatus::Blocked);
+        blocked.blocked_reason = Some("api quota".to_string());
+
+        let yielding = turn_reminder_with_input(&[active.clone(), blocked.clone()], true)
+            .expect("open missions");
+        assert!(
+            !yielding.contains("keep working on it this turn"),
+            "no goal nudge next to a real user question"
+        );
+        assert!(yielding.contains("background context only"));
+        assert!(!yielding.contains("decide this turn"));
+        assert!(yielding.contains("do not act unless asked"));
+
+        let driving = turn_reminder_with_input(&[active, blocked], false).expect("open missions");
+        assert!(driving.contains("keep working on it this turn"));
+        assert!(driving.contains("decide this turn"));
+        assert!(!driving.contains("background context"));
+
+        // The compatibility wrapper defaults to the safe (yield) mode.
+        assert_eq!(turn_reminder(&[]), None);
+    }
+
+    #[test]
+    fn parse_continue_nudge_id_is_defensive() {
+        let nudge =
+            "AUTO-CONTINUE: mission m7 is not complete. Continue working toward it autonomously.";
+        assert_eq!(continue_nudge_mission_id(nudge), Some(7));
+        assert_eq!(
+            continue_nudge_mission_id("AUTO-CONTINUE: mission m"),
+            None,
+            "no digits is not a panic"
+        );
+        assert_eq!(continue_nudge_mission_id("ordinary question"), None);
+    }
+
+    #[test]
+    fn auto_record_turn_attributed_accounts_only_the_named_active_mission() {
         let _guard = root_guard();
         let root = temp_root("auto-record");
         set_missions_root(Some(root.clone()));
@@ -1202,13 +1292,13 @@ mod tests {
             },
         );
 
-        // Exactly one active mission: the turn is attributed and the budget
-        // attention fires once the axis crosses 90%.
+        // Exactly one active mission: an explicitly attributed turn is recorded
+        // and the budget attention fires once the axis crosses 90%.
         assert!(
-            auto_record_turn(&root, 5).is_none(),
+            auto_record_turn_attributed(&root, 5, Some(1)).is_none(),
             "1/2 turns is under 90%"
         );
-        let after = auto_record_turn(&root, 5);
+        let after = auto_record_turn_attributed(&root, 5, Some(1));
         assert_eq!(
             after,
             Some(
@@ -1218,7 +1308,7 @@ mod tests {
         );
         // A third call keeps recording usage but stops reminding (D1.2).
         assert!(
-            auto_record_turn(&root, 5).is_none(),
+            auto_record_turn_attributed(&root, 5, Some(1)).is_none(),
             "reminders stop after exhaustion"
         );
         assert_eq!(
@@ -1231,22 +1321,48 @@ mod tests {
             "the mission stays open and keeps accounting"
         );
 
-        // Two active missions: attribution is a guess, so nothing is written.
+        // An explicit id is attributed even when a second mission is active;
+        // the unnamed one is left untouched.
         ledger.create(
             "second active mission",
             Vec::new(),
             MissionBudget::default(),
         );
-        let snapshot = |missions: &[Mission]| -> Vec<(u64, u64)> {
-            missions
-                .iter()
-                .map(|mission| (mission.id, mission.used.turns))
-                .collect()
-        };
-        let before = snapshot(&MissionLedger::load(&root).list());
+        let before_second = MissionLedger::load(&root)
+            .get(2)
+            .expect("m2 exists")
+            .used
+            .turns;
+        assert!(auto_record_turn_attributed(&root, 5, Some(1)).is_none());
+        let ledger_now = MissionLedger::load(&root);
+        assert_eq!(
+            ledger_now.get(1).expect("m1 exists").used.turns,
+            4,
+            "explicit id records against m1"
+        );
+        assert_eq!(
+            ledger_now.get(2).expect("m2 exists").used.turns,
+            before_second,
+            "unattributed mission untouched"
+        );
+
+        // The legacy wrapper has no id: an ordinary REPL turn never advances
+        // any mission's budget or blocked streak.
+        let before_none = MissionLedger::load(&root)
+            .get(1)
+            .expect("m1 exists")
+            .used
+            .turns;
         assert!(auto_record_turn(&root, 100).is_none());
-        let after_two = snapshot(&MissionLedger::load(&root).list());
-        assert_eq!(before, after_two, "ambiguous attribution writes nothing");
+        assert_eq!(
+            MissionLedger::load(&root)
+                .get(1)
+                .expect("m1 exists")
+                .used
+                .turns,
+            before_none,
+            "None attribution writes nothing"
+        );
         set_missions_root(None);
         drop_root(&root);
     }

@@ -12,6 +12,7 @@ use crate::compact::{
     should_compact_with_estimate, truncate_chars, CompactionConfig, CompactionResult, SummaryMode,
     ThresholdKind, TokenCalibration,
 };
+use crate::mission::continue_nudge_mission_id;
 use crate::permissions::{PermissionOutcome, PermissionPolicy, PermissionPrompter};
 use crate::prompt::SYSTEM_PROMPT_DYNAMIC_BOUNDARY;
 use crate::schema::validate_tool_input;
@@ -210,6 +211,12 @@ pub trait ToolExecutor: Send + Sync + 'static {
     fn pending_tasks(&self) -> usize {
         0
     }
+
+    /// Mark the start of a new user request in the plan ledger (roadmap §26
+    /// P0). Executors with a request-partitioned ledger pause unfinished items
+    /// from the previous request so they stop driving loop continuation. The
+    /// default is a no-op for executors without a ledger.
+    fn begin_request(&self) {}
 
     /// Flip the session's web-tool availability (roadmap C-1 联网三态; `0` on,
     /// `1` off, `2` local). Default: no web tools to flip, so nothing happens.
@@ -599,7 +606,11 @@ fn build_replay_messages(
                     )
                 })
             {
-                return message.clone();
+                // Verbatim tail: keep every transcript field except the
+                // turn-scoped protection marker, which is not a wire field.
+                let mut wire = message.clone();
+                wire.protected = false;
+                return wire;
             }
             let blocks = message
                 .blocks
@@ -656,6 +667,10 @@ fn build_replay_messages(
                 blocks,
                 usage: message.usage,
                 pinned: message.pinned,
+                // §26 P0 protection is a transcript-local flag: wire messages
+                // are clones for the provider (and cassette replay), so the
+                // turn-scoped marker must never leak into their JSON.
+                protected: false,
             }
         })
         .collect()
@@ -727,6 +742,7 @@ fn repair_tool_pairing(messages: Vec<ConversationMessage>) -> Vec<ConversationMe
                         blocks: kept,
                         usage: message.usage,
                         pinned: message.pinned,
+                        protected: false,
                     });
                 }
             }
@@ -872,7 +888,14 @@ struct ToolOutcome {
 /// `repair_tool_pairing` safely drops; the reverse order would lose the record.
 fn record_message(journal: Option<&Arc<dyn SessionJournal>>, message: &ConversationMessage) {
     if let Some(journal) = journal {
-        journal.record(crate::epoch_ms(), message);
+        // §26 P0: protection is turn-scoped runtime state, never durable. The
+        // journal is replayed on recovery, so persisting `protected: true`
+        // here would resurrect a stale guard after a crash and could make a
+        // later compaction reject itself. Snapshot saves already clear the
+        // flag at turn end; the journal must do the same at write time.
+        let mut wire = message.clone();
+        wire.protected = false;
+        journal.record(crate::epoch_ms(), &wire);
     }
 }
 
@@ -1089,6 +1112,11 @@ where
     ) -> Result<TurnSummary, RuntimeError> {
         let started = std::time::Instant::now();
         let result = self.run_turn_timed(blocks, prompter, notify, cancel).await;
+        // §26 P0: protection is turn-scoped. Clear it on every exit path —
+        // success, error, and cancellation — before the host sees the summary.
+        for message in &mut self.session.messages {
+            message.protected = false;
+        }
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Count everything the turn spent, including turns that ended in an
         // error or were cancelled: the wall clock still elapsed. Added before
@@ -1109,7 +1137,15 @@ where
         notify: &mut (dyn FnMut(&AgentEvent) + Send),
         cancel: &CancellationToken,
     ) -> Result<TurnSummary, RuntimeError> {
-        self.push_message(ConversationMessage::user_blocks(blocks));
+        // A loop-mode autopilot nudge is an explicit continuation of the same
+        // request, not a fresh one: it must not pause the model's todo list.
+        let is_continuation_nudge = blocks.iter().any(
+            |block| matches!(block, ContentBlock::Text { text } if continue_nudge_mission_id(text).is_some()),
+        );
+        if !is_continuation_nudge {
+            self.tool_executor.begin_request();
+        }
+        self.push_message(ConversationMessage::user_blocks(blocks).with_protected());
 
         let mut assistant_messages = Vec::new();
         let mut tool_results = Vec::new();
@@ -2504,6 +2540,7 @@ mod tests {
             ],
             usage: None,
             pinned: false,
+            protected: false,
         };
 
         let repaired = repair_tool_pairing(vec![call, mixed]);
@@ -4877,13 +4914,19 @@ mod tests {
             &messages[0].blocks[0],
             ContentBlock::Text { text } if text.contains("ran out of context")
         ));
-        // The original "go" user turn was folded away, not kept verbatim.
-        assert!(!messages
-            .iter()
-            .any(|message| message.blocks.iter().any(|block| matches!(
-                block,
-                ContentBlock::Text { text } if text == "go"
-            ))));
+        // §26 P0: "go" is this turn's input and is protected, so it survives
+        // verbatim. The leading summary above still proves the older tool
+        // output was compacted — protection narrows the dropped region, it
+        // does not disable the window gate.
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.blocks.iter().any(|block| matches!(
+                    block,
+                    ContentBlock::Text { text } if text == "go"
+                ))),
+            "the current turn's request must remain in the transcript"
+        );
     }
 
     #[tokio::test]
@@ -5198,6 +5241,7 @@ mod tests {
                 blocks,
                 usage: None,
                 pinned: false,
+                protected: false,
             },
             ConversationMessage::assistant(vec![
                 ContentBlock::Text {

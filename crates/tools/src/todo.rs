@@ -19,6 +19,9 @@ pub enum TodoStatus {
     Pending,
     InProgress,
     Completed,
+    /// An unfinished item from a previous user request. Kept for lookup and
+    /// audit, but it no longer drives loop continuation (§26 P0).
+    Paused,
 }
 
 /// Stable per-task identifier, derived from plan/ledger order (1-based).
@@ -32,14 +35,25 @@ pub struct TodoItem {
     pub id: String,
     pub content: String,
     pub status: TodoStatus,
+    /// Which user request this item belongs to. Not exposed to the model's
+    /// `todo_write` schema — the runtime assigns it at write time.
+    pub request_id: String,
+}
+
+#[derive(Default)]
+struct TodoLedgerState {
+    items: Vec<TodoItem>,
+    current_request_id: String,
+    next_request: u64,
 }
 
 /// Shared plan ledger behind the `todo_write` tool. The runtime reads the
 /// unfinished count to decide whether the agent should keep iterating on its
-/// own plan instead of ending the turn.
+/// own plan instead of ending the turn. Items are partitioned by request so a
+/// fresh question does not inherit the previous request's todo list.
 #[derive(Default)]
 pub struct TodoLedger {
-    items: Mutex<Vec<TodoItem>>,
+    state: Mutex<TodoLedgerState>,
 }
 
 impl TodoLedger {
@@ -58,21 +72,55 @@ impl TodoLedger {
     pub fn write(&self, input: &str) -> Result<String, TodoError> {
         let parsed: TodoWriteInput = serde_json::from_str(input)
             .map_err(|error| TodoError(format!("invalid todo input: {error}")))?;
-        let items = parsed.into_items()?;
+        let mut items = parsed.into_items()?;
         if items.len() > MAX_TODOS {
             return Err(TodoError(format!("todo list exceeds {MAX_TODOS} items")));
         }
+        let mut state = self.lock();
+        for item in &mut items {
+            item.request_id = state.current_request_id.clone();
+        }
         let summary = render_summary(&items);
-        *self.lock() = items;
+        state.items = items;
         Ok(summary)
     }
 
-    /// Tasks not yet completed; drives loop continuation.
+    /// Open a new request: unfinished items of the previous request become
+    /// paused and stop driving loop continuation. Returns a short hint for the
+    /// runtime to surface, or `None` when nothing was left behind.
+    #[must_use]
+    pub fn begin_request(&self) -> Option<String> {
+        let mut state = self.lock();
+        let current = state.current_request_id.clone();
+        let mut paused = 0usize;
+        for item in &mut state.items {
+            if item.request_id == current
+                && item.status != TodoStatus::Completed
+                && item.status != TodoStatus::Paused
+            {
+                item.status = TodoStatus::Paused;
+                paused += 1;
+            }
+        }
+        state.next_request = state.next_request.saturating_add(1);
+        state.current_request_id = format!("r{}", state.next_request);
+        (paused > 0).then(|| {
+            format!("previous request had {paused} unfinished task(s); paused. Focus on the current request.")
+        })
+    }
+
+    /// Unfinished tasks of the *current* request; drives loop continuation.
     #[must_use]
     pub fn pending_tasks(&self) -> usize {
-        self.lock()
+        let state = self.lock();
+        state
+            .items
             .iter()
-            .filter(|item| item.status != TodoStatus::Completed)
+            .filter(|item| {
+                item.request_id.as_str() == state.current_request_id.as_str()
+                    && item.status != TodoStatus::Completed
+                    && item.status != TodoStatus::Paused
+            })
             .count()
     }
 
@@ -81,6 +129,7 @@ impl TodoLedger {
     #[must_use]
     pub fn status_of(&self, id: &str) -> Option<TodoStatus> {
         self.lock()
+            .items
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.status)
@@ -89,11 +138,11 @@ impl TodoLedger {
     /// Clone of the current ledger, for the orchestrator to build reflections.
     #[must_use]
     pub fn snapshot(&self) -> Vec<TodoItem> {
-        self.lock().clone()
+        self.lock().items.clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<TodoItem>> {
-        self.items.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, TodoLedgerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -138,6 +187,7 @@ impl TodoWriteInput {
                     id,
                     content,
                     status,
+                    request_id: String::new(),
                 })
             })
             .collect()
@@ -158,6 +208,7 @@ fn render_summary(items: &[TodoItem]) -> String {
             TodoStatus::Pending => "[ ]",
             TodoStatus::InProgress => "[~]",
             TodoStatus::Completed => "[x]",
+            TodoStatus::Paused => "[p]",
         };
         lines.push(format!("{mark} [{}] {}", item.id, item.content));
     }
@@ -279,6 +330,44 @@ mod tests {
         ledger
             .write(r#"{"todos":[{"content":"a","status":"completed"}]}"#)
             .expect("write completed");
+        assert_eq!(ledger.pending_tasks(), 0);
+    }
+
+    #[test]
+    fn begin_request_pauses_unfinished_tasks_from_the_previous_request() {
+        let ledger = TodoLedger::new();
+        ledger
+            .write(
+                r#"{"todos":[
+                    {"content":"finished","status":"completed"},
+                    {"content":"in flight","status":"in_progress"},
+                    {"content":"not started","status":"pending"}
+                ]}"#,
+            )
+            .expect("seed");
+        assert_eq!(ledger.pending_tasks(), 2);
+
+        let hint = ledger.begin_request().expect("paused tasks hint");
+        assert!(hint.contains("2 unfinished"));
+        assert!(hint.contains("paused"));
+        assert_eq!(ledger.pending_tasks(), 0, "old list no longer continues");
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.len(), 3);
+        assert_eq!(snapshot[0].status, TodoStatus::Completed);
+        assert_eq!(snapshot[1].status, TodoStatus::Paused);
+        assert_eq!(snapshot[2].status, TodoStatus::Paused);
+
+        ledger
+            .write(r#"{"todos":[{"content":"new ask","status":"pending"}]}"#)
+            .expect("new request");
+        assert_eq!(ledger.pending_tasks(), 1, "new list drives continuation");
+        let new_snapshot = ledger.snapshot();
+        assert_eq!(new_snapshot.len(), 1);
+        assert_ne!(new_snapshot[0].request_id, snapshot[1].request_id);
+
+        // The next request pauses the new list too; render marks paused items.
+        assert!(ledger.begin_request().is_some());
+        assert!(super::render_summary(&ledger.snapshot()).contains("[p]"));
         assert_eq!(ledger.pending_tasks(), 0);
     }
 

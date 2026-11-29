@@ -294,6 +294,7 @@ impl Store {
                 blocks,
                 usage,
                 pinned: pinned != 0,
+                protected: false,
             });
         }
         Ok(Some(Session {

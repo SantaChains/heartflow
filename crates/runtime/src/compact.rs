@@ -672,7 +672,15 @@ pub struct CutPlan {
 #[must_use]
 pub fn plan_compaction_cut(messages: &[ConversationMessage], config: &CompactionConfig) -> CutPlan {
     let count = messages.len();
+    // Roadmap §26 P0: the current turn's user message is turn-scoped protected
+    // and must land inside the preserved tail. `protected_last` is the furthest
+    // index the cut may not pass (neither the initial count floor nor the token
+    // budget walk may move beyond it).
+    let protected_last = messages.iter().rposition(|message| message.protected);
     let mut keep_from = count.saturating_sub(config.preserve_recent_messages);
+    if let Some(last) = protected_last {
+        keep_from = keep_from.min(last);
+    }
 
     if config.tail_budget_tokens > 0 {
         while keep_from < count
@@ -682,10 +690,16 @@ pub fn plan_compaction_cut(messages: &[ConversationMessage], config: &Compaction
             if next >= count {
                 break; // a single-message tail that still overflows: keep it
             }
+            if protected_last.is_some_and(|last| next > last) {
+                break; // never summarize the current request to fit a budget
+            }
             keep_from = next;
             // Advancing past an assistant that advertised tool calls would
             // strand its results at the tail head; swallow the results too.
             while keep_from < count && messages[keep_from].role == MessageRole::Tool {
+                if protected_last.is_some_and(|last| keep_from > last) {
+                    break;
+                }
                 keep_from += 1;
             }
             if keep_from >= count {
@@ -696,6 +710,11 @@ pub fn plan_compaction_cut(messages: &[ConversationMessage], config: &Compaction
     }
 
     while keep_from > 0 && messages[keep_from].role == MessageRole::Tool {
+        // Boundary alignment keeps *more* messages, but it must never cross a
+        // protected message that sits at the head of the preserved tail.
+        if protected_last.is_some_and(|last| keep_from <= last) {
+            break;
+        }
         keep_from -= 1;
     }
     CutPlan {
@@ -752,6 +771,23 @@ pub fn compact_session_in_place_with(
             trigger,
         };
     }
+
+    // Roadmap §26 P0: snapshot the current turn's protected messages before
+    // taking ownership of the transcript. Their count and full identity are
+    // the post-condition of the compaction; if the rebuilt transcript loses
+    // any of them we reject the whole operation and put the original back.
+    // Only taken when protection is actually in play (normally one message).
+    let protected: Vec<ConversationMessage> = session
+        .messages
+        .iter()
+        .filter(|message| message.protected)
+        .cloned()
+        .collect();
+    let original_messages = if protected.is_empty() {
+        None
+    } else {
+        Some(session.messages.clone())
+    };
 
     // Phase 0 observation: the raw estimate is re-scored here rather than
     // trusted from the gate. Compaction is a rare O(n) path (one event per
@@ -814,9 +850,34 @@ pub fn compact_session_in_place_with(
         blocks: vec![ContentBlock::Text { text: continuation }],
         usage: None,
         pinned: false,
+        protected: false,
     }];
     compacted_messages.extend(pinned);
     compacted_messages.extend(preserved);
+
+    // The protected post-condition is checked before the transcript is
+    // committed. `plan_compaction_cut` normally guarantees it by keeping the
+    // cut at or before the last protected message; this assertion is the
+    // backstop for any future cut/pinned interaction that would break it.
+    let protected_survived = protected
+        .iter()
+        .all(|message| compacted_messages.contains(message));
+    if !protected_survived {
+        tracing::warn!(
+            target: "heartflow::compact",
+            count = protected.len(),
+            "compaction rejected: current-turn protected message(s) would be dropped"
+        );
+        if let Some(original) = original_messages {
+            session.messages = original;
+        }
+        return CompactionResult {
+            summary: String::new(),
+            removed_message_count: 0,
+            dropped: Vec::new(),
+            trigger,
+        };
+    }
     session.messages = compacted_messages;
 
     // Only messages actually folded into the summary count as removed;
@@ -1233,6 +1294,67 @@ mod tests {
     }
 
     #[test]
+    fn protected_current_request_survives_the_cut_and_the_compaction() {
+        let mut messages = Vec::new();
+        for index in 0..8 {
+            messages.push(ConversationMessage::assistant(vec![
+                ContentBlock::ToolUse {
+                    id: format!("t{index}"),
+                    name: "bash".to_string(),
+                    input: "echo".to_string(),
+                },
+            ]));
+            messages.push(ConversationMessage::tool_result(
+                format!("t{index}"),
+                "bash",
+                "ok",
+                false,
+            ));
+        }
+        let protected_index = messages.len();
+        messages.push(
+            ConversationMessage::user_text("current request: fix the parser").with_protected(),
+        );
+        messages.push(ConversationMessage::tool_result(
+            "t0",
+            "bash",
+            "late result",
+            false,
+        ));
+        messages.push(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "working".to_string(),
+        }]));
+        let protected_message = messages[protected_index].clone();
+
+        let config = CompactionConfig {
+            preserve_recent_messages: 2,
+            tail_budget_tokens: 1,
+            ..CompactionConfig::default()
+        };
+        let plan = plan_compaction_cut(&messages, &config);
+        assert!(
+            plan.keep_from <= protected_index,
+            "the cut must not pass the current request"
+        );
+
+        let mut session = Session {
+            version: 1,
+            runtime_ms: 0,
+            messages,
+        };
+        let result =
+            compact_session_in_place_with(&mut session, config, ThresholdKind::AbsoluteMax, None);
+        assert!(
+            session.messages.contains(&protected_message),
+            "compaction must keep the protected message verbatim"
+        );
+        assert!(
+            result.removed_message_count > 0,
+            "older turns should still be summarized"
+        );
+    }
+
+    #[test]
     fn summary_skips_a_prior_continuation_header() {
         let mut session = Session {
             version: 1,
@@ -1245,6 +1367,7 @@ mod tests {
                     }],
                     usage: None,
                     pinned: false,
+                    protected: false,
                 },
                 ConversationMessage::user_text("real content"),
                 ConversationMessage::user_text("recent"),
@@ -1282,6 +1405,7 @@ mod tests {
                     }],
                     usage: None,
                     pinned: false,
+                    protected: false,
                 },
             ],
         };

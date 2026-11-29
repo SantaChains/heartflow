@@ -221,6 +221,10 @@ where
     let mut loop_backoff: Option<(usize, u64, tokio::time::Instant)> = None;
     let mut loop_transport_retries: std::collections::HashMap<u64, usize> =
         std::collections::HashMap::new();
+    // §26 P0: mission id attributed to the live turn. Only an autopilot nudge
+    // (an explicit continuation) carries one; ordinary input is never billed
+    // against a mission. Consumed at settle so the next turn starts clean.
+    let mut turn_mission_id: Option<u64> = None;
 
     while !shell.section().quit {
         // ---- Phase R: render ----
@@ -268,6 +272,8 @@ where
                 None
             };
             if let Some((active, input)) = pickup {
+                turn_mission_id = continue_nudge_mission_id(&input);
+                let has_user_input = !input.trim().is_empty() && turn_mission_id.is_none();
                 // Set the queue-routing flag synchronously (before any await) so
                 // a submit from the very first instant of the turn enqueues
                 // rather than racing the async `Msg::TurnStarted`.
@@ -321,7 +327,7 @@ where
                 // active mission's remaining budget.
                 let missions_root = crate::storage::sessions_dir().join("missions");
                 let missions = MissionLedger::load(&missions_root).list();
-                let mission_section = turn_reminder(&missions);
+                let mission_section = turn_reminder_with_input(&missions, has_user_input);
                 runtime.set_turn_token_budget(turn_token_budget(&missions));
                 let mode_section = crate::mode_prompt_segment(
                     &crate::storage::lock_state(&states[shell.active_index()]).mode,
@@ -431,11 +437,20 @@ where
                         // cumulative.
                         let tokens = u64::from(summary.turn_usage.input_tokens)
                             .saturating_add(u64::from(summary.turn_usage.output_tokens));
-                        mission_attention =
-                            auto_record_turn(&crate::storage::sessions_dir().join("missions"), tokens);
+                        mission_attention = auto_record_turn_attributed(
+                            &crate::storage::sessions_dir().join("missions"),
+                            tokens,
+                            turn_mission_id.take(),
+                        );
                         (true, None, None)
                     }
-                    Err(error) => (false, Some(error.to_string()), Some(error.kind())),
+                    Err(error) => {
+                        // Drop the turn's attribution even on failure: this
+                        // turn burned no mission budget, and the next pickup
+                        // must start from an unattributed state.
+                        turn_mission_id = None;
+                        (false, Some(error.to_string()), Some(error.kind()))
+                    }
                 };
                 // With the runtime back in hand, persist the turn — success or
                 // failure, the transcript on disk stays the source of truth.

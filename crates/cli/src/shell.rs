@@ -32,6 +32,7 @@ pub(crate) enum Action {
     PrintSystemPrompt {
         cwd: PathBuf,
         date: String,
+        explain: bool,
     },
     ResumeSession {
         session_path: Option<PathBuf>,
@@ -167,6 +168,10 @@ pub(crate) struct SystemPromptArgs {
     /// Date to embed (YYYY-MM-DD).
     #[arg(long)]
     pub(crate) date: Option<String>,
+    /// Print the per-section context manifest (id/layer/trust/bytes/hash)
+    /// before the prompt text. Observation only; injection is unchanged.
+    #[arg(long)]
+    pub(crate) explain: bool,
 }
 
 #[derive(Args, Debug)]
@@ -269,7 +274,11 @@ impl Cli {
                     None => env::current_dir().map_err(|error| error.to_string())?,
                 };
                 let date = args.date.unwrap_or_else(current_date);
-                Ok(Action::PrintSystemPrompt { cwd, date })
+                Ok(Action::PrintSystemPrompt {
+                    cwd,
+                    date,
+                    explain: args.explain,
+                })
             }
             Some(Command::Config(cfg)) => Ok(Action::Config {
                 action: match cfg.action {

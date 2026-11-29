@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use inquire::{Select, Text};
 use runtime::{ConversationMessage, TokenUsage};
-use tools::task_id;
+use tools::{task_id, TodoStatus};
 
 use crate::{
     note_mirror_rewrite, run_turn_interactive, unix_millis, unix_secs, AgentRuntime,
@@ -318,8 +318,13 @@ async fn run_one_task(
             )
             .await?;
             // Deterministic verify (no judge): turn succeeded, no tool errors,
-            // and the model marked the single focused task completed.
-            if outcome.ok && outcome.tool_errors == 0 && ledger.pending_tasks() == 0 {
+            // and the model marked the single focused task completed. Check by
+            // id, not `pending_tasks()`: §26 request partitioning pauses the
+            // seeded item when the kickoff opens its request, so the pending
+            // count no longer reflects this task. `status_of` ignores the
+            // request partition and reads the item the loop actually seeded.
+            let task_completed = ledger.status_of(&task.id) == Some(TodoStatus::Completed);
+            if outcome.ok && outcome.tool_errors == 0 && task_completed {
                 if let Err(error) = mark_plan_task_done(task.plan_path, task.index) {
                     println!("(note) could not update the plan checkbox: {error}");
                 }
@@ -328,11 +333,11 @@ async fn run_one_task(
                 return Ok(TaskLoopStatus::Completed);
             }
             println!(
-                "[{}] not verified (turn ok: {}, tool errors: {}, pending: {}).",
+                "[{}] not verified (turn ok: {}, tool errors: {}, task status: {:?}).",
                 task.id,
                 outcome.ok,
                 outcome.tool_errors,
-                ledger.pending_tasks()
+                ledger.status_of(&task.id)
             );
         }
         // The match is the loop's tail: Retry/Reword fall through to a fresh

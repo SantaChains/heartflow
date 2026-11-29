@@ -3,6 +3,7 @@ mod bash;
 mod checkpoint;
 mod compact;
 mod config;
+mod context_manifest;
 mod conversation;
 mod diagnostics;
 mod doc_search;
@@ -40,6 +41,7 @@ pub use config::{
     ConfigEntry, ConfigError, ConfigLoader, ConfigSource, RuntimeConfig,
     HEARTFLOW_SETTINGS_SCHEMA_NAME,
 };
+pub use context_manifest::{ContextManifest, ContextSection};
 pub use conversation::{
     classify_stream_error, AgentEvent, ApiClient, ApiRequest, CompactionAudit, ConversationRuntime,
     ErrorKind, RuntimeError, SessionJournal, StaticToolExecutor, SteerMailbox, ToolError,
@@ -63,11 +65,12 @@ pub use jobs::{
     DEFAULT_JOB_SLOTS, DEFAULT_JOB_WALL_TIMEOUT, DEFAULT_MAX_PENDING,
 };
 pub use mission::{
-    auto_record_turn, budget_attention, command_succeeds, file_matches,
-    mission_disk_write_failures, set_missions_root, summarize_on_disk, turn_reminder,
-    turn_token_budget, CompletionCriterion, CriterionState, Mission, MissionBudget, MissionError,
-    MissionLedger, MissionStatus, MissionSummary, Receipt, BLOCKED_STREAK_NEEDED,
-    BUDGET_ATTENTION_FRACTION, CRITERION_COMMAND_TIMEOUT, MISSION_STATE_LIMIT, RECEIPT_KEEP,
+    auto_record_turn, auto_record_turn_attributed, budget_attention, command_succeeds,
+    continue_nudge_mission_id, file_matches, mission_disk_write_failures, set_missions_root,
+    summarize_on_disk, turn_reminder, turn_reminder_with_input, turn_token_budget,
+    CompletionCriterion, CriterionState, Mission, MissionBudget, MissionError, MissionLedger,
+    MissionStatus, MissionSummary, Receipt, BLOCKED_STREAK_NEEDED, BUDGET_ATTENTION_FRACTION,
+    CRITERION_COMMAND_TIMEOUT, MISSION_STATE_LIMIT, RECEIPT_KEEP,
 };
 pub use permissions::{
     PermissionMode, PermissionOutcome, PermissionPolicy, PermissionPromptDecision,
@@ -75,8 +78,8 @@ pub use permissions::{
 };
 pub use private_fs::{harden_dir, harden_file};
 pub use prompt::{
-    load_system_prompt, ContextFile, ProjectContext, PromptBuildError, SystemPromptBuilder,
-    FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    load_system_prompt, load_system_prompt_with_manifest, ContextFile, ProjectContext,
+    PromptBuildError, SystemPromptBuilder, FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use redact::{redact_messages, redact_session, redact_text, REDACTED};
 pub use schedule::{

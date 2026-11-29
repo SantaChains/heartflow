@@ -5,6 +5,7 @@ use std::process::Command;
 
 use crate::agent_assets::{discover_rules, discover_skills, RuleFile, SkillSummary};
 use crate::config::{ConfigError, ConfigLoader, RuntimeConfig};
+use crate::context_manifest::ContextManifest;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PromptBuildError {
@@ -134,39 +135,163 @@ impl SystemPromptBuilder {
 
     #[must_use]
     pub fn build(&self) -> Vec<String> {
+        self.build_with_manifest().0
+    }
+
+    /// Same sections as [`Self::build`], plus a per-section injection manifest
+    /// (roadmap §27 P0). The marker that splits static from dynamic sections
+    /// is internal plumbing and is deliberately not a manifest section; the
+    /// returned `Vec<String>` is byte-identical to `build()`.
+    #[must_use]
+    pub fn build_with_manifest(&self) -> (Vec<String>, ContextManifest) {
         let mut sections = Vec::new();
-        sections.push(get_simple_intro_section(self.output_style_name.is_some()));
+        let mut manifest = ContextManifest::new();
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "intro",
+            "T0",
+            "system",
+            get_simple_intro_section(self.output_style_name.is_some()),
+        );
         if let (Some(name), Some(prompt)) = (&self.output_style_name, &self.output_style_prompt) {
-            sections.push(format!("Output style: {name}\n{prompt}"));
+            push_section(
+                &mut sections,
+                &mut manifest,
+                "output_style",
+                "T0",
+                "system",
+                format!("Output style: {name}\n{prompt}"),
+            );
         }
-        sections.push(get_simple_system_section());
-        sections.push(get_simple_doing_tasks_section());
-        sections.push(get_task_loop_section());
-        sections.push(get_actions_section());
-        sections.push(get_design_section());
-        sections.push(get_response_style_section());
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "system",
+            "T0",
+            "system",
+            get_simple_system_section(),
+        );
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "doing_tasks",
+            "T0",
+            "system",
+            get_simple_doing_tasks_section(),
+        );
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "task_loop",
+            "T0",
+            "system",
+            get_task_loop_section(),
+        );
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "actions",
+            "T0",
+            "system",
+            get_actions_section(),
+        );
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "design",
+            "T0",
+            "system",
+            get_design_section(),
+        );
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "response_style",
+            "T0",
+            "system",
+            get_response_style_section(),
+        );
         sections.push(SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string());
-        sections.push(self.environment_section());
+        push_section(
+            &mut sections,
+            &mut manifest,
+            "environment",
+            "T1",
+            "data",
+            self.environment_section(),
+        );
         if let Some(tools) = external_tools_section() {
-            sections.push(tools);
+            push_section(
+                &mut sections,
+                &mut manifest,
+                "external_tools",
+                "T1",
+                "system",
+                tools,
+            );
         }
         if let Some(project_context) = &self.project_context {
-            sections.push(render_project_context(project_context));
+            push_section(
+                &mut sections,
+                &mut manifest,
+                "project_context",
+                "T1",
+                "project",
+                render_project_context(project_context),
+            );
             if !self.rules.is_empty() {
-                sections.push(render_rules_section(&self.rules));
+                push_section(
+                    &mut sections,
+                    &mut manifest,
+                    "rules",
+                    "T1",
+                    "operator",
+                    render_rules_section(&self.rules),
+                );
             }
             if !self.skills.is_empty() {
-                sections.push(render_skills_section(&self.skills));
+                push_section(
+                    &mut sections,
+                    &mut manifest,
+                    "skills",
+                    "T2",
+                    "project",
+                    render_skills_section(&self.skills),
+                );
             }
             if !project_context.instruction_files.is_empty() {
-                sections.push(render_instruction_files(&project_context.instruction_files));
+                push_section(
+                    &mut sections,
+                    &mut manifest,
+                    "instruction_files",
+                    "T1",
+                    "operator",
+                    render_instruction_files(&project_context.instruction_files),
+                );
             }
         }
         if let Some(config) = &self.config {
-            sections.push(render_config_section(config));
+            push_section(
+                &mut sections,
+                &mut manifest,
+                "config",
+                "T1",
+                "operator",
+                render_config_section(config),
+            );
         }
-        sections.extend(self.append_sections.iter().cloned());
-        sections
+        for (index, section) in self.append_sections.iter().enumerate() {
+            push_section(
+                &mut sections,
+                &mut manifest,
+                format!("append-{index}"),
+                "T1",
+                "data",
+                section.clone(),
+            );
+        }
+        (sections, manifest)
     }
 
     #[must_use]
@@ -197,6 +322,20 @@ impl SystemPromptBuilder {
         ]
         .join("\n")
     }
+}
+
+/// Append one section to both the wire prompt and its manifest, so the two
+/// can never drift (§27 P0: observation must not change injection).
+fn push_section(
+    sections: &mut Vec<String>,
+    manifest: &mut ContextManifest,
+    id: impl Into<String>,
+    layer: &'static str,
+    trust: &'static str,
+    body: String,
+) {
+    manifest.add(id, &body, layer, trust);
+    sections.push(body);
 }
 
 /// Optional external CLI tools worth reaching for, each with a one-line role.
@@ -394,6 +533,22 @@ pub fn load_system_prompt(
     os_name: impl Into<String>,
     os_version: impl Into<String>,
 ) -> Result<Vec<String>, PromptBuildError> {
+    load_system_prompt_with_manifest(cwd, home, current_date, os_name, os_version)
+        .map(|(sections, _)| sections)
+}
+
+/// [`load_system_prompt`] with the §27 P0 injection manifest alongside the
+/// sections. Same reads and the same prompt; only observation is added.
+///
+/// # Errors
+/// Same as [`load_system_prompt`].
+pub fn load_system_prompt_with_manifest(
+    cwd: impl Into<PathBuf>,
+    home: impl Into<PathBuf>,
+    current_date: impl Into<String>,
+    os_name: impl Into<String>,
+    os_version: impl Into<String>,
+) -> Result<(Vec<String>, ContextManifest), PromptBuildError> {
     let cwd = cwd.into();
     let home = home.into();
     let project_context = ProjectContext::discover_with_git(&cwd, current_date.into())?;
@@ -414,7 +569,7 @@ pub fn load_system_prompt(
     } else {
         builder.append_section(render_memory_section(&memory))
     };
-    Ok(builder.build())
+    Ok(builder.build_with_manifest())
 }
 
 /// Per-file budget for one `MEMORY.md`. Each layer (user, then project) gets
@@ -1074,5 +1229,52 @@ mod tests {
         assert!(doing_at < loop_at && loop_at < actions_at);
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn manifest_matches_the_unchanged_prompt_sections() {
+        let builder = SystemPromptBuilder::new()
+            .with_output_style("Concise", "Prefer short answers.")
+            .with_os("linux", "6.8")
+            .append_section("extra turn context");
+        let (with_manifest, manifest) = builder.build_with_manifest();
+        assert_eq!(with_manifest, builder.build(), "P0 changes no injection");
+
+        let sum: usize = manifest.sections.iter().map(|section| section.bytes).sum();
+        assert_eq!(manifest.total_bytes, sum);
+        assert_eq!(
+            manifest.sections.iter().map(|s| s.bytes).sum::<usize>(),
+            with_manifest
+                .iter()
+                .filter(|section| section.as_str() != SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+                .map(String::len)
+                .sum::<usize>()
+        );
+        assert!(manifest
+            .sections
+            .iter()
+            .all(|section| section.trust == "system"
+                || section.trust == "operator"
+                || section.trust == "project"
+                || section.trust == "data"));
+    }
+
+    #[test]
+    fn manifest_reports_duplicate_bodies_without_removing_them() {
+        let (sections, manifest) = SystemPromptBuilder::new()
+            .append_section("identical rule")
+            .append_section("  identical rule  ")
+            .build_with_manifest();
+        assert_eq!(sections.len(), builder_section_count_without_extras());
+        assert!(
+            !manifest.duplicate_pairs.is_empty(),
+            "normalized duplicates are reported"
+        );
+        assert!(manifest.duplicate_bytes > 0);
+    }
+
+    fn builder_section_count_without_extras() -> usize {
+        let (sections, _) = SystemPromptBuilder::new().build_with_manifest();
+        sections.len() + 2
     }
 }

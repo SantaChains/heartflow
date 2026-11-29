@@ -191,6 +191,14 @@ impl ToolExecutor for NativeToolExecutor {
         self.todo.pending_tasks()
     }
 
+    fn begin_request(&self) {
+        if let Some(hint) = self.todo.begin_request() {
+            // Structured log, not stdout: the TUI owns the terminal while a
+            // turn runs and a printed line would corrupt its frame.
+            tracing::info!(target: "heartflow::todo", %hint, "previous request's todo list paused");
+        }
+    }
+
     fn is_concurrent_safe(&self, tool_name: &str) -> bool {
         // Pure reads, searches and a network fetch mutate no workspace state, so
         // several may overlap. bash and write/edit/patch/generate_image touch the
@@ -320,6 +328,10 @@ impl ToolExecutor for AgentToolExecutor {
 
     fn pending_tasks(&self) -> usize {
         self.native.pending_tasks()
+    }
+
+    fn begin_request(&self) {
+        self.native.begin_request();
     }
 
     fn seed_plan(&self, input: &str) -> Result<String, ToolError> {

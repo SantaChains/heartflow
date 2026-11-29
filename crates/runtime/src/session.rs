@@ -62,6 +62,12 @@ pub struct ConversationMessage {
     /// without pins stay byte-identical to the previous format.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
+    /// Turn-scoped compaction protection (roadmap §26 P0). Set on the user
+    /// message that opened the current turn and cleared when the turn ends;
+    /// unlike `pinned` it is never meant to survive across turns. Defaults to
+    /// `false` and is skipped when unset, so older snapshots keep their bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protected: bool,
 }
 
 // Serde's `skip_serializing_if` predicate contract requires a `&bool` argument,
@@ -604,6 +610,7 @@ impl ConversationMessage {
             blocks: vec![ContentBlock::Text { text: text.into() }],
             usage: None,
             pinned: false,
+            protected: false,
         }
     }
 
@@ -615,6 +622,7 @@ impl ConversationMessage {
             blocks,
             usage: None,
             pinned: false,
+            protected: false,
         }
     }
 
@@ -625,6 +633,7 @@ impl ConversationMessage {
             blocks,
             usage: None,
             pinned: false,
+            protected: false,
         }
     }
 
@@ -635,6 +644,7 @@ impl ConversationMessage {
             blocks,
             usage,
             pinned: false,
+            protected: false,
         }
     }
 
@@ -655,6 +665,7 @@ impl ConversationMessage {
             }],
             usage: None,
             pinned: false,
+            protected: false,
         }
     }
 
@@ -662,6 +673,14 @@ impl ConversationMessage {
     #[must_use]
     pub fn with_pinned(mut self, pinned: bool) -> Self {
         self.pinned = pinned;
+        self
+    }
+
+    /// Mark this message as belonging to the current turn, so compaction must
+    /// keep it in the preserved tail until the turn finishes.
+    #[must_use]
+    pub fn with_protected(mut self) -> Self {
+        self.protected = true;
         self
     }
 }
@@ -747,6 +766,10 @@ mod tests {
         assert_eq!(session.messages.len(), 3);
         assert_eq!(session.messages[2].role, MessageRole::Tool);
         assert_eq!(session.messages[1].usage.expect("usage").input_tokens, 3);
+        assert!(
+            !session.messages[0].protected,
+            "old snapshots without the field read as unprotected"
+        );
     }
 
     fn unique_temp_path(tag: &str) -> std::path::PathBuf {
