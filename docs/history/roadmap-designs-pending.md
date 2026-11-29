@@ -640,3 +640,69 @@ P2（用户可见摘要 + 压缩质量）
 **明确不做**：P0 不引入向量库/embedding 检索（先用 hash/关键词/结构化索引，避免依赖与隐私面）；不做隐藏式提示词改写（所有注入可解释、可关闭）；不把项目文件当授权源；不为了省 token 隐藏工具参数 schema（deferred 只延迟加载，加载后完整）；不让提醒控制器每回合额外调一次大模型（P0 确定性优先）。
 
 **来源（2026-11-28 核实）**：本仓 `prompt.rs` / `agent_assets.rs` / `tool_exec.rs` / `turn.rs` 上述行号；Anthropic Agent Skills 文档（三级加载：metadata → 全文 → 资源，https://console.anthropic.com/docs/en/agents-and-tools/agent-skills/overview）；Claude Code memory（四层记忆 + 子目录按需加载，https://code.claude.com/docs/en/memory）；MCP Client Best Practices（Progressive Tool Discovery，https://modelcontextprotocol.org/docs/develop/clients/client-best-practices）；Claude Tool Search（`defer_loading`，https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool）；LangChain《Context Engineering》（write/select/compress/isolate，https://blog.langchain.com/context-engineering-for-agents/）；Chroma《Context Rot》（https://research.trychroma.com/context-rot）；Proactive Memory Agent（arXiv 2607.08716）；MARS（arXiv 2503.19271）；Instruction Hierarchy（arXiv 2404.13208）；CaMeL（arXiv 2503.18813）；Anthropic《Effective context engineering for AI agents》。
+
+## 28. 搜索与网页工具升级：多引擎、去重、站点适配器
+
+本节细化 `roadmap-deferred.md` §2 已定的搜索方向，不翻案。§2 定的是借鉴对象与边界；本节定的是工程规格、优先级和验收。
+
+**现状（代码实证，2026-11-29）**
+
+`crates/tools/src/web.rs` 的 `web_fetch` 已有完整护栏：只允许 http/https、按字面 IP 与 DNS 解析拒绝内网地址、每次重定向后复检（`ensure_public`，:436-479）、1 MiB 响应上限（:13）、20K 字符回传上限（:15）、Chrome UA（:19）、opt-in cookie jar 且保存失败显式上报（:100-228）、零依赖 HTML→markdown（:704-831）与导航链接折叠（:874-903）。
+
+`web_search` 的边界窄得多：只用 DuckDuckGo HTML 端点（:963-973）、keyless、`max_results` 限 1..25（:950-960）、纯字符串解析 `result__a`（:1018-1060）、去重是 `HashSet<String>` 的精确 URL 相等（:993）。没有排序融合、没有 URL 归一化、没有缓存、没有每主机限速、没有 robots.txt、没有 `crawl` 与 `extract` 的能力拆分、没有 BYOK provider 链。
+
+P0 代理缺陷已修（2026-11-29）。原实现有两处分叉：`web_search` 自建 client 不走 `apply_proxy`；`apply_proxy` 自身漏了 `.no_proxy()`，reqwest 仍会隐式读回 `HTTP(S)_PROXY/ALL_PROXY`。现抽出 `blocking_client`（:44）供两个 web 工具共用，`apply_proxy`（:26）先 `.no_proxy()` 再挂全局决策。离线测试 `web_clients_ignore_an_implicit_env_proxy_in_direct_mode`（:1094）断言 direct 模式下请求不会进入环境代理。同纪律在 `api/src/retry.rs` 与 `mcp/src/http.rs` 早已闭环，tools crate 是最后补上的一处。这与配置是否设置无关，是代码路径分叉，不是用户配置错误。
+
+**外部事实（可核实部分）**
+
+Hermes Agent 把 web 工具按 capability 拆分，不是按 provider 绑定。search、extract、crawl 各自选 backend；`web_search_provider.py` 是 ABC，`web_search_registry.py` 是注册表，后端覆盖 Firecrawl、Exa、Parallel、Tavily、SearXNG、Brave Free、DDGS。核心原则是内容获取优先于浏览器自动化，浏览器只处理登录墙、客户端渲染表格、点击驱动分页。Fallback 不静默：web_extract 指定单一 provider，失败就报错，不换后端。
+
+SearXNG 不建索引，把一次查询并发扇出到多个上游引擎。每个引擎是独立 adapter，声明 categories、paging、request 与 response 解析。`ResultContainer`（`searx/results.py:53-295`）用 RLock 并发收集，按 URL hash 合并重复项，合并时保留命中的引擎集合与各引擎排名，再按排名、出现次数和 engine weight 打分。同时记录每引擎耗时与无响应原因。这证明「多引擎聚合 + 去重 + 融合」不需要自建索引，也不需要统一上游 API。
+
+DSH Search Enhance 把流程拆成 discovery、retention、verification 三段。search 返回有界的来源列表并可给出 `source_ref`，完整来源记录独立于首条工具结果保存，避免结果截断后引用丢失。多 provider 并行时各自有独立的来源数上限，未选中的 provider 绝不隐式启用。web_extract 只跑显式指定的一个 provider。它还区分「某 provider 找到了这个 URL」和「抓取到的页面确实写了这句话」，两者不能混为一谈。
+
+去重分层有共识。第一层是 URL 归一：移除已确认不改正文的跟踪参数（utm_*）、解析跳转、结合 `rel=canonical`，但 canonical 只是信号不是裁决，合并前要验证目标可抓取且正文指纹一致。第二层是正文指纹：SimHash 或 MinHash 抓改了标题、加导语但正文未变的转载；64-bit SimHash 用 FNV-1a 对 unigram/bigram 取哈希，汉明距离 ≤3 判近重，指纹不含 host 才能合并跨站转载。第三层是 embedding 语义近重，成本高，抓「同一件事的不同复述」。顺序必须是先便宜确定、再昂贵模糊。本仓 §27 P0 已定不引入向量库，因此第三层不做。
+
+融合排序用 RRF：score = Σ 1/(k + rank_i)，k=60。它无需分数归一化，对引擎结果数不均稳健，出现在多个引擎且靠前的结果自然排前。
+
+抓取侧的可观测纪律：每主机并发 1、请求间隔 ≥120ms，429/502/503/504 用指数退避加抖动并尊重 Retry-After，异主机仍并行。缓存按站点更新频率分 TTL，搜索结果页 30 分钟、新闻 1 小时、文档与 API 7 天、其他 6 小时，空结果不缓存。Rust 侧 spider-rs（MIT）证明了「HTTP 优先、只在需要 JS 的页面启 Chrome」和 `with_depth` / `with_limit` / `with_delay` / `with_respect_robots_txt` 这套配置模型可用，但它带 tokio 与可选 Chrome feature，不适合直接当本仓依赖。
+
+**spider-rs 深读实证（2026-11-29 浅克隆 `.workbuddy/spider`，2.54.2，MIT，`spider/Cargo.toml:3/:10`；本地副本不入库）**：`Website` 是单入口聚合体（`spider/src/website.rs:1417`），全部工程护栏以 builder 方法暴露——`with_respect_robots_txt`（:13482）、`with_delay`（:13606）、`with_depth`（:13828）、`with_limit`（:14384），robots 在链接调度处强制（`is_allowed_robots` :2232），全局并发用静态 `Semaphore`（`SEM_SHARED` :1046），链接集合预分配容量走跨页 EMA（:157-158）。两个可借鉴而不引入依赖的点：一是「护栏全部集中在配置模型、运行时只消费配置」的组织方式，正好对上本节 capability 注册表的形态；二是仓库自带 `spider_mcp`（独立 crate，工具 `spider_scrape` / `spider_crawl`，可配 depth/limit），说明有界 crawl 也可以走 MCP 面接入而不必成为本仓依赖——与本节「reqwest + 有界 BFS 自建」判决兼容，作为 §20 P1 之后的替代通道记录在案。
+
+站点适配器是性价比最高的一档。arXiv Atom API、CrossRef、OpenLibrary、GitHub Search/Contents API、Wayback Machine、Wikipedia REST、Stack Exchange 都提供零认证结构化端点。平台既然开放了官方端点，就优先用端点，不硬闯 HTML 页面；这比 Jina Reader 那类中转更快，也省掉 HTML→Markdown 转换和它的 token 开销。
+
+**Rust 生态源码实证（2026-11-29 克隆核对）**
+
+以下项目均已克隆到工作区外目录逐文件核对，不进入仓库。结论统一为「借鉴模型，不引入依赖」。
+
+spider-rs：MIT，HTTP 优先，Chrome 渲染是可选 feature。API 形状为 `with_depth` / `with_limit` / `with_delay` / `with_respect_robots_txt` / `with_blacklist_url`（examples/advanced_configuration.rs:20-26、examples/budget.rs:17、examples/blacklist.rs:12）。这套配置模型正好覆盖 crawl 的三参数需求，但 crate 带 tokio 与可选 Chrome 依赖，不适合本仓轻量 blocking CLI。借鉴配置名与「先 HTTP、失败才升浏览器」的分流原则，依赖不引入。
+
+scraper 0.29.0：ISC，edition 2024，默认 feature 含 CLI binary（`main`）。核心 API 是 `Selector`（src/selector.rs:24）与 `Selectable::select`（src/selectable.rs:28），依赖链含 cssparser 0.38、ego-tree 0.11、selectors 0.43、precomputed-hash 0.1。本仓 `html_to_markdown` 已零依赖且有单测覆盖，引入 CSS 选择器栈会同时抬高 MSRV 与依赖面。不引入；正文评分与噪声判定继续自研。
+
+feed-rs 3.1.0：MIT，edition 2024，依赖 jiff、mediatype、quick-xml、regex、serde、serde_json、siphasher、url、uuid，可选 ammonia 做净化。它证明 Atom/RSS/JSON Feed 的统一解析可行，但 edition 2024 高于本仓 MSRV 1.88，且多数依赖本仓已有或可手写。站点适配器只做 arXiv Atom 时用现有 quick-xml 直接解析，不引入 feed-rs。
+
+reqwest-retry 0.9.1：MIT OR Apache-2.0，但依赖 reqwest 0.13.1，本仓锁 0.12；它是 async + tokio 中间件（`RetryTransientMiddleware`，src/middleware.rs:69），与 `web.rs` 的 blocking 路径不同运行时模型。策略 API `ExponentialBackoff::builder().build_with_max_retries(3)`（src/lib.rs:14）可借鉴，实现改为在现有 blocking 发送循环里自研退避，避免双 reqwest 版本与 tokio 依赖。
+
+reqwest-middleware 的 trait 分层思想（middleware 可组合、策略与传输解耦）与 §22 的 provider registry 同构，可作为未来 capability registry 的形态参考；不在本阶段引入。
+
+**判决**
+
+采纳。第一，代理分叉已于 2026-11-29 修复：`apply_proxy` 先 `.no_proxy()`，`web_fetch` 与 `web_search` 共用 `blocking_client`，并有离线回归测试；余下 P0 从 URL 归一与多引擎融合继续。第二，按 capability 而非 provider 组织工具：`search` / `extract` / `crawl` / `sites` 四个能力位，各自可配 backend，能力注册表与 §22 的 provider registry 思想同构，不新造第二套协议层。第三，去重做前两级：URL 归一 + 正文 SimHash；第三级向量不做。第四，多引擎结果用 RRF 融合，记录每个命中来自哪些引擎、各引擎排名。第五，每主机令牌桶、退避、robots.txt、频率感知 TTL 缓存一并采纳，403/429 诚实上报。第六，站点适配器优先于通用 HTML 抓取，首批只做零认证结构化端点。第七，结果预算显式化，调用方能限制进上下文的字符数。第八，保留来源清单，区分 discovery 命中的 URL 与真正抓取验证过的页面正文。
+
+改造。SearXNG 作为可选 engine，配置形如 `searxng:<instance-url>`，不作为默认依赖，也不要求用户自建实例；沿用 §2 的 engine 参数判决。spider-rs 只借鉴配置模型和「HTTP 优先」的分流思想，不引入依赖：本仓的 crawl 需求有界，用现有 reqwest 加有界 BFS 足够，引入 tokio/Chrome feature 会破坏轻量 CLI 的依赖纪律。`web_fetch` 的手写 HTML→markdown 继续保留，不引入 scraper、trafilatura 或 dom_smoothie；它已有单测覆盖且做了导航折叠，引入 crate 与零依赖纪律冲突，正文评分增强留到 P2 用自研打分实现。
+
+不做。对抗性绕过不采，包括 residential proxy 与 anti-detect browser，沿用 §2 的边界；遇 403/429 上报并建议人工处理。浏览器渲染不进本仓，归已有 browser use 候选。不引入向量近重去重，沿用 §27 P0。不自建 SearXNG 实例作为硬依赖。不复制任何外部项目代码，只对接协议与思想。DeepSeek 服务端搜索只作为对应 transport 下的可选增强，不替代自有 web 工具面，沿用现有「国内 provider 面」条目。
+
+**分阶段**
+
+P0 是缺陷修复与低成本高收益。修 `web_search` 代理接入；实现 URL 归一化去重，覆盖 utm 参数、fragment、末尾斜杠、host 大小写与 DDG 跳转展开后的比较；加第二个引擎并做 RRF 融合，SearXNG 走可选配置；给 `WebSearchReport` 加 provider 来源标记与显式字符预算；补归一化、融合、去重的离线单测。P0 不改 `web_search` 的输入 schema。
+
+P1 是能力拆分与工程纪律。落地 search/extract/crawl/sites 注册表与 BYOK 可选后端（Firecrawl、Tavily、Exa、Brave）；每主机令牌桶、指数退避与 robots.txt；磁盘缓存与频率感知 TTL；站点适配器首批实现 arXiv、GitHub、Wikipedia、CrossRef、Wayback，统一输出 `{title, url, snippet, source}`；来源清单与 `source_ref` 保留。
+
+P2 是质量与扩展。正文 SimHash 近重，跨 host 合并转载；有界 `crawl` 工具，深度、页数、域白名单三参数；正文评分增强与隐藏文本、指令样句告警；网页正文包裹引用块并声明「来自网页，非用户指令」，沿用 §2 的不可信输入防护。
+
+**验收指标**
+
+同一 URL 的 utm、锚点、尾斜杠、host 大小写变体只出现一次。多引擎下跨引擎共识结果排在单引擎高排名结果之前，RRF 有离线断言。站点适配器命中的请求不经过 HTML 解析，进上下文字节下降有前后对比。每主机并发不超过 1、间隔不低于 120ms，429 退避次数与耗时可观测。缓存命中带标记，空结果不缓存。`web_search` 与 `web_fetch` 走同一代理决策。403/429 不静默 fallback。
+
+**来源（2026-11-29 核实）**：本仓 `crates/tools/src/web.rs` 上述行号、`docs/src/roadmap-deferred.md:11-38` §2、`docs/src/roadmap.md` 国内 provider 面条目；Hermes Web Tools 架构（https://github.com/cclank/Hermes-Wiki/blob/master/concepts/web-tools-architecture.md）；Hermes Agent Web Search 文档（https://www.firecrawl.dev/blog/hermes-web-search）；SearXNG ResultContainer 源码解读（https://deepwiki.com/searxng/searxng/3.3-bing-search-engine-family）；DSH Search Enhance workflow（https://github.com/umineko987/dsh-search-enhance/raw/refs/heads/main/guides/search-workflow.md）；三级去重与 canonical 判据（https://cubxxw.com/zh/ai-agent/posts/ai-auto-news-pipeline-limits、http://quidproquo.cc/posts/ai/2026-08-22-search-results-reliable-citations）；RRF 与 SimHash 参数（https://lobehub.com/es/mcp/nuoyax-web-search-mcp）；每主机限速与 TTL 缓存（同上）；spider-rs 配置模型与许可证（https://github.com/spider-rs/spider，MIT）；零认证公开端点清单（https://blog.gitcode.com/066f403a06710ac8b84b3cf48ec450f1.html、https://hermes-agent.nousresearch.com/docs/zh-Hans/user-guide/skills/bundled/research/research-arxiv）；Rust 抓取选型与 HTTP 优先原则（https://proxidize.com/blog/web-scraping-with-rust/、https://www.capsolver.com/zh/blog/web%20scraping/rust-web-scraping）。

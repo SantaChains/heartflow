@@ -26,6 +26,9 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 pub(crate) fn apply_proxy(
     builder: reqwest::blocking::ClientBuilder,
 ) -> reqwest::blocking::ClientBuilder {
+    // Own the decision before attaching anything: reqwest would otherwise read
+    // HTTP(S)_PROXY/ALL_PROXY itself and resurrect a route this crate rejected.
+    let builder = builder.no_proxy();
     let resolution = hfproxy::resolution();
     if resolution.address().is_none() || resolution.is_dead() {
         return builder;
@@ -33,6 +36,20 @@ pub(crate) fn apply_proxy(
     builder.proxy(reqwest::Proxy::custom(move |url| {
         resolution.proxy_url_for(url)
     }))
+}
+
+/// Build a blocking client with the shared UA, timeout, redirect policy and
+/// explicit proxy decision. Both web tools go through here so a transport can
+/// never silently opt out of the proxy layer.
+fn blocking_client() -> Result<reqwest::blocking::Client, WebError> {
+    apply_proxy(
+        reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::limited(5)),
+    )
+    .build()
+    .map_err(|error| WebError::Http(error.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,13 +102,7 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
         reqwest::Url::parse(&input.url).map_err(|error| WebError::InvalidUrl(error.to_string()))?;
     ensure_public(&url)?;
 
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(5));
-    let client = apply_proxy(client)
-        .build()
-        .map_err(|error| WebError::Http(error.to_string()))?;
+    let client = blocking_client()?;
 
     // Opt-in session cookies: when HEARTFLOW_COOKIE_JAR names a file, replay
     // stored cookies for this host and capture any the server sets. Unset keeps
@@ -959,12 +970,7 @@ pub fn web_search(input: &WebSearchInput) -> Result<WebSearchReport, WebError> {
     endpoint.query_pairs_mut().append_pair("q", &input.query);
     ensure_public(&endpoint)?;
 
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| WebError::Http(e.to_string()))?;
+    let client = blocking_client()?;
     let response = client
         .get(endpoint)
         .send()
@@ -1076,12 +1082,46 @@ fn decode_ddg_redirect(href: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        attr, build_cookie_header, collapse_whitespace, decode_ddg_redirect, decode_entity,
-        decode_html_text, ensure_public, extract_title, host_matches, html_to_markdown,
-        html_to_text, is_blocked_ip, load_cookie_jar, parse_duckduckgo, parse_set_cookie,
-        path_matches, save_cookie_jar, store_set_cookies, CookieJar,
+        attr, blocking_client, build_cookie_header, collapse_whitespace, decode_ddg_redirect,
+        decode_entity, decode_html_text, ensure_public, extract_title, hfproxy, host_matches,
+        html_to_markdown, html_to_text, is_blocked_ip, load_cookie_jar, parse_duckduckgo,
+        parse_set_cookie, path_matches, save_cookie_jar, store_set_cookies, CookieJar,
     };
+    use std::env;
     use std::net::IpAddr;
+
+    #[test]
+    fn web_clients_ignore_an_implicit_env_proxy_in_direct_mode() {
+        // Both web tools build through blocking_client(). With an explicit
+        // direct decision, reqwest must not resurrect HTTP_PROXY on its own.
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake proxy");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let port = listener.local_addr().expect("fake proxy addr").port();
+        env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{port}"));
+        hfproxy::init_global(Some(&hfproxy::ProxyConfig {
+            mode: Some("direct".to_string()),
+            address: None,
+            rules: None,
+            no_proxy: None,
+        }));
+
+        let client = blocking_client().expect("client builds");
+        let _ = client.get("http://127.0.0.1:1/").send();
+
+        env::remove_var("HTTP_PROXY");
+        assert!(
+            listener.accept().is_err(),
+            "direct mode leaked the implicit env proxy to a web client"
+        );
+    }
 
     #[test]
     fn blocks_internal_addresses() {
