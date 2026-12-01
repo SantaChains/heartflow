@@ -938,3 +938,32 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 - **D31.3 状态行内容与位置**：常驻哪些参数、放 status line 还是输入条上方——待核实现有 status line 后裁决。
 
 **来源（2026-12-01 核实）**：本仓 `keymap.rs`/`slash.rs`/`permissions.rs`/`known-issues.md` 上列行号（keymap 全文一手核读）；Claude Code permission-modes 与 keybindings 官方文档（https://code.claude.com/docs/en/permission-modes、https://code.claude.com/docs/en/keybindings）；codex `codex-rs/tui/src/keymap.rs` 与 `keymap_setup/actions.rs`；opencode `packages/tui/src/config/keybind.ts`；pi-mono `packages/tui/src/keybindings.ts` 与 `coding-agent/src/core/keybindings.ts`；gemini-cli `packages/cli/src/ui/key/keyBindings.ts`。
+
+### 32. 界面折叠与输出详略设计（2026-12-01 批次，调研定案，未落地）
+
+**需求回溯**：用户提出「界面折叠，不展示思考内容和文件编辑的 diff」，记得 Claude Code 用 Ctrl+O，要求调研构思。
+
+**Claude Code 官方语义（一手文档核实）**：Ctrl+O = **Toggle transcript viewer / view modes 循环**（`interactive-mode` 文档）——不是单一 verbose 开关，而是详略档位切换：Normal（tool calls 折叠为摘要 + 全文回复）→ Thinking（展开思考，仅该会话产生过 thinking 后出现在菜单）→ Transcript（详细视图：逐条工具执行详情、每条 assistant 消息带时间戳与所用模型、展开默认折叠行——MCP 调用折叠为 `Called slack 3 times` 计数行、跨 session 消息折叠为 `Message from @` 预览行）。Transcript 视图内另有键位：`transcript:toggleShowAll` Ctrl+E（classic renderer）、`transcript:exit` = q/Ctrl+C/Esc（`keybindings` 文档 Transcript context）。
+
+**hf 现状（一手核实）**：
+
+- 折叠基建已在：`crates/cli/src/tui/fold.rs:9-31`——transcript Item 分 `Line`（输出行不折叠）与 process 项 `Thinking`/`Tool`；**Thinking 默认折叠**、Tool 按 `lines.len() <= settings.tool_inline_lines` 定初始状态；settings 只有两项 `tool_inline_lines`/`fold_thinking`（`settings.rs:32-38`）。
+- 折叠交互只有「最近一条」：`Action::ToggleFold`（Tab）→ `toggle_last_process()`（`tui/mod.rs:540-542`、`:1149-1166`）从尾往前找第一个 process 项 toggle——无任意条展开、无全局档位、无 transcript 视图。
+- 缺口三条：① 全局详略档位循环（Claude Code view modes 同款）；② edit/write 的 diff 默认形态控制（diff 渲染现状待核实——本轮未定位到 edit 工具结果的 diff 渲染路径，设计前需补一次源码核对）；③ 重复同类工具调用的折叠计数（`Called ×N`）。
+
+**设计定案**：
+
+1. **详略三档 = 渲染层投影，不写回 transcript**：`ViewMode::Normal | Thinking | All` 作为 TUI 渲染期过滤器叠加在 per-entry 折叠状态之上——Normal = 现状（thinking 折叠 + 阈值折叠 tool）；Thinking = 追加展开全部 thinking；All = 全展开。切换无损（不改 fold.rs 的 per-entry bool），Esc/再按还原。这是本设计的关键架构决策：档位是视图开关，不是数据变更。
+2. **Transcript 覆盖层**（All 档的形态）：F1 键位 overlay 同级的只读覆盖视图——逐条工具详情 + 时间戳 + 模型标注（Claude Code transcript viewer 同款），q/Esc 退出。不做主 transcript 内逐条光标选择展开（hf transcript 无焦点列表架构，覆盖层已覆盖「回看任意条」需求）。
+3. **折叠计数**：连续同类 process entry（同工具名连续调用）在 Normal 档折叠为 `Called <tool> ×N` 一行（Claude Code `Called slack 3 times` 同款），Thinking/All 档展开——渲染期分组，不动数据。
+4. **diff 默认形态**：edit/write 工具结果在 Normal 档压缩为 stat 行（`+3 −2 file.rs`，对齐 PR 统计习惯）或首尾 N 行 + 折叠计数；展开看全 diff。形态二选一待 D32.2；实施前先补一次 edit diff 渲染现状核对。
+5. **键位（D32.1 待裁决，两案）**：详略循环键撞车——hf 的 Ctrl+O 已被 ToggleWeb 占用（`keymap.rs:269-272`）。案 A（用户肌肉记忆优先）：Ctrl+O 给详略循环，ToggleWeb 迁 Ctrl+Y（gemini TOGGLE_YOLO 位，弱冲突）或 alt+o；默认键变更需 release note 与 F1 overlay 自动跟随（`hint_for` 已实时化，零额外工作）。案 B（保守）：详略循环绑 Ctrl+E（Claude Code `transcript:toggleShowAll` 同位，hf 未占，零迁移）。倾向案 B——不动既有默认键。
+6. **REPL 侧**：REPL 无 fold 系统，用 settings 档位 `view_mode = normal|thinking|all`（默认 normal）控制回显详略，不做键位（REPL 无 TUI 的折叠基建，键位留给 TUI）。
+7. **明确不做**：逐条光标选择展开（覆盖层替代）、折叠状态跨重启持久（会话回放按默认档）、Thinking 档的会话级条件显示（Claude Code「产生过 thinking 才出现」——hf Thinking 档永远在循环里，无 thinking 时切换无效果即可）。
+
+**待裁决（D 编号）**：
+- **D32.1 详略循环键位**：案 A（Ctrl+O 迁 ToggleWeb）vs 案 B（Ctrl+E 零迁移）——倾向 B。
+- **D32.2 diff 默认形态**：stat 行 vs 首尾 N 行——倾向 stat 行 + 展开全量。
+- **D32.3 Transcript 覆盖层标注面**：时间戳/模型标注是否进第一版——倾向第一版只做全展开，标注 P2。
+
+**来源（2026-12-01 核实）**：Claude Code interactive-mode（Ctrl+O transcript viewer 与 view modes 表，https://code.claude.com/docs/en/interactive-mode）、desktop（view modes 三档定义，https://code.claude.com/docs/en/desktop）、keybindings（transcript:toggleShowAll Ctrl+E，https://code.claude.com/docs/en/keybindings）；本仓 `fold.rs:9-31`、`tui/mod.rs:540-542/:1131-1166`、`settings.rs:32-38`、`keymap.rs:269-272`。诚实边界：codex/opencode/pi/gemini 四仓本轮只补到输出上限、目录树、workspace diff 插件与工具输出清理等外围证据，未定位到各家 thinking 折叠核心实现，§32 业界参考以 Claude Code 官方文档为主。
