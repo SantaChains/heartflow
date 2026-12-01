@@ -167,6 +167,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "/effort <LEVEL>",
         "Reasoning depth: none / low / medium / high / max",
     ),
+    ("/summary <MODE>", "Turn summary: off / brief / detailed"),
     (
         "/init",
         "Scaffold a starting AGENTS.md in the current directory",

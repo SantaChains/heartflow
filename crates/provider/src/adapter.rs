@@ -236,6 +236,8 @@ async fn drive_stream(
     let mut input_tokens: u32 = 0;
     let mut cache_creation_input_tokens: u32 = 0;
     let mut cache_read_input_tokens: u32 = 0;
+    // §24 P1: the terminal stop reason rides `message_delta`; last one wins.
+    let mut stop_reason: Option<String> = None;
 
     while let Some(event) = stream.next_event().await? {
         match event {
@@ -274,6 +276,9 @@ async fn drive_stream(
             StreamEvent::MessageDelta(delta) => {
                 // Delta values win when present (some endpoints report the
                 // full usage here); message_start counts fill the gaps.
+                if delta.delta.stop_reason.is_some() {
+                    stop_reason.clone_from(&delta.delta.stop_reason);
+                }
                 if delta.usage.input_tokens > 0 {
                     input_tokens = delta.usage.input_tokens;
                 }
@@ -294,6 +299,17 @@ async fn drive_stream(
             }
             StreamEvent::MessageStop(_) => {
                 saw_stop = true;
+                // §24 P1: the notice always precedes MessageStop and fires at
+                // most once, so the partial answer is visible before the turn
+                // closes.
+                if let Some(reason) = stop_reason.as_deref().and_then(anthropic_truncation) {
+                    let _ = tx
+                        .send(AgentEvent::Truncated(truncation_reason(
+                            reason,
+                            Some(request.max_tokens),
+                        )))
+                        .await;
+                }
                 let _ = tx.send(AgentEvent::MessageStop).await;
                 break;
             }
@@ -320,7 +336,7 @@ async fn drive_stream(
         ..request
     };
     let response = client.send_message(&fallback).await?;
-    emit_response(response, tx).await;
+    emit_response(response, fallback.max_tokens, tx).await;
     Ok(())
 }
 
@@ -357,7 +373,47 @@ async fn emit_block(
     }
 }
 
-async fn emit_response(response: MessageResponse, tx: &mpsc::Sender<AgentEvent>) {
+/// §24 P1: which OpenAI `finish_reason` values mean "the answer was cut
+/// short". `stop` and `tool_calls` are normal ends; an unrecognized reason is
+/// left alone rather than guessed at.
+fn openai_truncation(finish_reason: &str) -> Option<&'static str> {
+    match finish_reason {
+        "length" => Some("max_tokens"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
+    }
+}
+
+/// §24 P1: the Anthropic `stop_reason` counterpart. `end_turn`,
+/// `stop_sequence` and `tool_use` are normal ends.
+fn anthropic_truncation(stop_reason: &str) -> Option<&'static str> {
+    match stop_reason {
+        "max_tokens" => Some("max_tokens"),
+        _ => None,
+    }
+}
+
+/// The actionable truncation notice (§24 P1): names what cut the answer,
+/// gives the configured ceiling when known, and states the ways forward.
+/// One builder for both dialects and both transport modes, so the wording
+/// cannot drift between the streaming and fallback paths.
+fn truncation_reason(kind: &str, max_tokens: Option<u32>) -> String {
+    match kind {
+        "content_filter" => "the provider stopped this response (content_filter); \
+             everything streamed before the filter is kept, but the rest of the \
+             answer was not sent"
+            .to_string(),
+        _ => format!(
+            "the answer was cut off at the output ceiling (max_tokens = {ceiling}): \
+             raise [provider] max_tokens in config.toml, or send 继续 to continue \
+             from where it stopped",
+            ceiling = max_tokens
+                .map_or_else(|| "provider default".to_string(), |value| value.to_string(),),
+        ),
+    }
+}
+
+async fn emit_response(response: MessageResponse, max_tokens: u32, tx: &mpsc::Sender<AgentEvent>) {
     for block in response.content {
         match block {
             OutputContentBlock::Text { text } => {
@@ -385,6 +441,20 @@ async fn emit_response(response: MessageResponse, tx: &mpsc::Sender<AgentEvent>)
             cache_read_input_tokens: response.usage.cache_read_input_tokens,
         }))
         .await;
+    // §24 P1: the provider said why the response ended — a `max_tokens` stop
+    // must not look like a complete answer (the silent-truncation incident).
+    if let Some(reason) = response
+        .stop_reason
+        .as_deref()
+        .and_then(anthropic_truncation)
+    {
+        let _ = tx
+            .send(AgentEvent::Truncated(truncation_reason(
+                reason,
+                Some(max_tokens),
+            )))
+            .await;
+    }
     let _ = tx.send(AgentEvent::MessageStop).await;
 }
 
@@ -520,6 +590,8 @@ async fn drive_openai_stream(
     let mut stream = client.stream_chat(&request).await?;
     let mut tool_calls: BTreeMap<usize, PendingChatToolCall> = BTreeMap::new();
     let mut saw_content = false;
+    // §24 P1: the terminal finish reason rides the last chunk; last one wins.
+    let mut finish_reason: Option<String> = None;
 
     while let Some(chunk) = stream.next_chunk().await? {
         if let Some(usage) = &chunk.usage {
@@ -534,6 +606,9 @@ async fn drive_openai_stream(
                 .await;
         }
         for choice in &chunk.choices {
+            if choice.finish_reason.is_some() {
+                finish_reason.clone_from(&choice.finish_reason);
+            }
             let delta = &choice.delta;
             if let Some(reasoning) = &delta.reasoning_content {
                 if !reasoning.is_empty() {
@@ -575,17 +650,38 @@ async fn drive_openai_stream(
     }
 
     if saw_content {
+        // §24 P1: the notice always precedes MessageStop and fires at most
+        // once, so a `length` cut is visible before the turn closes.
+        if let Some(reason) = finish_reason.as_deref().and_then(openai_truncation) {
+            let _ = tx
+                .send(AgentEvent::Truncated(truncation_reason(
+                    reason,
+                    request.max_tokens,
+                )))
+                .await;
+        }
         let _ = tx.send(AgentEvent::MessageStop).await;
         return Ok(());
     }
     // Nothing usable arrived on the stream; retry once without streaming.
     debug!("openai stream delivered no content; falling back to non-streaming request");
     let response = client.send_chat(&request).await?;
-    emit_chat_response(response, tx).await;
+    emit_chat_response(response, request.max_tokens, tx).await;
     Ok(())
 }
 
-async fn emit_chat_response(response: ChatResponse, tx: &mpsc::Sender<AgentEvent>) {
+async fn emit_chat_response(
+    response: ChatResponse,
+    max_tokens: Option<u32>,
+    tx: &mpsc::Sender<AgentEvent>,
+) {
+    // §24 P1: same mapping as the streaming path, so the fallback cannot stay
+    // silent where the stream would have spoken (and vice versa). Read before
+    // the choices are consumed by the emit loop below.
+    let reason = response
+        .choices
+        .iter()
+        .find_map(|choice| choice.finish_reason.as_deref().and_then(openai_truncation));
     for choice in response.choices {
         if let Some(content) = &choice.message.content {
             let text = content.text();
@@ -611,6 +707,11 @@ async fn emit_chat_response(response: ChatResponse, tx: &mpsc::Sender<AgentEvent
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: usage.prompt_cache_hit_tokens.unwrap_or(0),
             }))
+            .await;
+    }
+    if let Some(reason) = reason {
+        let _ = tx
+            .send(AgentEvent::Truncated(truncation_reason(reason, max_tokens)))
             .await;
     }
     let _ = tx.send(AgentEvent::MessageStop).await;
@@ -1109,11 +1210,15 @@ mod tests {
     use super::{
         anthropic_thinking, append_tool_input, build_chat_request, build_message_request,
         build_responses_body, chat_content, convert_chat_messages, convert_messages,
-        responses_input_items, structured_error_kind,
+        emit_chat_response, emit_response, responses_input_items, structured_error_kind,
+        truncation_reason,
     };
-    use api::{ApiError, ChatContent, ChatContentPart, ChatRole, ChatToolCallType, SamplingParams};
+    use api::{
+        ApiError, ChatChoice, ChatContent, ChatContentPart, ChatMessage, ChatResponse, ChatRole,
+        ChatToolCallType, MessageResponse, SamplingParams, Usage,
+    };
     use runtime::{
-        ApiRequest, ContentBlock, ConversationMessage, ErrorKind, MessageRole, ToolSpec,
+        AgentEvent, ApiRequest, ContentBlock, ConversationMessage, ErrorKind, MessageRole, ToolSpec,
     };
 
     #[test]
@@ -1589,5 +1694,194 @@ mod tests {
         }))
         .expect("payload");
         assert_eq!(failed.failure_reason(), "server_error: boom");
+    }
+    // §24 P1: the two silent-truncation mappings. The stream paths capture
+    // the reason and hand it to these; the non-stream emit paths below are
+    // driven end-to-end through a real channel, so the event order — notice
+    // strictly before MessageStop, exactly once — is asserted, not assumed.
+    // Full stream-path ordering still needs a real-server cassette (AGENTS.md
+    // streaming rule); the decision logic itself is covered here.
+
+    fn sample_message_response(stop_reason: &str) -> MessageResponse {
+        MessageResponse {
+            id: "msg_1".to_string(),
+            kind: "message".to_string(),
+            role: "assistant".to_string(),
+            content: vec![api::OutputContentBlock::Text {
+                text: "partial answer".to_string(),
+            }],
+            model: "test-model".to_string(),
+            stop_reason: Some(stop_reason.to_string()),
+            stop_sequence: None,
+            usage: Usage {
+                input_tokens: 10,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: 4090,
+            },
+            request_id: None,
+        }
+    }
+
+    async fn collect(mut rx: tokio::sync::mpsc::Receiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn anthropic_max_tokens_stop_emits_one_notice_before_message_stop() {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        emit_response(sample_message_response("max_tokens"), 4096, &tx).await;
+        drop(tx);
+        let events = collect(rx).await;
+
+        let truncated_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::Truncated(_)))
+            .expect("a max_tokens stop must surface the truncation notice");
+        let stops = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::MessageStop))
+            .count();
+        assert_eq!(stops, 1, "one MessageStop: {events:?}");
+        assert!(
+            matches!(events.last(), Some(AgentEvent::MessageStop)),
+            "the turn still closes normally: {events:?}"
+        );
+        assert!(
+            truncated_at < events.len() - 1,
+            "the notice precedes MessageStop: {events:?}"
+        );
+        // Everything streamed before the cut is kept.
+        assert!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::TextDelta(text) if text == "partial answer")
+            ),
+            "{events:?}"
+        );
+        let AgentEvent::Truncated(reason) = &events[truncated_at] else {
+            unreachable!("position came from a Truncated match");
+        };
+        assert!(
+            reason.contains("max_tokens = 4096"),
+            "names the ceiling: {reason}"
+        );
+        assert!(reason.contains("config.toml"), "names the knob: {reason}");
+        assert!(
+            reason.contains("继续"),
+            "names the continuation path: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_normal_stays_silent() {
+        for stop_reason in ["end_turn", "stop_sequence", "tool_use", "unmapped_future"] {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            emit_response(sample_message_response(stop_reason), 4096, &tx).await;
+            drop(tx);
+            let events = collect(rx).await;
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Truncated(_))),
+                "{stop_reason} is a normal end: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_length_finish_emits_one_notice_before_message_stop() {
+        let response = ChatResponse {
+            choices: vec![ChatChoice {
+                message: ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: Some(ChatContent::Text("cut answer".to_string())),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                finish_reason: Some("length".to_string()),
+            }],
+            usage: None,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        emit_chat_response(response, Some(4096), &tx).await;
+        drop(tx);
+        let events = collect(rx).await;
+
+        let notices = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Truncated(_)))
+            .count();
+        assert_eq!(notices, 1, "exactly one notice: {events:?}");
+        let truncated_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::Truncated(_)))
+            .expect("notice present");
+        assert!(
+            matches!(events.last(), Some(AgentEvent::MessageStop)),
+            "the turn still closes normally: {events:?}"
+        );
+        assert!(
+            truncated_at < events.len() - 1,
+            "the notice precedes MessageStop: {events:?}"
+        );
+        let AgentEvent::Truncated(reason) = &events[truncated_at] else {
+            unreachable!("position came from a Truncated match");
+        };
+        assert!(
+            reason.contains("4096") && reason.contains("继续"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_stop_finish_stays_silent_and_filter_reads_differently() {
+        let normal = |finish: &str| ChatResponse {
+            choices: vec![ChatChoice {
+                message: ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: Some(ChatContent::Text("done".to_string())),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                finish_reason: Some(finish.to_string()),
+            }],
+            usage: None,
+        };
+        for finish in ["stop", "tool_calls", "unmapped_future"] {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            emit_chat_response(normal(finish), Some(4096), &tx).await;
+            drop(tx);
+            let events = collect(rx).await;
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Truncated(_))),
+                "{finish} is a normal end: {events:?}"
+            );
+        }
+        // content_filter names the filter, not the token ceiling.
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        emit_chat_response(normal("content_filter"), Some(4096), &tx).await;
+        drop(tx);
+        let events = collect(rx).await;
+        let notice = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Truncated(reason) => Some(reason.clone()),
+                _ => None,
+            })
+            .expect("a filter stop surfaces");
+        assert!(notice.contains("content_filter"), "{notice}");
+        assert!(!notice.contains("max_tokens"), "{notice}");
+    }
+
+    #[test]
+    fn truncation_reason_without_a_configured_ceiling_says_so() {
+        let reason = truncation_reason("max_tokens", None);
+        assert!(reason.contains("provider default"), "{reason}");
     }
 }

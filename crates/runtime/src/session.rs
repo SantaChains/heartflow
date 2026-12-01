@@ -1,6 +1,7 @@
+use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -82,6 +83,46 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// One task as the session snapshot carries it (roadmap §26 P1): the ledger's
+/// live state flattened to plain strings, so persistence needs no type from
+/// the tools crate. Each entry carries its own request partition — paused
+/// items of an older request and live items of the current one coexist, so a
+/// single ledger-wide partition would misattribute them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEntry {
+    pub id: String,
+    pub content: String,
+    /// One of `pending` / `in_progress` / `completed` / `paused`, matching the
+    /// todo tool's wire vocabulary.
+    pub status: String,
+    /// The request partition the item was written under. Absent in a
+    /// hand-written projection falls back to the ledger-wide partition.
+    #[serde(default)]
+    pub request_id: String,
+}
+
+/// Ledger projection persisted with the snapshot: the request partition the
+/// ledger currently writes into plus the items themselves. Absent in older
+/// snapshots and skipped when `None`, so fresh sessions keep their byte
+/// format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskState {
+    /// The request partition new items are written into.
+    pub request_id: String,
+    pub items: Vec<TaskEntry>,
+}
+
+impl TaskState {
+    /// Items that still represent work: anything not completed.
+    #[must_use]
+    pub fn open_items(&self) -> Vec<&TaskEntry> {
+        self.items
+            .iter()
+            .filter(|entry| entry.status != "completed")
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Session {
     pub version: u32,
@@ -93,6 +134,29 @@ pub struct Session {
     /// byte-compatible with the previous format.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runtime_ms: u64,
+    /// Directory the session's project context was built from (§26 P1). Set on
+    /// creation and refreshed at every save; a resumed session whose recorded
+    /// directory differs from the current one is flagged instead of silently
+    /// mixing the old transcript with the new project's context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Provider and model of the last runtime build, for resume diagnostics
+    /// (§26 P1): continuing a session under a different endpoint is visible
+    /// metadata, not a silent swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_model: Option<(String, String)>,
+    /// Ledger projection carried across restart and compaction (§26 P1).
+    /// Stamped by the save path from the shared ledger and restored on the
+    /// next runtime build, so the todo panel and the done/not-done list
+    /// survive a process restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<TaskState>,
+    /// Deterministic per-turn summaries (§26 P2): the newest few are injected
+    /// into fresh contexts as "already done, do not redo" so a resumed session
+    /// does not repeat work. Stamped by the save path from the shared state;
+    /// a fresh session keeps its byte format (absent/skipped when empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_summaries: Option<Vec<crate::turn_summary::TurnSummaryRecord>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -151,6 +215,13 @@ impl Session {
             version: 1,
             messages: Vec::new(),
             runtime_ms: 0,
+            // `current_dir` can fail on exotic setups (deleted cwd); a session
+            // without a recorded directory simply never triggers the resume
+            // mismatch check.
+            cwd: env::current_dir().ok(),
+            provider_model: None,
+            tasks: None,
+            turn_summaries: None,
         }
     }
 
@@ -274,10 +345,30 @@ impl Session {
             .get("runtime_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let cwd = object.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+        let provider_model = object.get("provider_model").and_then(|value| {
+            let pair = value.as_array()?;
+            let provider = pair.first()?.as_str()?.to_string();
+            let model = pair.get(1)?.as_str()?.to_string();
+            Some((provider, model))
+        });
+        let tasks = object
+            .get("tasks")
+            .and_then(|value| serde_json::from_value::<TaskState>(value.clone()).ok());
+        // A malformed summary block degrades to None rather than blocking the
+        // load, same fault isolation the task block gets.
+        let turn_summaries = object.get("turn_summaries").and_then(|value| {
+            serde_json::from_value::<Vec<crate::turn_summary::TurnSummaryRecord>>(value.clone())
+                .ok()
+        });
         Ok(Self {
             version,
             messages,
             runtime_ms,
+            cwd,
+            provider_model,
+            tasks,
+            turn_summaries,
         })
     }
 }
@@ -689,7 +780,7 @@ impl ConversationMessage {
 mod tests {
     use super::{
         reset_segment, ContentBlock, ConversationMessage, MessageRole, SegmentRead, SegmentWriter,
-        Session, SessionError,
+        Session, SessionError, TaskEntry, TaskState,
     };
     use crate::usage::TokenUsage;
     use std::fs;
@@ -849,6 +940,7 @@ mod tests {
             messages: vec![ConversationMessage::user_text(
                 "\u{4e2d}\u{6587} \u{1f680} line1\r\nline2\tend",
             )],
+            ..Session::default()
         };
         let path = unique_temp_path("unicode");
         session.save_to_path(&path).expect("save");
@@ -907,6 +999,7 @@ mod tests {
                 }]),
                 ConversationMessage::tool_result("t1", "bash", "four", false),
             ],
+            ..Session::default()
         }
     }
 
@@ -953,6 +1046,57 @@ mod tests {
     }
 
     #[test]
+    fn session_metadata_round_trips_and_legacy_snapshots_stay_compatible() {
+        // A snapshot written with the §26 P1 fields carries them back out.
+        let mut session = sample_session();
+        session.cwd = Some(PathBuf::from("/work/parser"));
+        session.provider_model = Some((
+            "deepseek (env var DEEPSEEK_API_KEY)".to_string(),
+            "deepseek-flash".to_string(),
+        ));
+        session.tasks = Some(TaskState {
+            request_id: "r1".to_string(),
+            items: vec![TaskEntry {
+                id: "t1".to_string(),
+                content: "fix the parser".to_string(),
+                status: "in_progress".to_string(),
+                request_id: "r0".to_string(),
+            }],
+        });
+        let path = write_snapshot(&session, "metadata-roundtrip");
+        let loaded = Session::load_from_path(&path).expect("load");
+        cleanup(&path);
+        assert_eq!(loaded.cwd.as_deref(), Some(Path::new("/work/parser")));
+        assert_eq!(loaded.provider_model, session.provider_model);
+        assert_eq!(loaded.tasks, session.tasks);
+
+        // A snapshot from before the fields existed: everything defaults, the
+        // load succeeds, and the structure is untouched.
+        let legacy = serde_json::json!({
+            "version": 1,
+            "messages": [{"role": "user", "blocks": [{"type": "text", "text": "hi"}]}],
+        });
+        let loaded = Session::from_json(&legacy).expect("legacy snapshot");
+        assert_eq!(loaded.cwd, None);
+        assert_eq!(loaded.provider_model, None);
+        assert_eq!(loaded.tasks, None);
+        assert_eq!(loaded.messages.len(), 1);
+        // A malformed task block degrades to None instead of failing the load:
+        // the transcript is the authority, the projection is best-effort.
+        let broken = serde_json::json!({
+            "version": 1,
+            "messages": [],
+            "tasks": {"request_id": 7, "items": "nope"},
+        });
+        assert_eq!(
+            Session::from_json(&broken)
+                .expect("broken tasks degrade")
+                .tasks,
+            None
+        );
+    }
+
+    #[test]
     fn applies_segment_back_to_the_exact_session() {
         let full = sample_session();
         let mut snapshot = full.clone();
@@ -973,6 +1117,7 @@ mod tests {
             version: 1,
             runtime_ms: 0,
             messages: vec![ConversationMessage::user_text("one")],
+            ..Session::default()
         };
         let path = write_snapshot(&session, "handwritten-segment");
         fs::write(
@@ -997,6 +1142,7 @@ mod tests {
             version: 1,
             runtime_ms: 0,
             messages: vec![ConversationMessage::user_text("one")],
+            ..Session::default()
         };
         let path = write_snapshot(&session, "torn-tail");
         // A crash mid-append leaves the last chunk without its newline, so the
@@ -1120,6 +1266,7 @@ mod tests {
             version: 1,
             messages: vec![ConversationMessage::user_text("one")],
             runtime_ms: 0,
+            ..Session::default()
         };
         let path = write_snapshot(&session, "writer-torn");
         let mut first = SegmentWriter::open(segment_path(&path), 1).expect("open");
@@ -1156,6 +1303,7 @@ mod tests {
                 ConversationMessage::user_text("two"),
             ],
             runtime_ms: 0,
+            ..Session::default()
         };
         let path = write_snapshot(&session, "writer-rebase");
         // Stale segment from before a save: base 0 with one record.

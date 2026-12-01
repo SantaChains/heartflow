@@ -2,13 +2,15 @@
 
 > 本文件收纳**当前不执行**的内容：外部项目调研与借鉴判决（B 组全部）、「明确不做」清单、次级评估项。主文件 [roadmap.md](roadmap.md) 只保留活动面。任何条目升级为活动时，移回主文件并在状态总览登记。
 >
-> 状态标注约定（2026-11-27）：节标题保留原始批次描述；若该节已有部分落地，在标题末尾追加「状态：」后缀，正文原样保留作为判据来源。已知部分落地：§8（job 超时/空转看门狗已落地，ToolStuckSec 待做）、§10.8（`/bootstrap` 已落地）。完整落地状态以主文件状态总览为准。
+> 移入记录（2026-11-30）：§23（GPUI GUI 封装 hf）经用户裁决「现在不做」，自 designs-pending 整节逐字移入本文件末尾；主文件状态总览已删除该行。
+>
+> 状态标注约定（2026-11-27）：节标题保留原始批次描述；若该节已有部分落地，在标题末尾追加「状态：」后缀，正文原样保留作为判据来源。已知部分落地：§2（§28 P0 已落地，见下）、§8（job 超时/空转看门狗已落地，ToolStuckSec 待做）、§10.8（`/bootstrap` 已落地）。完整落地状态以主文件状态总览为准。
 
 ## B. 外部调研与借鉴（只记录不执行）
 
 > B 组为外部项目源码研读与设计判据锁定，当前**不落地、只作 A 组的依据来源**。
 
-### 2. 搜索与研究能力（web_search / web_fetch 增强）
+### 2. 搜索与研究能力（web_search / web_fetch 增强）（状态：§28 P0 已落地，2026-11-30——`web_search` 改为多引擎 RRF 加 URL 归一去重，ddg 与 bing 默认、searxng 可选，带每引擎冷却闸门与字符预算；本节的 crawl、research、provider 链与正文提取层未做，由 §28 P1 与 P2 承接）
 
 **现状（代码实证）**：`crates/tools/src/web.rs:857` `web_search` 只有 DuckDuckGo HTML 单引擎、keyless；`web_fetch` 浏览器 UA + 5 跳重定向 + SSRF 护栏（`ensure_public`，`:409`）。无爬虫、无深度研究、无 provider 链。
 
@@ -287,3 +289,64 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 4. **windows-sys 版本收敛（不做）**：fd-lock 4 锁 0.59，等 fd-lock 上游升级自然收敛到 0.61+；主动动收益为零。
 
 **对齐结论**：本仓 Windows 面现状已经过实战（代理读侧、CREATE_NO_WINDOW、fd-lock、io_correctness 测试套），与 windows-rs 家族**无需要对齐的缺口**；上述 1/2 是自然延伸，3 已定夺不采（bypass 落地），4 不做。
+
+### 23. GPUI GUI 封装 hf 工具的取舍（2026-11-28 调研定案；2026-11-30 用户裁决：现在不做，自 designs-pending 逐字移入，原文保留作判据）
+
+> 移入说明：§20 P1 落地后本节前置（ACP v1 适配）已满足，但用户裁决暂不启动。重启条件与验收标准在原文中，届时按原文执行；若重启，先按「任何条目升级为活动时，移回主文件并在状态总览登记」的纪律搬回。
+
+用户命题：未来项目要不要让 heartflow 配合一个 GPUI 封装的 GUI，作为使用 hf 工具的界面。需给出合理设计取舍。
+
+总判决：可以做，但必须是独立项目，不是 heartflow .workspace 里的一个 crate。接缝走 §20 已定的 ACP 客户端协议（条件未成熟时先用 `--jsonl`），GUI 通过子进程驱动 `hf`，不链接 heartflow 内部 crate、不共享内部类型。前置条件是 §20 P1 ACP v1 适配落地；在此之前只做原型验证，不进本仓路线执行面。
+
+为什么是独立项目。
+
+1. 依赖方向。heartflow 的分层是 api → provider → runtime → cli，cli 只做装配与交互。把 GPUI 引入 workspace 会让核心 crate 背上 GPU 渲染管线、平台后端（Metal / Vulkan / DirectX / WebAssembly）与窗口系统依赖，破坏"runtime 不感知传输与界面"的边界。
+2. 版本节奏。crates.io 的 gpui 是 0.2.2（2024 edition，Apache-2.0，约一年前发布），官网明确写着 "for the near future, GPUI is tied to Zed"，贡献需在 Zed 仓库进行并与之同步。Zed 工作区内部的 `crates/gpui` 与发布版可能已分叉。把这套节奏绑进 hf 的发布链，会让一个 CLI 工具的 MSRV 与构建时间被 GUI 框架牵动。
+3. 既有形态。heartflow 已有 ratatui TUI，渲染、输入视口、键位与主题都在 cli crate 内。再叠一套 GPU 渲染等于维护两套界面语义，且两者的焦点、滚动、IME 行为不一致。
+4. 可替换性。独立 GUI 走 ACP 后，Zed、JetBrains、T3 Code、Orca 等任何 ACP 客户端都能驱动同一个 hf。为一个 GUI 定制接口会丢掉这个收益。
+
+架构设计（候选，未实施）。
+
+    GUI 进程（独立仓）  --ACP stdio-->  hf 子进程（hf acp）
+                       --ACP session/update-->  文本、思考、工具卡、plan、权限请求
+                       --session/request_permission-->  GUI 审批弹窗
+                       --MCP server 列表注入-->  hf 既有 MCP 客户端
+
+- GUI 只负责呈现与审批，不实现 agent 循环、工具执行、权限策略与会话持久化。这些都留在 hf。
+- 权限模型沿用 ACP 的 `session/request_permission`：gated 工具（bash/write/edit/apply_patch）发请求给 GUI 裁决，REPL 弹窗不复用，也不默认 full。这条与 §20 的映射一致。
+- 会话管理用 ACP 的 `session/new` 与 `session/load`，底层接 heartflow 既有的 JSON 快照与 `<id>.jsonl` 追加段，不另造会话格式。
+- 配置与密钥不进 GUI。provider 选择、模型切换、环境变量仍由 hf 的 config.toml 与目录负责；GUI 如需展示，走 ACP 的 config options（v2）或只读查询，不直接读写 hf 配置文件。
+- 工具面沿用 MCP。heartflow 已是 MCP 客户端；GUI 若要提供宿主侧工具（例如读取未保存的编辑缓冲），按 ACP 的 fs/terminal 回调或 subprocess MCP server 暴露，不扩 heartflow 原生工具集。
+
+采纳（可以做的部分）。
+
+1. 原型验证。在 §20 P1 完成后，写一个最小 ACP 客户端（新建会话、发提示、收流式文本、批准一次写操作），证明 hf 能被 GUI 驱动。这一步不需要 GPUI，用任意 ACP 客户端即可。
+2. 独立仓库的 GUI 外壳。若原型成立，另起仓库做 GPUI 应用，依赖 `gpui` 与 ACP 客户端 SDK，运行时 spawn `hf acp`。仓库内只放界面代码与集成测试。
+3. 复用 design 资产。本机 `gitmine/heartflow-ui-optimization.design` 存有配色与版式（`colors_and_type.css`、pages/、validation-report.json），可作为 GUI 视觉基线，避免重新设计。
+
+不采纳（明确不做）。
+
+1. 不把 GPUI 加进 heartflow 的 Cargo workspace 或任何 crate 的依赖。
+2. 不让 GUI 链接 `runtime`、`cli` 的 Rust 类型。跨进程只走 ACP JSON-RPC 与 JSONL。
+3. 不做内嵌式 GUI（同一进程里跑 agent 循环与渲染）。ACP 的模型是 agent 作为子进程，编辑器是能力宿主；跟随这个模型可保留崩溃隔离与权限边界。
+4. 不在本仓实现 GUI 专用的工具集或会话格式。
+5. 不复制 Zed 的 UI 组件代码。Zed 的 `crates/ui` 依赖其整套 workspace，不可直接搬用。
+
+前置条件与风险。
+
+- 前置：§20 P1 ACP v1 适配落地并通过官方 Test Compatibility Kit。未落地时 GUI 只能靠屏幕抓取或私有协议，两者都不稳定。
+- 风险一：gpui 版本号与 API 漂移。缓解 = GUI 独立仓、依赖锁定、与 hf 发布解耦。
+- 风险二：ACP v2 Preview 的能力（`usage_update`、subagent child sessions、`session/resume` 回放、elicitation）尚未稳定。GUI 首版只依赖 v1 基线方法，v2 等转稳定后再评估。
+- 风险三：本机 `gitmine` 目录下未见 ferrous 仓库或其他 GPUI 骨架可复用。GUI 需从零起，或由用户确认既有 ferrous 的位置后再决定复用。这条是事实记录，不是假设。
+- 风险四：Windows 平台的字体、IME 与 GPU 后端。heartflow 主要用户在 Windows；GPUI 的 Windows 后端成熟度需在原型阶段实测，不能只按 macOS 体验推断。
+
+验收条件（若启动 GUI 项目）。
+
+- ACP 兼容：GUI 通过 ACP 新建会话、流式显示文本与工具卡、批准与拒绝写操作、cancel、重载会话全部通过。
+- 进程隔离：GUI 崩溃不影响 hf 会话；hf 退出后 GUI 显示明确状态而不是挂起。
+- 配置边界：GUI 不直接写 `~/.heartflow/` 下任何文件；密钥不出现在 GUI 日志或进程参数里。
+- 平台：Windows 与 macOS 各跑一次完整回合，含中文输入与 CJK 宽度验证。
+
+回退与迁移。GUI 是独立项目，回退不影响 heartflow。若 ACP 适配失败，可临时用 `hf prompt --jsonl` 做只读展示型 GUI，但不得绕过权限请求直接执行工具。无数据迁移。
+
+来源（2026-11-28 核实）。crates.io gpui 0.2.2 页面（发布日期、2024 edition、Apache-2.0、仓库链接）；gpui.rs 官网（"GPUI is tied to Zed" 声明、平台文档入口）；ACP 官网 protocol/v1/overview（基线方法、可选方法、`session/update` 覆盖内容、绝对路径与 1-based 行号约束）；§20 归档节的既有判决；heartflow 分层边界见根 AGENTS.md。本机 `gitmine` 目录枚举未发现 ferrous 仓库。

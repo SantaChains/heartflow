@@ -155,6 +155,7 @@ mod tests {
                 pinned: false,
                 protected: false,
             }],
+            ..Session::default()
         };
 
         let tracker = UsageTracker::from_session(&session);

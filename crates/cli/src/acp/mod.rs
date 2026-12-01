@@ -1,0 +1,1071 @@
+//! ACP v1 agent mode (roadmap §20 P1): `hf acp` speaks JSON-RPC 2.0 over
+//! stdio so any ACP client — Zed, T3 Code, Orca, JetBrains, a GUI shell —
+//! can drive hf. hf stays the "driven agent" (§22): the client owns the
+//! interface, hf owns the loop, the tools, and the sessions.
+//!
+//! Threading: hf's turn future is non-`Send` (the runtime carries a `Cell`),
+//! while every SDK handler must be `Send`. The two worlds meet over channels:
+//! handlers talk to a dedicated hf thread (its own current-thread runtime,
+//! owning all session runtimes) and a connection-side forwarder task turns hf
+//! events into outbound `session/update` notifications and
+//! `session/request_permission` requests. `stdout` carries JSON-RPC only —
+//! logs go to stderr (the hard constraint of §20).
+
+pub(crate) mod map;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::v1::schema::{
+    self as v1, AgentCapabilities, CancelNotification, ContentBlock as AcpContentBlock,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionMode,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
+};
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{Agent, Client, ConnectTo, Responder, Stdio, V1};
+use runtime::{PermissionPromptDecision, PermissionPrompter, PermissionRequest};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::storage::{self, SessionShared};
+use crate::ProviderSelection;
+
+/// hf's permission modes, as ACP session modes: the client sees them at
+/// session setup and can switch with `session/set_mode`.
+const ACP_MODES: [&str; 3] = ["read-only", "workspace-write", "full"];
+/// The mode a new ACP session starts in.
+const ACP_DEFAULT_MODE: &str = "workspace-write";
+
+/// One hf side of an ACP session: everything non-`Send` lives on the hf
+/// thread, keyed by the session id the client sees.
+struct AcpSession {
+    runtime: crate::AgentRuntime,
+    state: SessionShared,
+    cancel: CancellationToken,
+}
+
+/// Commands the connection side may send to the hf thread.
+enum HfCommand {
+    /// Create a session rooted at `cwd`; reply carries the hf session id.
+    NewSession {
+        cwd: PathBuf,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// Resume the persisted session `id`; reply carries the id back.
+    LoadSession {
+        id: String,
+        cwd: PathBuf,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// Run one turn; the stream flows through the shared outbound channel.
+    Prompt {
+        session_id: String,
+        text: String,
+        reply: oneshot::Sender<Result<StopReason, String>>,
+    },
+    /// Cancel the session's in-flight turn.
+    Cancel { session_id: String },
+    /// Switch the session's hf permission mode (an ACP `session/set_mode`).
+    SetMode {
+        session_id: String,
+        mode: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+/// What the hf thread pushes toward the client.
+enum Outbound {
+    /// One `session/update` notification. Boxed: the update enum is far
+    /// larger than the permission ask, and every send moves this value.
+    Update {
+        session: SessionId,
+        update: Box<SessionUpdate>,
+    },
+    /// A gated tool asks the client to decide (§20: permission is adjudicated
+    /// by the client in ACP mode — never defaulted to full).
+    PermissionAsk {
+        session: SessionId,
+        tool_call_id: String,
+        category: ToolKind,
+        raw_input: String,
+        reason: Option<String>,
+        reply: oneshot::Sender<PermissionPromptDecision>,
+    },
+}
+
+/// Entry point of `hf acp`: serves one stdio connection until the client
+/// closes it. `stdout` stays JSON-RPC-pure; logs go to stderr.
+///
+/// # Errors
+/// Fails when the transport or the provider selection cannot be built; per
+/// request failures are answered on the wire, not here.
+pub(crate) async fn run_acp() -> Result<bool, Box<dyn std::error::Error>> {
+    let selection = crate::resolve_selection(None, None)?;
+    run_acp_over(Stdio::new(), selection).await
+}
+
+/// Serve one ACP connection over any transport — `Stdio::new()` in
+/// production, an in-memory [`Lines`] pair in tests.
+async fn run_acp_over(
+    transport: impl ConnectTo<Agent> + 'static,
+    selection: ProviderSelection,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let (hf_tx, hf_rx) = mpsc::unbounded_channel::<HfCommand>();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<Outbound>();
+    let load_out = out_tx.clone();
+
+    // The hf thread: one current-thread runtime owning every session's
+    // non-Send runtime. It lives until the channels close.
+    let hf_handle = std::thread::Builder::new()
+        .name("hf-acp-agent".to_string())
+        .spawn(move || run_hf_side(hf_rx, out_tx, selection))?;
+
+    let new_tx = hf_tx.clone();
+    let load_tx = hf_tx.clone();
+    let prompt_tx = hf_tx.clone();
+    let cancel_tx = hf_tx.clone();
+    let mode_tx = hf_tx.clone();
+
+    Agent
+        .v1()
+        .name("heartflow")
+        .on_receive_request(
+            async move |request: InitializeRequest,
+                        responder: Responder<InitializeResponse, V1>,
+                        _connection: ConnectionTo<Client>| {
+                let _ = request;
+                responder.respond(
+                    InitializeResponse::new(request.protocol_version)
+                        .agent_info(v1::Implementation::new(
+                            "heartflow",
+                            env!("CARGO_PKG_VERSION"),
+                        ))
+                        .agent_capabilities(AgentCapabilities::new().load_session(true)),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: NewSessionRequest,
+                        responder: Responder<NewSessionResponse, V1>,
+                        _connection: ConnectionTo<Client>| {
+                let (reply, reply_rx) = oneshot::channel();
+                let _ = new_tx.send(HfCommand::NewSession {
+                    cwd: request.cwd,
+                    reply,
+                });
+                match reply_rx.await {
+                    Ok(Ok(id)) => responder.respond(
+                        NewSessionResponse::new(SessionId::new(id))
+                            .modes(mode_state(ACP_DEFAULT_MODE)),
+                    ),
+                    Ok(Err(message)) => responder.respond_with_result(Err(
+                        agent_client_protocol::Error::internal_error().data(message),
+                    )),
+                    Err(_) => responder
+                        .respond_with_result(Err(agent_client_protocol::Error::internal_error()
+                            .data("hf agent side stopped"))),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: LoadSessionRequest,
+                        responder: Responder<LoadSessionResponse, V1>,
+                        _connection: ConnectionTo<Client>| {
+                let id = request.session_id.to_string();
+                let (reply, reply_rx) = oneshot::channel();
+                let _ = load_tx.send(HfCommand::LoadSession {
+                    id: id.clone(),
+                    cwd: request.cwd,
+                    reply,
+                });
+                match reply_rx.await {
+                    Ok(Ok(_)) => {
+                        responder.respond(
+                            LoadSessionResponse::new().modes(mode_state(ACP_DEFAULT_MODE)),
+                        )?;
+                        // Transcript replay (§20): user and assistant text so
+                        // the client's history view fills before the next
+                        // prompt.
+                        for update in replay_updates(&request.session_id.to_string()) {
+                            let _ = load_out.send(Outbound::Update {
+                                session: request.session_id.clone(),
+                                update: Box::new(update),
+                            });
+                        }
+                        Ok(())
+                    }
+                    Ok(Err(message)) => responder.respond_with_result(Err(
+                        agent_client_protocol::Error::internal_error().data(message),
+                    )),
+                    Err(_) => responder
+                        .respond_with_result(Err(agent_client_protocol::Error::internal_error()
+                            .data("hf agent side stopped"))),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: PromptRequest,
+                        responder: Responder<PromptResponse, V1>,
+                        _connection: ConnectionTo<Client>| {
+                let session_id = request.session_id.clone();
+                let (reply, reply_rx) = oneshot::channel();
+                let _ = prompt_tx.send(HfCommand::Prompt {
+                    session_id: session_id.to_string(),
+                    text: map::prompt_text(&request.prompt),
+                    reply,
+                });
+                // The turn must not block the dispatch loop — `session/cancel`
+                // arrives as a notification while the prompt is in flight — so
+                // the response is sent from a spawned task once the hf thread
+                // reports the outcome.
+                tokio::spawn(async move {
+                    match reply_rx.await {
+                        Ok(Ok(stop_reason)) => {
+                            let _ = responder.respond(PromptResponse::new(stop_reason));
+                        }
+                        Ok(Err(message)) => {
+                            let _ = responder.respond_with_result(Err(
+                                agent_client_protocol::Error::internal_error().data(message),
+                            ));
+                        }
+                        Err(_) => {
+                            let _ = responder.respond_with_result(Err(
+                                agent_client_protocol::Error::internal_error()
+                                    .data("hf agent side stopped"),
+                            ));
+                        }
+                    }
+                });
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionModeRequest,
+                        responder: Responder<SetSessionModeResponse, V1>,
+                        _connection: ConnectionTo<Client>| {
+                let (reply, reply_rx) = oneshot::channel();
+                let _ = mode_tx.send(HfCommand::SetMode {
+                    session_id: request.session_id.to_string(),
+                    mode: request.mode_id.0.to_string(),
+                    reply,
+                });
+                match reply_rx.await {
+                    Ok(Ok(())) => responder.respond(SetSessionModeResponse::new()),
+                    Ok(Err(message)) => responder.respond_with_result(Err(
+                        agent_client_protocol::Error::internal_error().data(message),
+                    )),
+                    Err(_) => responder
+                        .respond_with_result(Err(agent_client_protocol::Error::internal_error()
+                            .data("hf agent side stopped"))),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |cancel: CancelNotification, _connection: ConnectionTo<Client>| {
+                let _ = cancel_tx.send(HfCommand::Cancel {
+                    session_id: cancel.session_id.to_string(),
+                });
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .with_spawned(move |connection: ConnectionTo<Client>| forward_outbound(connection, out_rx))
+        .connect_to(transport)
+        .await?;
+
+    // The hf thread ends when the channels drop; joining keeps the process
+    // from exiting mid-save.
+    let _ = hf_handle.join();
+    Ok(false)
+}
+
+/// Forward hf-side events to the client: streaming updates go out as
+/// notifications; a permission ask goes out as a request whose response is
+/// routed back to the waiting turn.
+async fn forward_outbound(
+    connection: ConnectionTo<Client>,
+    mut rx: mpsc::UnboundedReceiver<Outbound>,
+) -> Result<(), agent_client_protocol::Error> {
+    while let Some(outbound) = rx.recv().await {
+        match outbound {
+            Outbound::Update { session, update } => {
+                connection.send_notification(SessionNotification::new(session, *update))?;
+            }
+            Outbound::PermissionAsk {
+                session,
+                tool_call_id,
+                category,
+                raw_input,
+                reason,
+                reply,
+            } => {
+                // The card's raw input shows the tool's actual arguments with
+                // the gate reason prepended, so the client sees WHY it is
+                // being asked, then WHAT would run. (The event title rides
+                // the earlier ToolUse card.)
+                let shown = match &reason {
+                    Some(reason) => format!("{reason}\n{raw_input}"),
+                    None => raw_input,
+                };
+                let fields = ToolCallUpdateFields::new()
+                    .kind(category)
+                    .status(ToolCallStatus::Pending)
+                    .raw_input(serde_json::Value::String(shown));
+                let response = connection
+                    .send_request(RequestPermissionRequest::new(
+                        session,
+                        ToolCallUpdate::new(tool_call_id, fields),
+                        vec![
+                            PermissionOption::new(
+                                "allow",
+                                "Allow once",
+                                PermissionOptionKind::AllowOnce,
+                            ),
+                            PermissionOption::new(
+                                "reject",
+                                "Reject once",
+                                PermissionOptionKind::RejectOnce,
+                            ),
+                        ],
+                    ))
+                    .block_task()
+                    .await;
+                let decision = match response {
+                    Ok(outcome) => match outcome.outcome {
+                        RequestPermissionOutcome::Selected(selected) => {
+                            if selected.option_id.0.as_ref() == "allow" {
+                                PermissionPromptDecision::Allow
+                            } else {
+                                PermissionPromptDecision::Deny {
+                                    reason: "denied by the ACP client".to_string(),
+                                }
+                            }
+                        }
+                        RequestPermissionOutcome::Cancelled => PermissionPromptDecision::Deny {
+                            reason: "the ACP client cancelled the request".to_string(),
+                        },
+                        // The outcome enum is non-exhaustive by design; an
+                        // unknown verdict refuses the tool rather than
+                        // guessing allow.
+                        _ => PermissionPromptDecision::Deny {
+                            reason: "unknown permission outcome".to_string(),
+                        },
+                    },
+                    Err(error) => PermissionPromptDecision::Deny {
+                        reason: format!("permission request failed: {error}"),
+                    },
+                };
+                let _ = reply.send(decision);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The hf thread's event loop: owns every session's non-`Send` runtime,
+/// answers commands, and drives turns one at a time. A second prompt while
+/// one runs is refused rather than queued, so the client sees the conflict
+/// instead of a silent wait.
+fn run_hf_side(
+    mut rx: mpsc::UnboundedReceiver<HfCommand>,
+    out: mpsc::UnboundedSender<Outbound>,
+    selection: ProviderSelection,
+) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let Ok(runtime) = runtime else {
+        eprintln!("hf acp: failed to start the agent-side runtime");
+        return;
+    };
+    // A failing block_on is not reachable from this loop: every command
+    // result travels through its own reply channel.
+    runtime.block_on(async move {
+        let mut sessions: HashMap<String, AcpSession> = HashMap::new();
+        while let Some(command) = rx.recv().await {
+            match command {
+                HfCommand::NewSession { cwd, reply } => {
+                    let _ = reply.send(new_session(&mut sessions, selection.clone(), cwd));
+                }
+                HfCommand::LoadSession { id, cwd, reply } => {
+                    let _ = reply.send(load_session(&mut sessions, selection.clone(), &id, cwd));
+                }
+                HfCommand::Cancel { session_id } => {
+                    if let Some(session) = sessions.get(&session_id) {
+                        session.cancel.cancel();
+                    }
+                }
+                HfCommand::SetMode {
+                    session_id,
+                    mode,
+                    reply,
+                } => {
+                    let _ = reply.send(set_mode(&mut sessions, &session_id, &mode));
+                }
+                HfCommand::Prompt {
+                    session_id,
+                    text,
+                    reply,
+                } => {
+                    let _ = reply.send(run_prompt(&mut sessions, &out, &session_id, text).await);
+                }
+            }
+        }
+    });
+}
+
+/// Build a fresh session runtime rooted at the requested cwd. hf's prompt
+/// builder, MCP connections, and git snapshot all read the process cwd, so
+/// the process enters the requested workspace for the build; ACP runs one
+/// turn at a time on the hf thread, so no other session observes the window.
+fn new_session(
+    sessions: &mut HashMap<String, AcpSession>,
+    selection: ProviderSelection,
+    cwd: PathBuf,
+) -> Result<String, String> {
+    std::env::set_current_dir(&cwd)
+        .map_err(|error| format!("cannot enter {}: {error}", cwd.display()))?;
+    let state: SessionShared = storage::new_session_state();
+    let runtime = crate::build_runtime(&state, crate::Session::new(), selection, false, "acp")
+        .map_err(|error| error.to_string())?;
+    let id = storage::current_session_id(&state);
+    lock_state_mode(&state, ACP_DEFAULT_MODE);
+    sessions.insert(
+        id.clone(),
+        AcpSession {
+            runtime,
+            state,
+            cancel: CancellationToken::new(),
+        },
+    );
+    Ok(id)
+}
+
+/// Resume a persisted snapshot by id. The snapshot's recorded directory wins
+/// when it differs from the request cwd (the transcript was written against
+/// it), matching the REPL's resume semantics without the interactive prompt.
+fn load_session(
+    sessions: &mut HashMap<String, AcpSession>,
+    selection: ProviderSelection,
+    id: &str,
+    request_cwd: PathBuf,
+) -> Result<String, String> {
+    if sessions.contains_key(id) {
+        return Ok(id.to_string());
+    }
+    let path = storage::sessions_dir().join(format!("{id}.json"));
+    let session = storage::load_saved_session(&path)?;
+    if let Some(saved) = session.cwd.clone() {
+        if std::env::set_current_dir(&saved).is_err() {
+            let _ = std::env::set_current_dir(&request_cwd);
+        }
+    }
+    let state: SessionShared = storage::new_session_state();
+    storage::rebind_conversation(&state, id.to_string());
+    let runtime = crate::build_runtime(&state, session, selection, false, "acp")
+        .map_err(|error| error.to_string())?;
+    lock_state_mode(&state, ACP_DEFAULT_MODE);
+    sessions.insert(
+        id.to_string(),
+        AcpSession {
+            runtime,
+            state,
+            cancel: CancellationToken::new(),
+        },
+    );
+    Ok(id.to_string())
+}
+
+/// Swap a live session to an ACP mode id (one of [`ACP_MODES`]): the runtime
+/// policy is rebuilt and the session state's mode string follows, so the
+/// next build (and `/mode`-aware surfaces) agree.
+fn set_mode(
+    sessions: &mut HashMap<String, AcpSession>,
+    id: &str,
+    mode: &str,
+) -> Result<(), String> {
+    if !ACP_MODES.contains(&mode) {
+        return Err(format!(
+            "unknown mode `{mode}`; valid values are {}",
+            ACP_MODES.join(", ")
+        ));
+    }
+    let Some(session) = sessions.get_mut(id) else {
+        return Err(format!("unknown session {id}"));
+    };
+    crate::set_runtime_mode_policy(&mut session.runtime, mode);
+    lock_state_mode(&session.state, mode);
+    Ok(())
+}
+
+/// Run one prompt turn: stream updates through the outbound channel, then
+/// report the terminal stop reason. The reply carries only the outcome —
+/// the streaming already happened.
+async fn run_prompt(
+    sessions: &mut HashMap<String, AcpSession>,
+    out: &mpsc::UnboundedSender<Outbound>,
+    session_id: &str,
+    text: String,
+) -> Result<StopReason, String> {
+    let Some(session) = sessions.get_mut(session_id) else {
+        return Err(format!("unknown session {session_id}"));
+    };
+    let session_id_owned = SessionId::new(session_id.to_string());
+    let truncated = Arc::new(Mutex::new(false));
+    let last_tool = Arc::new(Mutex::new((String::new(), ToolKind::Other)));
+    let mut prompter = AcpPrompter {
+        session: session_id_owned.clone(),
+        last_tool: Arc::clone(&last_tool),
+        out: out.clone(),
+    };
+    let notify_last_tool = Arc::clone(&last_tool);
+    let notify_truncated = Arc::clone(&truncated);
+    let out_for_notify = out.clone();
+    let mut notify = move |event: &runtime::AgentEvent| {
+        // The permission flow needs the card id of the tool currently gating.
+        if let runtime::AgentEvent::ToolUse { id, name, .. } = event {
+            let mut slot = notify_last_tool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = (id.clone(), acp_tool_kind(map::tool_category(name)));
+        }
+        if matches!(event, runtime::AgentEvent::Truncated(_)) {
+            *notify_truncated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        }
+        if let Some(semantic_event) = map::semantic(event) {
+            if let Some(update) = to_session_update(&semantic_event) {
+                let _ = out_for_notify.send(Outbound::Update {
+                    session: session_id_owned.clone(),
+                    update: Box::new(update),
+                });
+            }
+        }
+    };
+    let result = session
+        .runtime
+        .run_turn_with_blocks(
+            vec![runtime::ContentBlock::Text { text }],
+            Some(&mut prompter),
+            &mut notify,
+            &session.cancel,
+        )
+        .await;
+    // Persist before reporting the outcome: the session on disk must not lag
+    // behind what the client already saw streamed.
+    let _ = storage::save_session_async(&session.state, session.runtime.session()).await;
+    if result.is_err() && session.cancel.is_cancelled() {
+        // The spec requires `cancelled` even when cancellation surfaced as an
+        // underlying error.
+        return Ok(StopReason::Cancelled);
+    }
+    result.map_or_else(
+        |error| Err(error.to_string()),
+        |_| {
+            let was_truncated = *truncated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(if was_truncated {
+                StopReason::MaxTokens
+            } else {
+                StopReason::EndTurn
+            })
+        },
+    )
+}
+
+/// Transcript replay after `session/load`: user and assistant text blocks as
+/// chunk updates, in transcript order.
+fn replay_updates(session_id: &str) -> Vec<SessionUpdate> {
+    // Reads the snapshot directly: the hf thread owns the restored runtime,
+    // but the client needs the transcript before its next prompt.
+    let path = storage::sessions_dir().join(format!("{session_id}.json"));
+    let Ok(session_file) = crate::Session::load_from_path(&path) else {
+        return Vec::new();
+    };
+    session_file
+        .messages
+        .iter()
+        .filter_map(|message| {
+            let chunk = |text: &str| {
+                Some(render_chunk_update(
+                    matches!(message.role, runtime::MessageRole::User),
+                    text,
+                ))
+            };
+            match message.role {
+                runtime::MessageRole::User | runtime::MessageRole::Assistant => message
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        runtime::ContentBlock::Text { text } if !text.is_empty() => chunk(text),
+                        _ => None,
+                    })
+                    .next(),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn render_chunk_update(user: bool, text: &str) -> SessionUpdate {
+    let chunk = v1::ContentChunk::new(AcpContentBlock::Text(TextContent::new(text.to_string())));
+    if user {
+        SessionUpdate::UserMessageChunk(chunk)
+    } else {
+        SessionUpdate::AgentMessageChunk(chunk)
+    }
+}
+
+/// Render one semantic event as the ACP session update.
+fn to_session_update(event: &map::SemanticEvent) -> Option<SessionUpdate> {
+    match event {
+        map::SemanticEvent::MessageChunk { text } => Some(render_chunk_update(false, text)),
+        map::SemanticEvent::ThoughtChunk { text } => Some(SessionUpdate::AgentThoughtChunk(
+            v1::ContentChunk::new(AcpContentBlock::Text(TextContent::new(text.clone()))),
+        )),
+        map::SemanticEvent::ToolCallStart {
+            id,
+            title,
+            category,
+            input,
+            name,
+        } => Some(SessionUpdate::ToolCall(
+            ToolCall::new(id.clone(), title.clone())
+                .kind(acp_tool_kind(*category))
+                .name(name.clone())
+                .raw_input(serde_json::Value::String(input.clone())),
+        )),
+        map::SemanticEvent::ToolCallResult {
+            id,
+            is_error,
+            output,
+        } => {
+            let fields = ToolCallUpdateFields::new()
+                .status(if *is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                })
+                .raw_output(serde_json::Value::String(output.clone()));
+            Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                id.clone(),
+                fields,
+            )))
+        }
+        map::SemanticEvent::Notice { title, detail } => Some(SessionUpdate::Notice(
+            v1::Notice::new(v1::NoticeSeverity::Warning, title.clone()).description(detail.clone()),
+        )),
+        map::SemanticEvent::Usage { .. } => {
+            // ACP v1 has no usage update (v2's `usage_update` is a preview
+            // capability, §20 P5); usage stays on hf's own per-turn telemetry
+            // and rides the turn's reply, not the stream.
+            None
+        }
+    }
+}
+
+fn acp_tool_kind(category: map::ToolCategory) -> ToolKind {
+    match category {
+        map::ToolCategory::Read => ToolKind::Read,
+        map::ToolCategory::Search => ToolKind::Search,
+        map::ToolCategory::Edit => ToolKind::Edit,
+        map::ToolCategory::Execute => ToolKind::Execute,
+        map::ToolCategory::Other => ToolKind::Other,
+    }
+}
+
+/// The session-modes block every setup response carries: the current mode
+/// plus the switchable list.
+fn mode_state(current: &str) -> SessionModeState {
+    SessionModeState::new(
+        current.to_string(),
+        ACP_MODES
+            .iter()
+            .map(|mode| SessionMode::new(*mode, mode_title(mode)))
+            .collect(),
+    )
+}
+
+/// Human-readable mode names for the client's mode picker.
+fn mode_title(mode: &str) -> &'static str {
+    match mode {
+        "read-only" => "Read only",
+        "full" => "Full access",
+        _ => "Workspace write",
+    }
+}
+
+/// Set the session mode without the whole `SessionState` lock ceremony at
+/// every call site.
+fn lock_state_mode(state: &SessionShared, mode: &str) {
+    storage::lock_state(state).mode = mode.to_string();
+}
+
+/// The client-adjudicated permission prompter (§20): a gated tool sends a
+/// `session/request_permission` to the client and awaits the decision. Only
+/// read-safe tools are pre-allowed by the `acp` policy; everything that stops
+/// here reaches the client.
+struct AcpPrompter {
+    session: SessionId,
+    /// `(tool_call_id, kind)` of the tool currently gating — set by the
+    /// notify closure when the call was announced, read here.
+    last_tool: Arc<Mutex<(String, ToolKind)>>,
+    out: mpsc::UnboundedSender<Outbound>,
+}
+
+impl PermissionPrompter for AcpPrompter {
+    fn decide<'a>(
+        &'a mut self,
+        request: &'a PermissionRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionPromptDecision> + 'a>> {
+        Box::pin(async move {
+            let (tool_call_id, kind) = {
+                let slot = self
+                    .last_tool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                slot.clone()
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let sent = self.out.send(Outbound::PermissionAsk {
+                session: self.session.clone(),
+                tool_call_id,
+                category: kind,
+                raw_input: request.input.clone(),
+                reason: request.reason.clone(),
+                reply: reply_tx,
+            });
+            if sent.is_err() {
+                return PermissionPromptDecision::Deny {
+                    reason: "the ACP connection is closed".to_string(),
+                };
+            }
+            reply_rx.await.unwrap_or(PermissionPromptDecision::Deny {
+                reason: "the forwarder dropped the permission ask".to_string(),
+            })
+        })
+    }
+}
+
+/// The `hf prompt --jsonl` output mode (roadmap §20 P2): one JSON object per
+/// line, first the session, then the shared semantic events with a monotonic
+/// `seq`, then a terminal `done` or `error`. `stdout` is pure JSONL — no
+/// ANSI, no progress, no save notes; diagnostics stay on stderr.
+///
+/// # Errors
+/// Fails when the runtime cannot be built or the turn fails; the error line
+/// is emitted before returning so a caller parsing the stream sees the
+/// failure on the stream too.
+pub(crate) async fn run_prompt_jsonl(
+    state: &SessionShared,
+    selection: ProviderSelection,
+    instruction: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mode = crate::default_permission_mode(false);
+    let mut runtime = crate::build_runtime(state, crate::Session::new(), selection, false, &mode)?;
+    let cancel = CancellationToken::new();
+    let session_id = storage::current_session_id(state);
+    let session_line = serde_json::json!({
+        "schema_version": 1,
+        "type": map::names::SESSION,
+        "session_id": session_id,
+        "mode": mode,
+    });
+    {
+        // Lock per line: the notify closure must stay Send, and `StdoutLock`
+        // is not.
+        let mut out = std::io::stdout().lock();
+        writeln_or_err(&mut out, &session_line)?;
+    }
+
+    let mut seq: u64 = 0;
+    let mut text = String::new();
+    let mut truncated = false;
+    {
+        let mut notify = |event: &runtime::AgentEvent| {
+            if let runtime::AgentEvent::TextDelta(delta) = event {
+                text.push_str(delta);
+            }
+            if matches!(event, runtime::AgentEvent::Truncated(_)) {
+                truncated = true;
+            }
+            let Some(semantic_event) = map::semantic(event) else {
+                return;
+            };
+            seq += 1;
+            let line = jsonl_event(seq, &semantic_event);
+            let mut out = std::io::stdout().lock();
+            let _ = writeln_or_err(&mut out, &line);
+        };
+        let result = runtime
+            .run_turn_with_blocks(
+                vec![runtime::ContentBlock::Text {
+                    text: instruction.to_string(),
+                }],
+                None,
+                &mut notify,
+                &cancel,
+            )
+            .await;
+        let _ = storage::save_session_async(state, runtime.session()).await;
+        match result {
+            Ok(summary) => {
+                seq += 1;
+                let done = serde_json::json!({
+                    "type": map::names::DONE,
+                    "seq": seq,
+                    "stop_reason": if truncated { "max_tokens" } else { "end_turn" },
+                    "text": text,
+                    "session_id": storage::current_session_id(state),
+                    "usage": {
+                        "input_tokens": summary.turn_usage.input_tokens,
+                        "output_tokens": summary.turn_usage.output_tokens,
+                        "cache_read_tokens": summary.turn_usage.cache_read_input_tokens,
+                    },
+                });
+                let mut out = std::io::stdout().lock();
+                writeln_or_err(&mut out, &done)?;
+                Ok(false)
+            }
+            Err(error) => {
+                seq += 1;
+                let failure = serde_json::json!({
+                    "type": map::names::ERROR,
+                    "seq": seq,
+                    "message": error.to_string(),
+                    "kind": error.kind(),
+                });
+                let mut out = std::io::stdout().lock();
+                writeln_or_err(&mut out, &failure)?;
+                Err(Box::<dyn std::error::Error>::from(error.to_string()))
+            }
+        }
+    }
+}
+
+/// One JSONL line for a semantic event.
+fn jsonl_event(seq: u64, event: &map::SemanticEvent) -> serde_json::Value {
+    match event {
+        map::SemanticEvent::MessageChunk { text } => serde_json::json!({
+            "type": map::names::MESSAGE_CHUNK, "seq": seq, "text": text,
+        }),
+        map::SemanticEvent::ThoughtChunk { text } => serde_json::json!({
+            "type": map::names::THOUGHT_CHUNK, "seq": seq, "text": text,
+        }),
+        map::SemanticEvent::ToolCallStart {
+            id,
+            name,
+            title,
+            category,
+            input,
+        } => serde_json::json!({
+            "type": map::names::TOOL_START, "seq": seq,
+            "id": id, "name": name, "title": title, "kind": category.as_str(), "input": input,
+        }),
+        map::SemanticEvent::ToolCallResult {
+            id,
+            is_error,
+            output,
+        } => serde_json::json!({
+            "type": map::names::TOOL_RESULT, "seq": seq,
+            "id": id, "is_error": is_error, "output": output,
+        }),
+        map::SemanticEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+        } => serde_json::json!({
+            "type": map::names::USAGE, "seq": seq,
+            "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read_tokens,
+        }),
+        map::SemanticEvent::Notice { title, detail } => serde_json::json!({
+            "type": map::names::NOTICE, "seq": seq, "title": title, "detail": detail,
+        }),
+    }
+}
+
+fn writeln_or_err(
+    out: &mut dyn std::io::Write,
+    value: &serde_json::Value,
+) -> Result<(), std::io::Error> {
+    writeln!(out, "{value}")?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use agent_client_protocol::Lines;
+    use futures::{channel::mpsc, SinkExt as _, StreamExt as _};
+    use serde_json::{json, Value};
+
+    use super::{run_acp_over, ProviderSelection};
+    use crate::resolve_selection;
+
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// One end of a newline-delimited JSON-RPC connection to the agent,
+    /// mirroring the SDK's own integration-test harness: raw wire traffic, no
+    /// typed client, so the assertions see exactly what a client would.
+    /// Read one JSON line from the agent, bounded so a stuck agent fails the
+    /// test instead of hanging the suite.
+    async fn read_line(from_agent: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        let line = tokio::time::timeout(TIMEOUT, from_agent.next())
+            .await
+            .expect("agent should answer in time")
+            .expect("agent closed its output");
+        serde_json::from_str(&line).expect("agent writes JSON")
+    }
+
+    fn spawn_agent(
+        selection: ProviderSelection,
+    ) -> (
+        mpsc::UnboundedSender<io::Result<String>>,
+        mpsc::UnboundedReceiver<String>,
+    ) {
+        let (to_agent_tx, to_agent_rx) = mpsc::unbounded::<io::Result<String>>();
+        let (from_agent_tx, from_agent_rx) = mpsc::unbounded::<String>();
+        tokio::spawn(async move {
+            let lines = Lines::new(from_agent_tx.sink_map_err(io::Error::other), to_agent_rx);
+            let _ = run_acp_over(lines, selection).await;
+        });
+        (to_agent_tx, from_agent_rx)
+    }
+
+    /// `hf acp` over an in-memory transport: the protocol handshake works and
+    /// a session/new really creates a hf session, without any network. The
+    /// cwd stays the process's own, so the parallel test suite is untouched.
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_answers_initialize_and_creates_a_session() {
+        let selection = resolve_selection(None, None).expect("provider resolution offline");
+        let (to_agent, mut from_agent) = spawn_agent(selection);
+        let send = |to_agent: &mpsc::UnboundedSender<io::Result<String>>, message: Value| {
+            let _ = to_agent.unbounded_send(Ok(message.to_string()));
+        };
+
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientInfo": {"name": "t", "version": "0"}},
+            }),
+        );
+        let hello = read_line(&mut from_agent).await;
+        assert_eq!(hello["id"], 1, "initialize answered: {hello}");
+        assert_eq!(hello["result"]["protocolVersion"], 1);
+        assert_eq!(hello["result"]["agentInfo"]["name"], "heartflow");
+        assert_eq!(
+            hello["result"]["agentCapabilities"]["loadSession"], true,
+            "session/load is advertised: {hello}"
+        );
+
+        // A session over the process's own cwd: hf builds its runtime and
+        // hands back its session id.
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": std::env::current_dir().expect("cwd"),
+                    "mcpServers": [],
+                },
+            }),
+        );
+        let opened = read_line(&mut from_agent).await;
+        assert_eq!(opened["id"], 2, "session/new answered: {opened}");
+        let session_id = opened["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session/new response: {opened}"))
+            .to_string();
+        let modes = &opened["result"]["modes"];
+        assert_eq!(
+            modes["currentModeId"].as_str(),
+            Some("workspace-write"),
+            "ACP sessions start in workspace-write: {opened}"
+        );
+
+        // An unknown method is a JSON-RPC error, not a hang.
+        send(
+            &to_agent,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "no/such/method"}),
+        );
+        let error = read_line(&mut from_agent).await;
+        assert_eq!(error["id"], 3);
+        assert!(error["error"].is_object(), "{error}");
+
+        // The snapshot may not exist yet (created, never turned); the
+        // well-formed id is the wire-level contract here.
+        assert!(!session_id.is_empty());
+    }
+
+    #[test]
+    fn jsonl_event_lines_carry_type_seq_and_payload() {
+        use super::jsonl_event;
+        use super::map::{SemanticEvent, ToolCategory};
+
+        let start = jsonl_event(
+            3,
+            &SemanticEvent::ToolCallStart {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+                title: "bash: cargo test".to_string(),
+                category: ToolCategory::Execute,
+                input: "{}".to_string(),
+            },
+        );
+        assert_eq!(start["type"], "tool_use");
+        assert_eq!(start["seq"], 3);
+        assert_eq!(start["kind"], "execute");
+        assert_eq!(start["name"], "bash");
+
+        let chunk = jsonl_event(
+            1,
+            &SemanticEvent::MessageChunk {
+                text: "hi".to_string(),
+            },
+        );
+        assert_eq!(chunk["type"], "text_delta");
+        assert_eq!(chunk["seq"], 1);
+
+        let usage = jsonl_event(
+            7,
+            &SemanticEvent::Usage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+            },
+        );
+        assert_eq!(usage["type"], "usage");
+        assert_eq!(usage["output_tokens"], 20);
+    }
+
+    #[test]
+    fn stream_wire_names_are_the_jsonl_vocabulary() {
+        use super::map::names;
+        assert_eq!(names::SESSION, "session");
+        assert_eq!(names::DONE, "done");
+        assert_eq!(names::ERROR, "error");
+        assert_eq!(names::MESSAGE_CHUNK, "text_delta");
+        assert_eq!(names::THOUGHT_CHUNK, "thinking_delta");
+        assert_eq!(names::TOOL_START, "tool_use");
+        assert_eq!(names::TOOL_RESULT, "tool_result");
+    }
+}

@@ -1,3 +1,4 @@
+mod acp;
 mod autopilot;
 mod config;
 mod core;
@@ -315,8 +316,23 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     return Ok(false);
                 }
                 // No --run: reopen the interactive REPL with the conversation restored.
-                let session = load_saved_session(&session_path)
+                let mut session = load_saved_session(&session_path)
                     .map_err(|error| format!("failed to restore session: {error}"))?;
+                // §26 P1: a session recorded elsewhere is flagged and the
+                // operator picks the project, so the old transcript never
+                // silently mixes with another project's context.
+                reconcile_resume_cwd(&mut session, true);
+                // §26 P2: a restored snapshot's summaries are injected once
+                // into the next turn context ("already done, do not redo").
+                // Set the pending flag at the resume entry point only — an
+                // `/effort` rebuild reuses the state and must not re-inject.
+                if session
+                    .turn_summaries
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    lock_state(&state).turn_summaries_inject_pending = true;
+                }
                 // Continue this transcript in place: adopt its id so later
                 // turns overwrite the same file and update the same row.
                 adopt_session_path(&state, &session_path);
@@ -342,12 +358,18 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
             model,
             quiet,
             json,
+            jsonl,
         } => {
             let prompt = compose_prompt(&instruction, read_piped_stdin().as_deref());
             if prompt.trim().is_empty() {
                 return Err("no prompt: pass text as an argument or pipe it via stdin".into());
             }
             let selection = resolve_selection(provider.as_deref(), model.as_deref())?;
+            if jsonl {
+                // §20 P2: the streaming JSONL output mode. Stdout is pure
+                // JSONL, so nothing else may print on this path.
+                return acp::run_prompt_jsonl(&state, selection, &prompt).await;
+            }
             let mut runtime = build_runtime(
                 &state,
                 Session::new(),
@@ -367,6 +389,7 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 run_turn_interactive(&state, &mut runtime, &prompt, None).await?;
             }
         }
+        Action::Acp => return acp::run_acp().await,
         Action::Search { query, limit, json } => run_search(&query, limit, json)?,
         Action::Repl { provider, model } => {
             let selection = match resolve_selection(provider.as_deref(), model.as_deref()) {
@@ -433,7 +456,9 @@ pub(crate) fn warn_endpoint_residue(selection: &ProviderSelection, name: Option<
     let overridden =
         provider::env_base_url_override(Some(name)).is_some_and(|value| value == resolved);
     if !overridden && resolved != builtin {
-        println!(
+        // stderr, not stdout: `hf prompt --json`/`--jsonl` are structured
+        // output surfaces (§20), and a note here would corrupt their stream.
+        eprintln!(
             "note: base_url is {resolved} — not the builtin for {name}; a project-layer config.toml or env override is still pinning the endpoint"
         );
     }
@@ -762,14 +787,123 @@ async fn run_models(
     Ok(())
 }
 
+/// The resume-cwd decision (§26 P1), separated from its I/O so both arms are
+/// testable: `original` continues the session in the directory it was saved
+/// from (the process moves there before any runtime is built, so the prompt,
+/// the rules, and the tools all see the session's own project); `current`
+/// keeps the process where it is and the next save re-stamps the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeCwdChoice {
+    Original,
+    Current,
+}
+
+/// Decide how to reconcile a resumed session's recorded directory with the
+/// process's current one. `None` when they match (or the snapshot predates
+/// the metadata and records nothing). Interactive runs ask and default to the
+/// original project on a bare Enter; one-shot runs (`--run`) cannot ask and
+/// get a loud warning on stderr instead of a silent mix.
+pub(crate) fn resume_cwd_decision(
+    saved: &Path,
+    current: &Path,
+    interactive: bool,
+    answer: Option<&str>,
+) -> Option<ResumeCwdChoice> {
+    if same_directory(saved, current) {
+        return None;
+    }
+    if !interactive {
+        eprintln!(
+            "warning: session was saved in {} but hf is running in {}; \
+             continuing against the current directory",
+            saved.display(),
+            current.display()
+        );
+        return Some(ResumeCwdChoice::Current);
+    }
+    match answer.map(str::trim).filter(|answer| !answer.is_empty()) {
+        Some(answer) if matches!(answer.to_ascii_lowercase().as_str(), "c" | "current") => {
+            Some(ResumeCwdChoice::Current)
+        }
+        // Bare Enter, `o`, or anything unrecognized stays in the session's
+        // own project: the conservative default, since the transcript was
+        // written against its context.
+        _ => Some(ResumeCwdChoice::Original),
+    }
+}
+
+/// Apply the resume-cwd decision to a freshly loaded session: print the
+/// banner, ask when interactive, and move the process when the original
+/// project wins. Refreshes the session's recorded directory when the current
+/// project wins so the next save stamps the truth.
+pub(crate) fn reconcile_resume_cwd(session: &mut Session, interactive: bool) {
+    let Some(saved) = session.cwd.clone() else {
+        return;
+    };
+    let Ok(current) = env::current_dir() else {
+        return;
+    };
+    let answer = interactive.then(|| {
+        println!(
+            "Session was saved in {}; the current directory is {}.",
+            saved.display(),
+            current.display()
+        );
+        println!("Continue in the original project [O], or the current directory [c]?");
+        let mut line = String::new();
+        // Prompt input before the REPL editor owns the terminal: a plain
+        // blocking read is the simplest honest way to ask one question.
+        match io::stdin().read_line(&mut line) {
+            Ok(_) => Some(line),
+            Err(_) => None,
+        }
+    });
+    match resume_cwd_decision(&saved, &current, interactive, answer.flatten().as_deref()) {
+        None => {}
+        Some(ResumeCwdChoice::Original) => {
+            // Move the process before the runtime builds its prompt: the
+            // session then continues against its own project's rules, git
+            // state, and tools. A failed chdir keeps the current directory
+            // and says so rather than pretending.
+            if let Err(error) = env::set_current_dir(&saved) {
+                eprintln!(
+                    "warning: could not return to {}: {error}; staying in {}",
+                    saved.display(),
+                    current.display()
+                );
+            } else {
+                println!("Continuing in the original project.");
+            }
+        }
+        Some(ResumeCwdChoice::Current) => {
+            session.cwd = Some(current);
+            println!("Continuing in the current directory.");
+        }
+    }
+}
+
+/// Equality for resume purposes: canonical comparison when both paths can be
+/// resolved, lexical otherwise. A failed canonicalization never makes two
+/// spellings of the same directory look different.
+fn same_directory(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 fn resume_session(state: &SessionShared, session_path: &Path, command: &str) {
-    let session = match load_saved_session(session_path) {
+    let mut session = match load_saved_session(session_path) {
         Ok(session) => session,
         Err(error) => {
             eprintln!("failed to restore session: {error}");
             process::exit(1);
         }
     };
+    // §26 P1: one-shot runs cannot ask; a loud warning is the honest
+    // alternative to silently mixing the transcript with another project's
+    // context (the snapshot keeps its recorded directory either way).
+    reconcile_resume_cwd(&mut session, false);
     // Continue this transcript in place: the archive written below must land
     // under the same conversation id the snapshot uses.
     adopt_session_path(state, session_path);
@@ -2157,6 +2291,8 @@ fn build_runtime_with_mcp(
     runtime::set_job_redaction_secrets(registered_secrets(state));
     // A malformed `HEARTFLOW_CASSETTE` is fatal before any turn runs: silently
     // recording nothing would be worse than a clear startup error.
+    // §26 P1: label before the transport match — the match moves `selection`.
+    let snapshot_provider = selection_label(&selection);
     let client = match CassetteMode::from_env()? {
         // Replay deliberately does not build a transport. That is what makes a
         // recorded session runnable offline — no endpoint, and no key to exist.
@@ -2179,6 +2315,24 @@ fn build_runtime_with_mcp(
     // Every runtime rebuild shares one journal (one open segment file); the
     // base is the current transcript length the segment extends.
     let journal = ensure_journal(state, session.messages.len());
+    // §26 P1: the ledger is shared with `SessionState`, so the save path can
+    // stamp its projection into snapshots; a restored session's projection is
+    // replayed into the live ledger here, on every rebuild (idempotent — the
+    // projection equals the ledger unless a resume just replaced it).
+    let todo = {
+        let mut guard = lock_state(state);
+        if let Some(tasks) = &session.tasks {
+            guard.todo.restore_state(tasks.clone());
+        }
+        // §26 P2: replay the persisted summaries into the shared state on
+        // every rebuild (idempotent, like the ledger); the restore path is
+        // the only way a resumed session sees prior work in a fresh context.
+        if let Some(summaries) = &session.turn_summaries {
+            guard.turn_summaries = summaries.clone();
+        }
+        guard.selection = Some(snapshot_provider);
+        Arc::clone(&guard.todo)
+    };
     Ok(ConversationRuntime::new(
         session,
         client,
@@ -2186,6 +2340,7 @@ fn build_runtime_with_mcp(
             mcp,
             questioner,
             std::sync::Arc::clone(&lock_state(state).web_access),
+            todo,
         ),
         permission_policy_for_mode(mode, &mcp_read_only),
         system_prompt,
@@ -2194,14 +2349,79 @@ fn build_runtime_with_mcp(
     .with_journal(journal))
 }
 
+/// The `(provider, model)` metadata a snapshot carries (§26 P1): the env
+/// selection reports as `env`; a profile reports its protocol plus the masked
+/// credential source (`/model`'s identity contract — the source is named,
+/// never the value), which is the closest snapshot-safe provider identity.
+fn selection_label(selection: &ProviderSelection) -> (String, String) {
+    let model = selection.model().to_string();
+    let provider = match selection {
+        ProviderSelection::Env { .. } => "env".to_string(),
+        ProviderSelection::Profile(profile) => {
+            format!(
+                "{} ({})",
+                protocol_label(profile.protocol),
+                profile.credential_source.describe()
+            )
+        }
+    };
+    (provider, model)
+}
+
+/// Lowercase wire name of a protocol, for compact identity lines.
+fn protocol_label(protocol: provider::ProviderProtocol) -> &'static str {
+    match protocol {
+        provider::ProviderProtocol::Anthropic => "anthropic",
+        provider::ProviderProtocol::OpenAi => "openai",
+        provider::ProviderProtocol::OpenAiResponses => "openai-responses",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        compose_prompt, current_date, expand_attachments, mention_paths, write_agents_skeleton,
-        Action, Cli,
+        compose_prompt, current_date, expand_attachments, mention_paths, resume_cwd_decision,
+        write_agents_skeleton, Action, Cli, ResumeCwdChoice,
     };
     use clap::Parser;
     use std::path::PathBuf;
+
+    #[test]
+    fn resume_cwd_decisions_cover_both_hosts() {
+        let saved = PathBuf::from("/work/parser");
+        let current = PathBuf::from("/work/web");
+        // A one-shot run cannot ask: it keeps the current directory with a
+        // loud warning, never a silent mix.
+        assert_eq!(
+            resume_cwd_decision(&saved, &current, false, None),
+            Some(ResumeCwdChoice::Current)
+        );
+        // Interactive: bare Enter / `o` stays in the session's own project
+        // (the conservative default — the transcript was written against it);
+        // an explicit `c` adopts the current directory.
+        assert_eq!(
+            resume_cwd_decision(&saved, &current, true, None),
+            Some(ResumeCwdChoice::Original)
+        );
+        for answer in ["", "  ", "o", "O", "original", "something else"] {
+            assert_eq!(
+                resume_cwd_decision(&saved, &current, true, Some(answer)),
+                Some(ResumeCwdChoice::Original),
+                "answer {answer:?} defaults to the original project"
+            );
+        }
+        assert_eq!(
+            resume_cwd_decision(&saved, &current, true, Some("c")),
+            Some(ResumeCwdChoice::Current)
+        );
+        assert_eq!(
+            resume_cwd_decision(&saved, &current, true, Some(" Current ")),
+            Some(ResumeCwdChoice::Current)
+        );
+        // Matching directories (lexically here; canonicalization is the
+        // same-directory helper's job) need no decision at all.
+        assert_eq!(resume_cwd_decision(&saved, &saved, true, None), None);
+    }
 
     fn action(args: &[&str]) -> Action {
         Cli::try_parse_from(args)
@@ -2319,6 +2539,7 @@ mod tests {
             std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
                 crate::tool_exec::WebAccess::On as u8,
             )),
+            std::sync::Arc::new(tools::TodoLedger::new()),
         );
         // Pure reads/searches/fetches may overlap.
         for tool in [
@@ -3204,6 +3425,7 @@ mod tests {
                 model: None,
                 quiet: false,
                 json: false,
+                jsonl: false,
             }
         );
     }
@@ -3220,6 +3442,7 @@ mod tests {
                 model: None,
                 quiet: false,
                 json: false,
+                jsonl: false,
             }
         );
         // Subcommand flags still apply through the short spelling.
@@ -3231,6 +3454,7 @@ mod tests {
                 model: None,
                 quiet: true,
                 json: true,
+                jsonl: false,
             }
         );
         // Bare `-p` with no text -> empty instruction, prompt read from stdin.
@@ -3242,6 +3466,7 @@ mod tests {
                 model: None,
                 quiet: false,
                 json: false,
+                jsonl: false,
             }
         );
         // A global flag composes with the short spelling.
@@ -3253,6 +3478,7 @@ mod tests {
                 model: None,
                 quiet: false,
                 json: false,
+                jsonl: false,
             }
         );
         // The long subcommand name is unchanged.
@@ -3264,6 +3490,7 @@ mod tests {
                 model: None,
                 quiet: false,
                 json: false,
+                jsonl: false,
             }
         );
     }
@@ -3278,6 +3505,7 @@ mod tests {
                 model: None,
                 quiet: true,
                 json: false,
+                jsonl: false,
             }
         );
         assert_eq!(
@@ -3288,6 +3516,7 @@ mod tests {
                 model: None,
                 quiet: false,
                 json: true,
+                jsonl: false,
             }
         );
     }

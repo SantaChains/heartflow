@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use runtime::{
-    redact_messages, redact_session, CompactionAudit, ConversationMessage, ConversationRuntime,
-    SegmentWriter, Session, SessionJournal,
+    redact_messages, redact_session, CompactionAudit, ContextInventoryEntry, ConversationMessage,
+    ConversationRuntime, SegmentWriter, Session, SessionJournal,
 };
 use store::{SessionMeta, Store, StoreError};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tools::TodoLedger;
 
 pub(crate) fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
@@ -85,7 +86,6 @@ pub(crate) fn session_topic(path: &Path) -> Option<String> {
 /// `Arc<Mutex<_>>` because the async save path (`spawn_blocking`) touches it
 /// from a blocking thread while the REPL thread may register a secret or note a
 /// mirror rewrite.
-#[derive(Default)]
 pub(crate) struct SessionState {
     /// Cached redacted transcript prefix so each save scrubs only new messages.
     pub(crate) save_cache: Option<SaveTracker>,
@@ -116,10 +116,55 @@ pub(crate) struct SessionState {
     /// catalog, mirrored here so the per-turn usage line can show cost without
     /// threading the catalog through every call site (same pattern as `mode`).
     pub(crate) price: Option<(f64, f64)>,
+    /// Shared todo ledger (§26 P1): owned here so the save path can stamp its
+    /// projection into the snapshot and a resumed session can restore it,
+    /// while the tool executor keeps its live handle. Same sharing pattern as
+    /// `web_access`.
+    pub(crate) todo: Arc<TodoLedger>,
+    /// Provider/model of the last runtime build (§26 P1), stamped into every
+    /// snapshot so resuming under a different endpoint is visible metadata.
+    pub(crate) selection: Option<(String, String)>,
+    /// Workspace-context inventory of the last turn boundary (§26 P1.6), the
+    /// baseline the next turn compares against; `None` until the first turn
+    /// computes it, which suppresses the note for the session's first turn.
+    pub(crate) context_inventory: Option<Vec<ContextInventoryEntry>>,
+    /// Deterministic turn summaries (§26 P2): owned here so the save path can
+    /// stamp them into the snapshot and a resumed session can replay them into
+    /// the fresh-context section. Same sharing pattern as the todo ledger.
+    pub(crate) turn_summaries: Vec<runtime::TurnSummaryRecord>,
+    /// Set only at the resume entry point when the restored snapshot carries
+    /// summaries; consumed once by the first turn context. A pending flag (not
+    /// a newest-`at` marker) is what keeps `/effort` runtime rebuilds and live
+    /// turns from re-injecting a section already in the transcript.
+    pub(crate) turn_summaries_inject_pending: bool,
     /// Append-only segment writer for this conversation. Created lazily by
     /// [`ensure_journal`] when a runtime is built; shared by every runtime
     /// rebuild so there is exactly one writer (and one open file) per session.
     pub(crate) journal: Option<Arc<DiskJournal>>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            save_cache: None,
+            secrets: Vec::new(),
+            store: None,
+            store_opened: false,
+            mirror: None,
+            session_id: None,
+            archive_root: None,
+            expandable: Vec::new(),
+            web_access: std::sync::Arc::default(),
+            mode: String::new(),
+            price: None,
+            todo: Arc::new(TodoLedger::new()),
+            selection: None,
+            context_inventory: None,
+            turn_summaries: Vec::new(),
+            turn_summaries_inject_pending: false,
+            journal: None,
+        }
+    }
 }
 
 /// Shared handle to one conversation's mutable state.
@@ -177,6 +222,17 @@ pub(crate) fn save_session(state: &SessionShared, session: &Session) -> io::Resu
     // The cached redaction prefix may predate this turn's runtime; the timing
     // figure is metadata, not message content, so copy it through unchanged.
     redacted.runtime_ms = session.runtime_ms;
+    // §26 P1 metadata: where the session lives, what it runs on, and the todo
+    // ledger's current projection, so a resume can restore the task panel and
+    // flag a directory change instead of silently mixing projects.
+    redacted.cwd = Some(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    redacted.provider_model = lock_state(state).selection.clone();
+    redacted.tasks = lock_state(state).todo.export_state();
+    // §26 P2: the deterministic summaries travel with the snapshot, so a
+    // restart can inject "already done, do not redo" into a fresh context.
+    let guard = lock_state(state);
+    redacted.turn_summaries =
+        (!guard.turn_summaries.is_empty()).then(|| guard.turn_summaries.clone());
     // One file per conversation, keyed by the stable id (see current_session_id):
     // each turn overwrites it via the atomic temp+rename in `save_to_path`, so a
     // crash keeps the last complete snapshot rather than a truncated tail.

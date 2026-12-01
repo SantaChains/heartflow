@@ -46,7 +46,13 @@ pub(crate) enum Action {
         model: Option<String>,
         quiet: bool,
         json: bool,
+        jsonl: bool,
     },
+    /// Serve one ACP v1 connection over stdio (roadmap §20 P1): an ACP client
+    /// (Zed, T3 Code, Orca, JetBrains, a GUI shell) drives hf as the agent.
+    /// Stdout carries JSON-RPC only; logs go to stderr. Non-interactive —
+    /// permission decisions come from the client, never from this process.
+    Acp,
     Search {
         query: String,
         limit: i64,
@@ -134,7 +140,16 @@ pub(crate) enum Command {
         /// Emit a JSON object `{text, usage, session_id}` instead of prose.
         #[arg(long)]
         json: bool,
+        /// Emit one JSON object per line (§20 P2): the session, then each
+        /// streaming event with a monotonic `seq`, then `done` or `error`.
+        /// Stdout is pure JSONL; diagnostics stay on stderr.
+        #[arg(long)]
+        jsonl: bool,
     },
+    /// Serve one ACP v1 connection over stdio (roadmap §20): an ACP client
+    /// (Zed, T3 Code, Orca, JetBrains, a GUI shell) drives hf as the agent.
+    /// Non-interactive; permission decisions come from the client.
+    Acp,
     /// Search saved conversation history (non-interactive, pipe-friendly).
     Search {
         /// Query text.
@@ -250,13 +265,20 @@ impl Cli {
         }
         match command {
             None | Some(Command::Chat) => Ok(Action::Repl { provider, model }),
-            Some(Command::Prompt { text, quiet, json }) => Ok(Action::Prompt {
+            Some(Command::Prompt {
+                text,
+                quiet,
+                json,
+                jsonl,
+            }) => Ok(Action::Prompt {
                 instruction: text.join(" "),
                 provider,
                 model,
                 quiet,
                 json,
+                jsonl,
             }),
+            Some(Command::Acp) => Ok(Action::Acp),
             Some(Command::Search { query, limit, json }) => {
                 let joined = query.join(" ");
                 if joined.trim().is_empty() {

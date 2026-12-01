@@ -740,6 +740,52 @@ pub fn persist_reasoning_effort(home: &Path, effort: Option<&str>) -> std::io::R
     atomic_write(&path, &doc.to_string())
 }
 
+/// Persist the `[summary] mode` preference (roadmap §26 P2.7) into the user's
+/// `config.toml`, preserving comments and every other key via `toml_edit`.
+/// Unlike `reasoning_effort`, this key has no provider-table dependency: the
+/// switch is a host preference, so a bare `[summary]` table is valid even with
+/// no persisted selection yet. `None` removes the key (back to the `brief`
+/// default) instead of writing an explicit `mode = "brief"`.
+///
+/// # Errors
+/// Fails when the file exists but is not valid TOML, or the atomic write fails.
+pub fn persist_summary_mode(
+    home: &Path,
+    mode: Option<crate::config::TurnSummaryMode>,
+) -> std::io::Result<()> {
+    let path = home.join(".heartflow").join("config.toml");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(|error| {
+        std::io::Error::other(format!("{} is not valid TOML: {error}", path.display()))
+    })?;
+    match doc.as_table_mut().entry("summary") {
+        toml_edit::Entry::Occupied(mut entry) => {
+            if let Some(table) = entry.get_mut().as_table_mut() {
+                match mode {
+                    Some(value) => {
+                        table.insert("mode", toml_edit::value(value.as_str()));
+                    }
+                    None => {
+                        table.remove("mode");
+                    }
+                }
+            }
+        }
+        toml_edit::Entry::Vacant(entry) => {
+            if let Some(value) = mode {
+                let mut table = toml_edit::Table::new();
+                table.insert("mode", toml_edit::value(value.as_str()));
+                entry.insert(toml_edit::Item::Table(table));
+            }
+        }
+    }
+    atomic_write(&path, &doc.to_string())
+}
+
 /// Write via a sibling temp file then rename over the target, so a crash never
 /// leaves a truncated catalog. Same temp-then-rename shape and retry semantics
 /// as `session.rs::save_to_path`.

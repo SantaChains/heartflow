@@ -19,6 +19,7 @@ mod schedule;
 mod schema;
 mod session;
 mod stop;
+mod turn_summary;
 mod usage;
 
 pub use agent_assets::{discover_rules, discover_skills, RuleFile, SkillSummary};
@@ -77,6 +78,7 @@ pub use permissions::{
     PermissionPrompter, PermissionRequest,
 };
 pub use private_fs::{harden_dir, harden_file};
+pub use prompt::{inventory_changes, workspace_context_inventory, ContextInventoryEntry};
 pub use prompt::{
     load_system_prompt, load_system_prompt_with_manifest, ContextFile, ProjectContext,
     PromptBuildError, SystemPromptBuilder, FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
@@ -90,9 +92,12 @@ pub use schedule::{
 pub use schema::{normalize_tool_schema, validate_tool_input};
 pub use session::{
     reset_segment, write_atomic, ContentBlock, ConversationMessage, MessageRole, SegmentRead,
-    SegmentWriter, Session, SessionError, SEGMENT_VERSION,
+    SegmentWriter, Session, SessionError, TaskEntry, TaskState, SEGMENT_VERSION,
 };
 pub use stop::{StopPolicy, MAX_REPEAT_STREAK, WINDOW_MAX_REPEATS, WINDOW_SIZE};
+pub use turn_summary::{
+    build_brief_record, push_record, recent_section, render_brief, TurnSummaryRecord,
+};
 pub use usage::{TokenUsage, UsageTracker};
 
 /// Milliseconds since the Unix epoch, saturated at 0 if the clock steps

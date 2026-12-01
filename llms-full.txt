@@ -115,7 +115,7 @@ hf --provider deepseek
 
 <!-- file: cli.md -->
 
-<!-- llms-desc: hf 命令行用法：全局 flag、子命令（chat/prompt/search/system-prompt/config/doctor/init/models）、stdin 管道与退出码。 -->
+<!-- llms-desc: hf 命令行用法：全局 flag、子命令（chat/prompt/search/system-prompt/config/doctor/init/models/acp）、stdin 管道、--jsonl 结构化输出与退出码。 -->
 
 # CLI 用法
 
@@ -126,6 +126,7 @@ hf [--provider NAME] [--model MODEL] prompt TEXT  单次提问，流式输出
 hf -p TEXT                                        prompt 的短写法（等价 hf prompt TEXT，stdin 语义相同）
 hf prompt -q|--quiet TEXT                         只打印答案（去掉进度/用量行，脚本友好）
 hf prompt --json TEXT                             输出 {text, usage, session_id} 结构化 JSON
+hf prompt --jsonl TEXT                            逐行 JSON 事件流（§20）：session 首行，text_delta/thinking_delta/tool_use/tool_result/usage/notice 带单调 seq，done/error 收尾；stdout 纯 JSONL，诊断走 stderr
 echo TEXT | hf prompt "指令"                       stdin 作为上下文与指令拼接（Unix 管道）
 hf search QUERY [--limit N] [--json]              跨会话全文检索历史（非交互，可管道）
 hf --resume[=SESSION.json] [--run /compact]       恢复会话（省略 PATH 进选择器），--run 恢复后立即执行 slash 命令
@@ -135,6 +136,7 @@ hf doctor [--fix] [--ai]                          诊断环境（含历史库完
 hf init [--force]                                 在当前目录生成 AGENTS.md 指令骨架（已存在不动，--force 覆盖）
 hf --provider NAME models [--balance]             provider 自举：列模型、报当前模型上下文窗口，发现的模型回写进 ~/.heartflow/provider.toml 目录；--balance 才查余额（省额度）
 hf system-prompt [--cwd PATH] [--date YYYY-MM-DD] 打印系统提示词
+hf acp                                            服务一条 ACP v1 stdio 连接（§20）：Zed/T3 Code/Orca/JetBrains/自研 GUI 等 ACP 客户端驱动 hf 作为 agent；权限由客户端裁决（acp 模式），stdout 纯 JSON-RPC，日志走 stderr
 hf -v | -V | --version                            打印版本号
 ```
 
@@ -172,6 +174,7 @@ hf -v | -V | --version                            打印版本号
 /restore N 恢复 tracked 文件到第 N 个快照（也可传 sha；/checkpoints 编号）
 /focus    切换聚焦模式（隐藏 mascot 伴侣、收窄为最小 chrome）
 /web on|off|local  web 工具面三态（local 保留知识库检索 doc_search）  /effort LEVEL  reasoning 深度 none|low|medium|high|max
+/summary off|brief|detailed  回合末摘要开关（默认 brief）：确定性摘要先打印再落盘，恢复会话时注入「已完成，勿重做」；detailed 暂等同 brief
 /save     立即持久化        /clear        开启新会话
 /sessions [F] 列出已存会话（每行以开场消息主题打头；F 大小写不敏感过滤主题）
 /open N|TOPIC 跳回第 N 个已存会话（同 /sessions 编号），或按开场消息主题匹配——唯一命中直接打开，多个命中列出编号
@@ -489,6 +492,21 @@ session_total = true   # session 累计用量
 
 四项的占用口径不同：进度条取最后一次请求的计费输入（事后真相），auto-compact 半窗阈值取 estimated-tokens（事前估计）；两数分叉是设计，不是 bug。
 
+## 回合摘要（config.toml `[summary]`）
+
+回合末的确定性摘要开关，热重载于下回合生效：
+
+```toml
+[summary]
+mode = "brief"   # off | brief | detailed，默认 brief
+```
+
+- `off`：不生成、不打印、不落盘。
+- `brief`（默认）：runtime 从本回合事件生成一段结构化摘要——目标、改动文件、跑过的命令与结果、未完成项、下一步——先打印给人看，再写入会话快照。≤1KB，不写 `AGENTS.md`/`MEMORY.md`。恢复会话时最近 ≤5 条注入一次「Recent work (already done, do not redo)」；同一进程内的后续回合与 `/effort` 重建不重复注入。
+- `detailed`：当前等同 `brief`（模型润色尚未落地，`/summary detailed` 会明确提示）。
+
+`/summary off|brief|detailed` 在 REPL 切换并持久化到用户层 config.toml。注意这与 `HEARTFLOW_COMPACT_SUMMARY`（压缩摘要来源，deterministic/model）是两个正交的开关。
+
 ## Shell 行为（settings.toml）
 
 若干此前为编译期常量的 shell 行为旋钮，可免重编调校。文件位于 `~/.heartflow/settings.toml`（用户）与 `.heartflow/settings.toml`（项目，逐项胜出）。每个字段可选，缺省复现内置行为；类型错或越界的值跳过并告警，绝不阻断启动。改后于下一回合边界热重载生效（`frame_budget_ms` 例外，仅启动时读取）。`hf config export settings` 导出当前生效值作为模板。
@@ -530,6 +548,14 @@ hf --resume --run /compact  # 恢复后立即执行 slash 命令
 
 `/exit` 退出时会自动保存并打印可直接粘贴的 resume 命令。
 
+## 会话元数据与任务恢复（§26 P1）
+
+快照随转录携带三类会话级元数据：
+
+- **目录**：会话项目上下文的构建目录，每次保存刷新。恢复时若与当前目录不一致，交互式会话会打印横幅并让用户选择「回到原项目继续」（进程切回原目录后重建运行时，规则、git 状态与工具执行都随原项目）或「在当前目录继续」（下一次保存刷新记录）；裸回车默认原项目。`--run` 一次性执行无法提问，改为 stderr 响亮警告后按当前目录继续——旧转录与新项目上下文永不静默混用。
+- **provider/模型**：最近一次运行时构建的传输身份（协议 + 脱敏凭据来源 + 模型），纯诊断字段；换端点续跑同一会话从此可见。
+- **任务清单**：todo 账本的投影（逐条含自己的请求分区号）。恢复会话时回填进活动账本，重启后 todo 面板与「已做/未做」清单随之恢复；运行时每回合把投影注入回合上下文（`Task ledger` 段），因此压缩折叠掉清单原文后模型仍能看到任务状态。投影损坏时降级为不加载，绝不影响转录加载。
+
 
 ---
 
@@ -555,7 +581,7 @@ AGENTS.md / CLAUDE.md    仓库指令（项目上下文，逐级向上聚合）
 
 <!-- file: env-vars.md -->
 
-<!-- llms-desc: 全部环境变量清单：provider 密钥与基址、权限模式、上下文压缩、job 并发、超时、代理与诊断开关。 -->
+<!-- llms-desc: 全部环境变量清单：provider 密钥与基址、权限模式、上下文压缩、job 并发、超时、代理、搜索与诊断开关。 -->
 
 # 环境变量
 
@@ -583,6 +609,7 @@ AGENTS.md / CLAUDE.md    仓库指令（项目上下文，逐级向上聚合）
 | HEARTFLOW_BASH_IDLE_TIMEOUT_MS | 前台命令的「无输出挂起」看门狗毫秒数（默认关闭；`>0` 生效）。命令在两条流上连续这么久没有任何输出即按挂死终止，结果标 `interrupted` + `idle_timeout`，静默前的部分输出保留；后台任务不受此看门狗约束 |
 | HEARTFLOW_IMAGE_API_KEY / HEARTFLOW_IMAGE_BASE_URL / HEARTFLOW_IMAGE_MODEL / HEARTFLOW_IMAGE_SIZE | 配置后启用 `generate_image` 工具并参数化端点、模型与尺寸 |
 | HEARTFLOW_COOKIE_JAR | 指向一个文件即开启 `web_fetch` 的会话 cookie 复用 |
+| HEARTFLOW_SEARCH_ENGINES | `web_search` 查询的引擎，逗号分隔：`ddg`（别名 `duckduckgo`）、`bing`、`searxng:<实例地址>`。未设或留空为 `ddg,bing`；不可用的条目在结果 `note` 里点名，全部不可用时回落默认 |
 | HEARTFLOW_PROXY | 传输代理 URL（如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`）。优先级高于 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 与 Windows 系统代理，低于 `config.toml` 的 `[proxy] address` |
 | HEARTFLOW_PROXY_MODE | `direct`（完全不走代理，忽略环境与系统代理）/ `auto`（默认）/ `global`。见配置文档的 `[proxy]` 节 |
 | HEARTFLOW_NO_PROXY | 逗号分隔的 bypass 列表（主机、`.后缀`、IP、CIDR、`*`），与 `[proxy] no_proxy` 合并生效 |
@@ -649,7 +676,7 @@ REPL 内置一个小机器形象，纯几何、零素材、零第三方动画库
 
 - `apply_patch` 做跨多文件的事务式编辑。先全量校验，再写入。任一 `old_string` 缺失或有歧义，整批不落盘。
 - `web_fetch` 带 SSRF 防护。只接受 http/https。拒绝内网、回环、云元数据地址。HTML 抽取为 markdown，保留标题、列表、代码与链接结构。
-- `web_search` 是免 key 的 DuckDuckGo 文本检索。返回排序后的标题、链接与摘要引用。
+- `web_search` 是免 key 的多引擎检索。默认并行查 DuckDuckGo 与 Bing，按倒数排名融合（RRF，k=60）合并，每条结果带命中引擎集合与各引擎排名，多引擎共识的页面排在单引擎靠前结果之前。同一 URL 的跟踪参数（`utm_*`、`fbclid` 等）、锚点、尾斜杠、index 文件与 locale 前缀变体只出现一次；path 与 query 的大小写、http 与 https 保持区分。失败的引擎在 `failed` 里点名原因并进入冷却，不静默替换。`char_budget`（默认 12000 字符）显式限制进上下文的体量，超出时从排名最低处截断并置 `truncated`。引擎清单由 `HEARTFLOW_SEARCH_ENGINES` 配置，可追加 `searxng:<实例地址>`（实例须开放 JSON 输出）。
 - `write_file`、`edit_file`、`apply_patch` 的输出用 `similar` 生成真正的行级带上下文 unified diff，不是整文件旧新转储。
 - `search_files` 用 `nucleo` 做模糊路径检索。
 - `search_documents` 仅当外部 `rga` 在 PATH 上时才下发。它直读 zip/tar/docx/pdf/epub 内的文本。
@@ -808,9 +835,9 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。
 
-> **状态总览（2026-11-27）**：
+> **状态总览（2026-11-30）**：
 > | 工作流 | 状态 | 下一动作 |
 > |---|---|---|
 > | §1 双 Agent 架构（队列 / mission / steer / job / 泳道） | 已落地（核心） | 真机陪测；竞态编辑保护见 §17 |
@@ -820,21 +847,20 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 > | C-1 模式系统（spec/loop 档、/web 三态、/effort、键位） | 核心落地 | spec overlay 确认流 + loop 自动续跑已接；KI-007 待修 |
 > | C-2 本地小模型赛道 | 设计定案 | Ollama embeddings 先行实验 |
 > | §12 Provider 身份链 | 设计定案（混线 401 事故已解剖） | 三条判据裁决后实施 |
-> | §13 提示词内参数自举 / §14 TUI 视觉体系 | 设计规格 | 未排期 |
+> | §13 提示词内参数自举 / §14 TUI 视觉体系 | §14 现状复审完成（2026-11-30 文档审计，锚点已刷新，见 designs-pending §14 复审节） | 排期待用户：P-A 开工先裁决 surface 走中性暗阶（.design 资产现成）还是 Kurosawa 同 hue 派生 |
 > | §15 Agent 循环本体借鉴 | 调研定案 | 凭据发现/保险丝/取消传播待排期 |
 > | §16 稳定性止血四相 | 非流式部分已落地；流式路径已补 idle timeout + blocks 落盘 | TUI autopilot S2 真机冒烟（KI-005/006） |
 > | §17 子 agent 竞态编辑保护 | 三层设计定案 | E1 文件锁基建 → E2 接入三写工具 |
 > | §18 会话回溯 / 自动命名 / 调度治理 | 调研定案 | S1 `session_search`/`session_read` 工具壳 |
 > | §19 压缩可恢复性 | P0 压缩前归档已实施 | P2 运行中落盘 → P3 摘要指针 |
-> | §20 ACP / 终端状态协议 / 结构化输出 | 调研定案 | P1 ACP v1 适配 → P2 JSONL |
+> | §20 ACP / 终端状态协议 / 结构化输出 | P1+P2 落地 | `hf acp`（ACP v1，客户端裁决权限 + acp 权限模式）与 `hf prompt --jsonl` 已落地（2026-11-30，见 designs-pending §20 末）；P3 OSC 7501 → P4 `--json` 补齐 → P5 观察项 |
 > | §21 发布资产命名统一 | 迁移方案 | V0 冻结，V1 双写待排期 |
-> | §22 外部 agent 桥梁与接口统一 | 调研定案 | 三条既有接缝对接；不内嵌网关与配置切换器 |
-> | §23 GPUI GUI 封装 hf | 调研定案 | 前置 §20 P1；GUI 独立仓走 ACP 客户端 |
-> | §24 长回答静默截断 | 事故定案 | P1 provider 映射 `finish_reason`/`stop_reason` → Truncated |
+> | §22 外部 agent 桥梁与接口统一 | 事件接缝已通 | 配置/传输两条接缝零代码；事件接缝（ACP+JSONL）随 §20 P1+P2 落地（2026-11-30），magpie/Orca/T3 的被驱动面全通 |
+> | §24 长回答静默截断 | P1 落地 | 四条路径（OpenAI/Anthropic × 流式/非流）映射 finish_reason/stop_reason → Truncated，通知在 MessageStop 前仅发一次、文案可行动（2026-11-30）；P2 usage 显示 out N/上限 → P3 预算评估 |
 > | §25 系统提示词 v2 | 复盘+调研定案 | P1 信任边界/完成判据/去冗余；P2 八场景回放验证 |
-> | §26 记忆 / 会话 / 项目上下文 | 根因定案（用户反馈） | P0 当前请求保护 + 任务归请求 + mission 让位；P1 持久任务账本 / 会话 cwd；P2 摘要开关与复用 |
+> | §26 记忆 / 会话 / 项目上下文 | P0+P1 落地 | P0 当前请求保护 + 任务归请求 + mission 让位（`dad8298`）；P1 cwd/provider 元数据 + 任务账本落盘恢复 + 项目上下文刷新（2026-11-30，见 `roadmap-designs-pending.md` §26 末）；P2 摘要开关与复用；真机冒烟待陪测 |
 > | §27 分级上下文注入与能力分层 | 调研定案 | P0 manifest + hash 去重（已落地，见 `dad8298`）；P1 T0–T3 分层与按需加载；P2 deferred 工具；P3 主动提醒 |
-> | §28 搜索与网页工具升级 | P0 部分落地 | 代理分叉已修（共享 client + 显式 `.no_proxy()` + 离线回归测试）；P0 余下 URL 归一与多引擎 RRF；P1 capability 注册表 / 限速缓存 / 站点适配器；P2 SimHash 与有界 crawl |
+> | §28 搜索与网页工具升级 | P0 落地 | URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算已落地（2026-11-30，见 `roadmap-designs-pending.md` §28 末）；下一步 P1：capability 注册表 / 退避与 Retry-After / robots 与缓存 / 站点适配器 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |
@@ -904,13 +930,15 @@ KI-006 已登记块缝粘连与标题文本无样式。
 
 > 本文件收纳**当前不执行**的内容：外部项目调研与借鉴判决（B 组全部）、「明确不做」清单、次级评估项。主文件 [roadmap.md](roadmap.md) 只保留活动面。任何条目升级为活动时，移回主文件并在状态总览登记。
 >
-> 状态标注约定（2026-11-27）：节标题保留原始批次描述；若该节已有部分落地，在标题末尾追加「状态：」后缀，正文原样保留作为判据来源。已知部分落地：§8（job 超时/空转看门狗已落地，ToolStuckSec 待做）、§10.8（`/bootstrap` 已落地）。完整落地状态以主文件状态总览为准。
+> 移入记录（2026-11-30）：§23（GPUI GUI 封装 hf）经用户裁决「现在不做」，自 designs-pending 整节逐字移入本文件末尾；主文件状态总览已删除该行。
+>
+> 状态标注约定（2026-11-27）：节标题保留原始批次描述；若该节已有部分落地，在标题末尾追加「状态：」后缀，正文原样保留作为判据来源。已知部分落地：§2（§28 P0 已落地，见下）、§8（job 超时/空转看门狗已落地，ToolStuckSec 待做）、§10.8（`/bootstrap` 已落地）。完整落地状态以主文件状态总览为准。
 
 ## B. 外部调研与借鉴（只记录不执行）
 
 > B 组为外部项目源码研读与设计判据锁定，当前**不落地、只作 A 组的依据来源**。
 
-### 2. 搜索与研究能力（web_search / web_fetch 增强）
+### 2. 搜索与研究能力（web_search / web_fetch 增强）（状态：§28 P0 已落地，2026-11-30——`web_search` 改为多引擎 RRF 加 URL 归一去重，ddg 与 bing 默认、searxng 可选，带每引擎冷却闸门与字符预算；本节的 crawl、research、provider 链与正文提取层未做，由 §28 P1 与 P2 承接）
 
 **现状（代码实证）**：`crates/tools/src/web.rs:857` `web_search` 只有 DuckDuckGo HTML 单引擎、keyless；`web_fetch` 浏览器 UA + 5 跳重定向 + SSRF 护栏（`ensure_public`，`:409`）。无爬虫、无深度研究、无 provider 链。
 
@@ -1190,6 +1218,67 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 
 **对齐结论**：本仓 Windows 面现状已经过实战（代理读侧、CREATE_NO_WINDOW、fd-lock、io_correctness 测试套），与 windows-rs 家族**无需要对齐的缺口**；上述 1/2 是自然延伸，3 已定夺不采（bypass 落地），4 不做。
 
+### 23. GPUI GUI 封装 hf 工具的取舍（2026-11-28 调研定案；2026-11-30 用户裁决：现在不做，自 designs-pending 逐字移入，原文保留作判据）
+
+> 移入说明：§20 P1 落地后本节前置（ACP v1 适配）已满足，但用户裁决暂不启动。重启条件与验收标准在原文中，届时按原文执行；若重启，先按「任何条目升级为活动时，移回主文件并在状态总览登记」的纪律搬回。
+
+用户命题：未来项目要不要让 heartflow 配合一个 GPUI 封装的 GUI，作为使用 hf 工具的界面。需给出合理设计取舍。
+
+总判决：可以做，但必须是独立项目，不是 heartflow .workspace 里的一个 crate。接缝走 §20 已定的 ACP 客户端协议（条件未成熟时先用 `--jsonl`），GUI 通过子进程驱动 `hf`，不链接 heartflow 内部 crate、不共享内部类型。前置条件是 §20 P1 ACP v1 适配落地；在此之前只做原型验证，不进本仓路线执行面。
+
+为什么是独立项目。
+
+1. 依赖方向。heartflow 的分层是 api → provider → runtime → cli，cli 只做装配与交互。把 GPUI 引入 workspace 会让核心 crate 背上 GPU 渲染管线、平台后端（Metal / Vulkan / DirectX / WebAssembly）与窗口系统依赖，破坏"runtime 不感知传输与界面"的边界。
+2. 版本节奏。crates.io 的 gpui 是 0.2.2（2024 edition，Apache-2.0，约一年前发布），官网明确写着 "for the near future, GPUI is tied to Zed"，贡献需在 Zed 仓库进行并与之同步。Zed 工作区内部的 `crates/gpui` 与发布版可能已分叉。把这套节奏绑进 hf 的发布链，会让一个 CLI 工具的 MSRV 与构建时间被 GUI 框架牵动。
+3. 既有形态。heartflow 已有 ratatui TUI，渲染、输入视口、键位与主题都在 cli crate 内。再叠一套 GPU 渲染等于维护两套界面语义，且两者的焦点、滚动、IME 行为不一致。
+4. 可替换性。独立 GUI 走 ACP 后，Zed、JetBrains、T3 Code、Orca 等任何 ACP 客户端都能驱动同一个 hf。为一个 GUI 定制接口会丢掉这个收益。
+
+架构设计（候选，未实施）。
+
+    GUI 进程（独立仓）  --ACP stdio-->  hf 子进程（hf acp）
+                       --ACP session/update-->  文本、思考、工具卡、plan、权限请求
+                       --session/request_permission-->  GUI 审批弹窗
+                       --MCP server 列表注入-->  hf 既有 MCP 客户端
+
+- GUI 只负责呈现与审批，不实现 agent 循环、工具执行、权限策略与会话持久化。这些都留在 hf。
+- 权限模型沿用 ACP 的 `session/request_permission`：gated 工具（bash/write/edit/apply_patch）发请求给 GUI 裁决，REPL 弹窗不复用，也不默认 full。这条与 §20 的映射一致。
+- 会话管理用 ACP 的 `session/new` 与 `session/load`，底层接 heartflow 既有的 JSON 快照与 `<id>.jsonl` 追加段，不另造会话格式。
+- 配置与密钥不进 GUI。provider 选择、模型切换、环境变量仍由 hf 的 config.toml 与目录负责；GUI 如需展示，走 ACP 的 config options（v2）或只读查询，不直接读写 hf 配置文件。
+- 工具面沿用 MCP。heartflow 已是 MCP 客户端；GUI 若要提供宿主侧工具（例如读取未保存的编辑缓冲），按 ACP 的 fs/terminal 回调或 subprocess MCP server 暴露，不扩 heartflow 原生工具集。
+
+采纳（可以做的部分）。
+
+1. 原型验证。在 §20 P1 完成后，写一个最小 ACP 客户端（新建会话、发提示、收流式文本、批准一次写操作），证明 hf 能被 GUI 驱动。这一步不需要 GPUI，用任意 ACP 客户端即可。
+2. 独立仓库的 GUI 外壳。若原型成立，另起仓库做 GPUI 应用，依赖 `gpui` 与 ACP 客户端 SDK，运行时 spawn `hf acp`。仓库内只放界面代码与集成测试。
+3. 复用 design 资产。本机 `gitmine/heartflow-ui-optimization.design` 存有配色与版式（`colors_and_type.css`、pages/、validation-report.json），可作为 GUI 视觉基线，避免重新设计。
+
+不采纳（明确不做）。
+
+1. 不把 GPUI 加进 heartflow 的 Cargo workspace 或任何 crate 的依赖。
+2. 不让 GUI 链接 `runtime`、`cli` 的 Rust 类型。跨进程只走 ACP JSON-RPC 与 JSONL。
+3. 不做内嵌式 GUI（同一进程里跑 agent 循环与渲染）。ACP 的模型是 agent 作为子进程，编辑器是能力宿主；跟随这个模型可保留崩溃隔离与权限边界。
+4. 不在本仓实现 GUI 专用的工具集或会话格式。
+5. 不复制 Zed 的 UI 组件代码。Zed 的 `crates/ui` 依赖其整套 workspace，不可直接搬用。
+
+前置条件与风险。
+
+- 前置：§20 P1 ACP v1 适配落地并通过官方 Test Compatibility Kit。未落地时 GUI 只能靠屏幕抓取或私有协议，两者都不稳定。
+- 风险一：gpui 版本号与 API 漂移。缓解 = GUI 独立仓、依赖锁定、与 hf 发布解耦。
+- 风险二：ACP v2 Preview 的能力（`usage_update`、subagent child sessions、`session/resume` 回放、elicitation）尚未稳定。GUI 首版只依赖 v1 基线方法，v2 等转稳定后再评估。
+- 风险三：本机 `gitmine` 目录下未见 ferrous 仓库或其他 GPUI 骨架可复用。GUI 需从零起，或由用户确认既有 ferrous 的位置后再决定复用。这条是事实记录，不是假设。
+- 风险四：Windows 平台的字体、IME 与 GPU 后端。heartflow 主要用户在 Windows；GPUI 的 Windows 后端成熟度需在原型阶段实测，不能只按 macOS 体验推断。
+
+验收条件（若启动 GUI 项目）。
+
+- ACP 兼容：GUI 通过 ACP 新建会话、流式显示文本与工具卡、批准与拒绝写操作、cancel、重载会话全部通过。
+- 进程隔离：GUI 崩溃不影响 hf 会话；hf 退出后 GUI 显示明确状态而不是挂起。
+- 配置边界：GUI 不直接写 `~/.heartflow/` 下任何文件；密钥不出现在 GUI 日志或进程参数里。
+- 平台：Windows 与 macOS 各跑一次完整回合，含中文输入与 CJK 宽度验证。
+
+回退与迁移。GUI 是独立项目，回退不影响 heartflow。若 ACP 适配失败，可临时用 `hf prompt --jsonl` 做只读展示型 GUI，但不得绕过权限请求直接执行工具。无数据迁移。
+
+来源（2026-11-28 核实）。crates.io gpui 0.2.2 页面（发布日期、2024 edition、Apache-2.0、仓库链接）；gpui.rs 官网（"GPUI is tied to Zed" 声明、平台文档入口）；ACP 官网 protocol/v1/overview（基线方法、可选方法、`session/update` 覆盖内容、绝对路径与 1-based 行号约束）；§20 归档节的既有判决；heartflow 分层边界见根 AGENTS.md。本机 `gitmine` 目录枚举未发现 ferrous 仓库。
+
 
 ---
 
@@ -1289,6 +1378,18 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **根因核实（2026-11-27，代码实证）**：归一化 match 与 base match 的取值集合不一致，是遗漏而非刻意。策略白名单应扩到七值（含 auto）或把 spec/loop 从归一化中放行。
 - **登记日期**：2026-11-27
 - **状态**：登记未修复（本批只做文档审计与同步，不动代码；按项目纪律修复须真机复现后单独提交）
+
+---
+
+## KI-008 · plan 任务校验按位置 id 匹配，模型重写清单后内容可错位
+
+- **现象**：plan 任务环验证任务完成时按 id 查账本（`plan.rs` 的 `ledger.status_of(&task.id) == Completed`）。plan 预置的 id 与账本的缺省 id 都是按位置派生的 `task_id(index)`（`t1`、`t2`…，`tools/todo.rs`）。若模型在回合中用 `todo_write` **整体重写**清单且不带 id（合法调用），新清单的条目会按位置重新派生出同名 id——`status_of("t1")` 匹配到的是**新清单的第 1 项**，而非 plan 的任务 1。最坏情况：新第 1 项已标 completed 而它并非 plan 当前任务，plan 把别的任务的状态当成当前任务的完成依据（错判完成）；反向（当前任务已完成但新清单条数不足导致 id 缺失）则表现为任务被判「未验证」并可能重做。
+- **环境·复现**：纯代码审计发现（2026-11-30，无真机复现）。复现路径：`/plan` 两任务 → 模型在任务 1 回合内 `todo_write` 一份不含 id 的单条清单且标 completed → 任务环按 `status_of("t1")` 读到新条目的 Completed。
+- **影响**：plan 模式的确定性完成校验在「模型重写清单」这一常见行为下不可靠。错判完成会跳过任务的后续执行；错判未验证会造成重复劳动。不影响普通回合（无任务环校验）。
+- **根因核实（2026-11-30，代码实证）**：`TodoWriteInput::into_items`（`tools/todo.rs`）在模型未提供 id 时按位置派生（注释明确这是刻意的稳定 id 设计，供 plan/账本/复盘三方对齐），plan 预置（`plan_seed_json`）同样用位置 id——两侧对齐依赖「模型只逐条更新、不整体重写」这一未成文假设。dad8298 把校验从 `pending_tasks()==0` 收紧为按 id 查询时继承并轻微缓解了该问题（旧口径下任意完整清单都算通过），未引入新缺陷。
+- **修复方向（待做）**：`status_of` 改为 id+content 双匹配（id 命中但内容不同即视为丢失），或 plan 预置改用带前缀的独占 id（如 `plan-t1`）并在 `into_items` 的缺省派生中避开该前缀。两者都不破坏「模型显式带 id」的既有路径。
+- **登记日期**：2026-11-30
+- **状态**：✅ 已修复（2026-11-30，同日批次，用户准予）：`TodoLedger::status_of(id)` 改为 `task_status(id, content)` 双匹配——id 命中但内容不一致即视为未找到，完成校验保守失败而不复用模型重写清单的位置 id。plan 任务环（`plan.rs`）两处调用同步更新。代码级复现 = 单测 `a_rewritten_list_cannot_credit_another_task`（plan 种子 t1 后模型整体重写清单、无 id，位置 t1 落在别的已完成任务上——修复后 paired 查询返回 None，校验失败而非错判完成）。真机 plan 批次陪测待用户。
 
 ---
 

@@ -80,7 +80,7 @@ REPL 命令。
 
     /help /status /model [NAME] /provider [NAME] [MODEL] /models
     /bootstrap <provider> [MODEL] [--reorganize] /mode [NAME]
-    /web on|off|local /effort none|low|medium|high|max
+    /web on|off|local /effort none|low|medium|high|max /summary off|brief|detailed
     /plan [GOAL|approve|end|status] /spec [GOAL|approve [PATH]|end|status|list]
     /schedule /mission /compact /pin /focus /save /clear
     /sessions [FILTER] /open N|TOPIC /remember T /search Q /mcp /expand [ID]

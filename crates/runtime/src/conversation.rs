@@ -2440,6 +2440,7 @@ mod tests {
                 version: 1,
                 runtime_ms: 0,
                 messages,
+                ..Session::default()
             };
             let result = compact_session_in_place(&mut session, config);
             if result.removed_message_count == 0 {

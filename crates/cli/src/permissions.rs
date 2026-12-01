@@ -56,11 +56,14 @@ pub(crate) fn permission_policy_for_mode_in(
     workspace: &Path,
 ) -> PermissionPolicy {
     let mode = match mode {
-        "read-only" | "workspace-write" | "full" | "auto" | "plan" => mode,
+        "read-only" | "workspace-write" | "full" | "auto" | "plan" | "spec" | "loop" | "acp" => {
+            mode
+        }
         other => {
             eprintln!(
                 "heartflow: unknown permission mode `{other}`; using `workspace-write`. \
-                 Valid values are read-only, workspace-write, full (auto) and plan."
+                 Valid values are read-only, workspace-write, full (auto), plan, spec, \
+                 loop and acp."
             );
             "workspace-write"
         }
@@ -120,6 +123,26 @@ pub(crate) fn permission_policy_for_mode_in(
         "loop" => PermissionPolicy::new(PermissionMode::Allow)
             .with_tool_mode("web_fetch", PermissionMode::Allow)
             .with_tool_mode("web_search", PermissionMode::Allow),
+        // ACP (roadmap §20): the client adjudicates everything that can act —
+        // every gated tool stops for a `session/request_permission` round
+        // trip instead of any local gate, and read-safe tools run without
+        // one. Never defaults to full (§22's boundary: hf stays the driven
+        // agent; the driving side owns approval).
+        "acp" => PermissionPolicy::new(PermissionMode::Deny)
+            .with_tool_mode("read_file", PermissionMode::Allow)
+            .with_tool_mode("glob_search", PermissionMode::Allow)
+            .with_tool_mode("grep_search", PermissionMode::Allow)
+            .with_tool_mode("search_files", PermissionMode::Allow)
+            .with_tool_mode("search_documents", PermissionMode::Allow)
+            .with_tool_mode("todo_write", PermissionMode::Allow)
+            .with_tool_mode("verify_graphics", PermissionMode::Allow)
+            .with_tool_mode("write_file", PermissionMode::Prompt)
+            .with_tool_mode("edit_file", PermissionMode::Prompt)
+            .with_tool_mode("apply_patch", PermissionMode::Prompt)
+            .with_tool_mode("bash", PermissionMode::Prompt)
+            .with_tool_mode("web_fetch", PermissionMode::Prompt)
+            .with_tool_mode("web_search", PermissionMode::Prompt)
+            .with_tool_mode("generate_image", PermissionMode::Prompt),
         // `workspace-write`, the default interactive mode. Writers are `Prompt`
         // rather than `Allow` so the gate sees them at all — an `Allow` tool
         // never consults the gate, which is how writes outside the workspace
@@ -139,7 +162,7 @@ pub(crate) fn permission_policy_for_mode_in(
     // The Deny-default modes must still reach read-only MCP tools; Allow modes
     // already permit them, so adding them again is a harmless no-op there.
     match mode {
-        "read-only" | "plan" | "spec" => mcp_read_only.iter().fold(base, |policy, name| {
+        "read-only" | "plan" | "spec" | "acp" => mcp_read_only.iter().fold(base, |policy, name| {
             policy.with_tool_mode(name.clone(), PermissionMode::Allow)
         }),
         _ => base,

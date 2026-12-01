@@ -173,6 +173,36 @@ pub fn redact_session(session: &Session, literals: &[String]) -> Session {
         version: session.version,
         messages: redact_messages(&session.messages, literals),
         runtime_ms: session.runtime_ms,
+        cwd: session.cwd.clone(),
+        provider_model: session.provider_model.clone(),
+        tasks: session.tasks.clone(),
+        // §26 P2: summaries quote tool inputs and final text, so they go
+        // through the same scrub before reaching disk.
+        turn_summaries: session.turn_summaries.as_ref().map(|records| {
+            records
+                .iter()
+                .map(|record| crate::turn_summary::TurnSummaryRecord {
+                    at: record.at,
+                    goal: redact_text(&record.goal, literals),
+                    changed: record
+                        .changed
+                        .iter()
+                        .map(|path| redact_text(path, literals))
+                        .collect(),
+                    commands: record
+                        .commands
+                        .iter()
+                        .map(|command| redact_text(command, literals))
+                        .collect(),
+                    open: record
+                        .open
+                        .iter()
+                        .map(|item| redact_text(item, literals))
+                        .collect(),
+                    next: redact_text(&record.next, literals),
+                })
+                .collect()
+        }),
     }
 }
 
@@ -267,6 +297,7 @@ mod tests {
                 }]),
                 ConversationMessage::tool_result("tool-1", "bash", "https://u:p@host done", false),
             ],
+            ..Session::default()
         };
         let redacted = redact_session(&session, &[]);
 
@@ -306,6 +337,7 @@ mod tests {
                 ConversationMessage::user_text("plain first turn"),
                 ConversationMessage::user_text("key sk-abcdefghijklmnopqrstuv"),
             ],
+            ..Session::default()
         };
         let tail = redact_messages(&session.messages[1..], &[]);
         assert_eq!(tail.len(), 1);
@@ -326,6 +358,7 @@ mod tests {
             messages: vec![ConversationMessage::user_text(
                 "secret sk-abcdefghijklmnopqrstuv",
             )],
+            ..Session::default()
         };
         let before = match &session.messages[0].blocks[0] {
             ContentBlock::Text { text } => text.clone(),

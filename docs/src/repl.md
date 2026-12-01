@@ -10,6 +10,7 @@
 /restore N 恢复 tracked 文件到第 N 个快照（也可传 sha；/checkpoints 编号）
 /focus    切换聚焦模式（隐藏 mascot 伴侣、收窄为最小 chrome）
 /web on|off|local  web 工具面三态（local 保留知识库检索 doc_search）  /effort LEVEL  reasoning 深度 none|low|medium|high|max
+/summary off|brief|detailed  回合末摘要开关（默认 brief）：确定性摘要先打印再落盘，恢复会话时注入「已完成，勿重做」；detailed 暂等同 brief
 /save     立即持久化        /clear        开启新会话
 /sessions [F] 列出已存会话（每行以开场消息主题打头；F 大小写不敏感过滤主题）
 /open N|TOPIC 跳回第 N 个已存会话（同 /sessions 编号），或按开场消息主题匹配——唯一命中直接打开，多个命中列出编号

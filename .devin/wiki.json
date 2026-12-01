@@ -28,11 +28,11 @@
     },
     {
       "title": "REPL & Slash Commands",
-      "purpose": "REPL 内联视口交互与全部 slash 命令(/help /model /provider /models /mode /status /compact /pin /focus /save /sessions /open /remember /mcp /search /expand /checkpoints /restore /jobs /schedule /mission /init /restart /exit 与 !CMD,/plan /spec /guide /queue 等),权限六档(read-only/workspace-write/full/plan/spec/loop)与 plan/spec 门禁;回合末 usage 行(ctx 进度条/cache 命中/成本估算,[status] 可配置)与 OSC 133 终端标记"
+      "purpose": "REPL 内联视口交互与全部 slash 命令(/help /model /provider /models /mode /status /compact /pin /focus /save /sessions /open /remember /mcp /search /expand /checkpoints /restore /jobs /schedule /mission /init /restart /exit 与 !CMD,/plan /spec /guide /queue 等,/summary off|brief|detailed 回合摘要开关),权限六档(read-only/workspace-write/full/plan/spec/loop)与 plan/spec 门禁;回合末 usage 行(ctx 进度条/cache 命中/成本估算,[status] 可配置)与 OSC 133 终端标记"
     },
     {
       "title": "Configuration",
-      "purpose": "config.toml 优先级链(CLI 参数 > -c/--config 显式文件 > 项目 > 用户 > {NAME}_BASE_URL 基址重定向 > 内置 provider > 环境变量)、[provider]/[mcp.servers]/[status] 结构、theme/keymap/settings 三面 shell 配置(各自独立 toml、用户+项目两层逐项覆盖、config export 导出生效值)、provider.toml 模型目录(context_window/price_in/price_out/note,成对价格才显示成本)、Dracula 等主题色板预设、内置七家 provider 与 {NAME}_BASE_URL 重定向、密钥解析(env 优先)、热重载"
+      "purpose": "config.toml 优先级链(CLI 参数 > -c/--config 显式文件 > 项目 > 用户 > {NAME}_BASE_URL 基址重定向 > 内置 provider > 环境变量)、[provider]/[mcp.servers]/[status]/[summary] 结构([summary] mode=off|brief|detailed 回合摘要开关,与 compact::SummaryMode 正交)、theme/keymap/settings 三面 shell 配置(各自独立 toml、用户+项目两层逐项覆盖、config export 导出生效值)、provider.toml 模型目录(context_window/price_in/price_out/note,成对价格才显示成本)、Dracula 等主题色板预设、内置七家 provider 与 {NAME}_BASE_URL 重定向、密钥解析(env 优先)、热重载"
     },
     {
       "title": "Context Engineering",
@@ -60,7 +60,7 @@
     },
     {
       "title": "Tools Crate",
-      "purpose": "crates/tools:mvp_tool_specs 原生工具规格与 execute_tool 分发、search_documents(rga 在 PATH 时条件下发)、todo、graphics"
+      "purpose": "crates/tools:mvp_tool_specs 原生工具规格与 execute_tool 分发、search_documents(rga 在 PATH 时条件下发)、todo、graphics、search 子模块(多引擎 web_search:URL 归一去重、RRF 融合、每引擎冷却门、ddg/bing 与可选 searxng)"
     },
     {
       "title": "MCP Client",

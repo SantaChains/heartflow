@@ -1,4 +1,4 @@
-<!-- llms-desc: hf 命令行用法：全局 flag、子命令（chat/prompt/search/system-prompt/config/doctor/init/models）、stdin 管道与退出码。 -->
+<!-- llms-desc: hf 命令行用法：全局 flag、子命令（chat/prompt/search/system-prompt/config/doctor/init/models/acp）、stdin 管道、--jsonl 结构化输出与退出码。 -->
 
 # CLI 用法
 
@@ -9,6 +9,7 @@ hf [--provider NAME] [--model MODEL] prompt TEXT  单次提问，流式输出
 hf -p TEXT                                        prompt 的短写法（等价 hf prompt TEXT，stdin 语义相同）
 hf prompt -q|--quiet TEXT                         只打印答案（去掉进度/用量行，脚本友好）
 hf prompt --json TEXT                             输出 {text, usage, session_id} 结构化 JSON
+hf prompt --jsonl TEXT                            逐行 JSON 事件流（§20）：session 首行，text_delta/thinking_delta/tool_use/tool_result/usage/notice 带单调 seq，done/error 收尾；stdout 纯 JSONL，诊断走 stderr
 echo TEXT | hf prompt "指令"                       stdin 作为上下文与指令拼接（Unix 管道）
 hf search QUERY [--limit N] [--json]              跨会话全文检索历史（非交互，可管道）
 hf --resume[=SESSION.json] [--run /compact]       恢复会话（省略 PATH 进选择器），--run 恢复后立即执行 slash 命令
@@ -18,6 +19,7 @@ hf doctor [--fix] [--ai]                          诊断环境（含历史库完
 hf init [--force]                                 在当前目录生成 AGENTS.md 指令骨架（已存在不动，--force 覆盖）
 hf --provider NAME models [--balance]             provider 自举：列模型、报当前模型上下文窗口，发现的模型回写进 ~/.heartflow/provider.toml 目录；--balance 才查余额（省额度）
 hf system-prompt [--cwd PATH] [--date YYYY-MM-DD] 打印系统提示词
+hf acp                                            服务一条 ACP v1 stdio 连接（§20）：Zed/T3 Code/Orca/JetBrains/自研 GUI 等 ACP 客户端驱动 hf 作为 agent；权限由客户端裁决（acp 模式），stdout 纯 JSON-RPC，日志走 stderr
 hf -v | -V | --version                            打印版本号
 ```
 

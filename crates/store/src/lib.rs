@@ -301,6 +301,12 @@ impl Store {
             version: 1,
             runtime_ms: 0,
             messages,
+            // The mirror stores messages only; session-level metadata lives in
+            // the authoritative JSON snapshot and stays unknown here.
+            cwd: None,
+            provider_model: None,
+            tasks: None,
+            turn_summaries: None,
         }))
     }
 

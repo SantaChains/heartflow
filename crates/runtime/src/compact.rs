@@ -1223,6 +1223,7 @@ mod tests {
             version: 1,
             runtime_ms: 0,
             messages,
+            ..Session::default()
         };
         let raw = estimate_session_tokens(&session);
         let config = CompactionConfig {
@@ -1255,6 +1256,7 @@ mod tests {
             version: 1,
             runtime_ms: 0,
             messages: vec![ConversationMessage::user_text("hello")],
+            ..Session::default()
         };
         let original = session.clone();
 
@@ -1274,6 +1276,7 @@ mod tests {
                 ConversationMessage::user_text("old-two"),
                 ConversationMessage::user_text("recent"),
             ],
+            ..Session::default()
         };
         let result = compact_session_in_place_with(
             &mut session,
@@ -1341,6 +1344,7 @@ mod tests {
             version: 1,
             runtime_ms: 0,
             messages,
+            ..Session::default()
         };
         let result =
             compact_session_in_place_with(&mut session, config, ThresholdKind::AbsoluteMax, None);
@@ -1372,6 +1376,7 @@ mod tests {
                 ConversationMessage::user_text("real content"),
                 ConversationMessage::user_text("recent"),
             ],
+            ..Session::default()
         };
         let result = compact_session_in_place_with(
             &mut session,
@@ -1408,6 +1413,7 @@ mod tests {
                     protected: false,
                 },
             ],
+            ..Session::default()
         };
         let estimated_before = estimate_session_tokens(&session);
 
@@ -1459,6 +1465,7 @@ mod tests {
                 }]),
                 ConversationMessage::tool_result("call_1", "bash", "ok", false),
             ],
+            ..Session::default()
         };
 
         let result = compact_session_in_place(
@@ -1696,6 +1703,7 @@ mod tests {
                 ConversationMessage::user_text("recent filler ".repeat(80)),
                 ConversationMessage::user_text("newest".to_string()),
             ],
+            ..Session::default()
         };
 
         let result = compact_session_in_place(
@@ -1759,6 +1767,7 @@ mod tests {
                 }]),
                 ConversationMessage::user_text("newest".to_string()),
             ],
+            ..Session::default()
         };
 
         let result = compact_session_in_place(
@@ -1820,6 +1829,7 @@ mod tests {
                 ConversationMessage::user_text("x".repeat(800)),
                 ConversationMessage::user_text("x".repeat(800)),
             ],
+            ..Session::default()
         };
         assert!(should_compact(
             &session,
@@ -1849,6 +1859,7 @@ mod tests {
                 ConversationMessage::user_text("x".repeat(400)),
                 ConversationMessage::user_text("x".repeat(400)),
             ],
+            ..Session::default()
         };
         // context_window_tokens = 0: the absolute threshold governs even though
         // a huge window would not have triggered.
@@ -2018,6 +2029,7 @@ mod tests {
                 }]),
                 ConversationMessage::user_text("recent".to_string()),
             ],
+            ..Session::default()
         };
         let before = compaction_stats();
         let result = compact_session_in_place(

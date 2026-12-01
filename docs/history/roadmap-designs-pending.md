@@ -95,6 +95,24 @@ enum CredentialSource {
 
 **三节执行顺序**：§12 P-A 与 §13 P-A 可并行（都是纯加法 + 纯函数）；§14 P-A 独立；P-C 语义收敛与 P-D 真机均须用户裁决/陪测。
 
+
+#### §14 现状复审（2026-11-30 文档审计，未动代码）
+
+设计稿的代码实证是 2026-10-24 的，一个多月来 TUI 结构与视觉面都有演进。逐项复核结论如下，行号以本次审计为准；原诊断的核心判断**全部仍然成立**，但锚点与清单需要整体换血。
+
+**结构性漂移（原锚点全部失效）**：`tui.rs` 单文件已拆为 `tui/` 目录（`mod.rs` 状态与事件、`render.rs` 全部绘制、`stream.rs` 驱动循环、`fold.rs` 折叠、两个测试文件）。原稿引用的 `tui.rs:1411/1644-1682/1808-1900/1968/2039/2119/2190` 无一存活；mascot 的锚点（`mascot.rs:272-283`）也因 banner 重写失效——现为 `draw_banner`（REPL 启动时 14 帧动画，`main.rs:1147`）。
+
+**Theme 复核（`theme.rs:93-135`）**：字段已从 10 个扩到 **15 个**——原 10 语义色之外新增 5 个语法 token（`syntax_kw/str/comment/num/type`，围栏代码高亮在 10-24 后落地）。全部仍是前景语义色，**零 surface/border/背景 token**；默认仍是 Kurosawa 单调色板字面量。§14 的核心诊断——「只有文字色，没有分区层」——在 token 层面未变。`Theme::load`/`reload`/`generation`（热重载）与 `theme_file_paths`（双层覆盖）与设计稿假设一致。
+
+**边框与浮层清单（`tui/render.rs`，2026-11-30 实点）**：六处 `Block`——输入编辑器 `input_block`（:6，默认前景边框 + 键位提示标题）、transcript（:408-412，muted 边框）、四个浮层 permission（:576）/guide（:646）/queue（:727）/help（:797）全部 accent 边框。全仓无 `BorderType`/边框字形使用（默认直线），无任何 `bg(` 背景使用。原稿只点名权限浮层有 accent——现在是**四个浮层长得一模一样**，P-C 的「焦点/常态区分」有了明确的目标清单。
+
+**10-24 之后新增的视觉面**（原稿不存在，P-A token 清单需覆盖）：多 section 的 `Tabs` 条（accent+BOLD 高亮、muted │ 分隔，无 active/inactive bg）；顶栏 `render_header`（身份行 + 右对齐 context budget，单行 spans 无底色）；guide/queue/help 三个新浮层；`frame_budget_ms`（`stream.rs:91`，绘制合帧预算——任何更重的视觉层必须尊重它）；focus 模式（`/focus`，`editor.rs:821-844`，REPL 专属：藏 mascot + 最小 chrome，TUI 无对应面）。mascot 伴侣在 REPL 编辑器提示行（`editor.rs:1545`），TUI 不渲染 mascot。
+
+**Markdown 双投影（KI-006 锚点刷新）**：ANSI 投影 `HeadingStart` 在 `markdown.rs:387`（前缀 bold+heading 色，**标题文本保持素色**），ratatui 镜像在 `:832`（前缀 BOLD，文本素色）——「标题文本无样式」仍准确，两投影注释约定未变。REPL 流式块缝的 `trim_end()` 在 `render.rs:251`（原 248-253）。KI-006 修复方向①②的机制描述无需修订。
+
+**`.design` 资产盘点（`gitmine/heartflow-ui-optimization.design/`）**：`colors_and_type.css` 已带验证报告（validation-report.json passed），token 与现有 Theme 语义色**一一吻合**（success #8FBF6A=苔、error #E14B63=绯、warning #E8B44A=金箔、info/accent #5588EE=乱・蓝旗），并提供了现成的 surface 阶梯——background #0D0F12 / card #16191D / popover #1A1D22 / border #2A2E35。**一处需用户裁决**：这套 surface 是中性暗灰，而 §14 纪律写的是「surface 由 Kurosawa 调色板同 hue 暗阶派生」（带暖色调的暗阶）。两条路都通：直接采纳中性阶梯（更冷静、与资产一致、零设计成本），或按原纪律派生 Kurosawa 暗阶（保色彩世界观，需设计一步）。P-A 开工时定即可。
+
+**相位修订建议**：P-A 不变形（token + 派生 + 快照测试），但 token 清单按上面新增面补全（tabs 两态、浮层底色、header 底色），并把「中性 vs Kurosawa 暗阶」作为第一个决策点。P-B（ModePalette）新增一个前置：TUI 状态栏**今天不显示 mode**（mode 只经回合上下文注入提示词），要「模式即颜色」得先把 mode 上状态栏。P-C 目标明确为四浮层分档 + tabs 主次 + 边框字形三档。P-D 不变（真机陪测）。全部离线可测的边界不变：样式投影纯函数快照 + 前景/背景亮度差断言，真机只验观感。
 #### C-1. 模式系统四态 + 采样参数面（2026-10-24 用户点名设计，采样管道实现中，模式分相落地）
 
 用户要求的四模式（Tab 切换）、采样参数、强度显示、联网开关，分层设计如下。
@@ -314,6 +332,19 @@ ACP v2 Preview（SDK `unstable_protocol_v2`）：`usage_update`、subagent child
 
 **回退与迁移**：全部为新增路径——`hf acp`、`--jsonl`、OSC、`--json` 均可独立开关/不使用；无数据迁移（复用现有 session/段/归档格式）；若 ACP SDK 引入依赖冲突，P1 单独回退，不影响 P2–P4。
 
+
+**P1+P2 落地（2026-11-30，未提交）**
+
+代码在 `crates/cli/src/acp/`（`mod.rs` 连接与桥接 + `map.rs` 语义单源），`shell.rs` 增 `Acp` 子命令与 `--jsonl` flag，`permissions.rs` 增 `acp` 策略臂。唯一新依赖 `agent-client-protocol` 5.6.1（Apache-2.0，启用其 `stdio` feature——该 crate 默认 features 为空）。
+
+与设计稿的两处偏移，均由 SDK 5.6 的真实形状决定：
+
+1. **架构是双世界桥接而非单 handler**。设计稿假设 handler 内直接跑回合；SDK 5.6 的 handler future 必须 `Send`（`AsyncFnMut + Send` 边界），而 hf 回合 future 非 `Send`（runtime 携带 `Cell`）。落地为：连接侧 handler（Send）经 `tokio::sync::mpsc` 与专职 hf 线程（current-thread runtime，持全部会话 runtime）通信；连接侧 `with_spawned` 转发任务把 hf 事件转为 `session/update` 通知、把权限 ask 转为 `session/request_permission` 请求（`block_task().await` 等客户端裁决）并回路由给等待中的 prompter。prompt 回答经 spawned task 发出，使 `session/cancel` 通知不阻塞 dispatch 循环。会话状态（SessionShared、runtime、cancel token）全部驻 hf 线程。
+2. **权限走专用 `acp` 模式而非复用 REPL 策略**。`permissions.rs` 增 `acp` 策略臂（Deny 默认 + 读安全工具 Allow + 一切会动工具 Prompt），Prompt 由 `AcpPrompter`（实现 `PermissionPrompter`）转 `session/request_permission`；规范化白名单同步收录 `acp`（KI-007 的 spec/loop 两值仍未收录，维持登记）。`session/set_mode` 经 `SetMode` 命令在 hf 线程换策略并同步 SessionState.mode。
+
+实现细节：事件映射单源 `map.rs::semantic()`——`AgentEvent` → 中性 `SemanticEvent`，ACP 渲染为 `SessionUpdate`（Truncated→Notice，Usage 在 v1 无表面跳过），JSONL 渲染为 text_delta/thinking_delta/tool_use/tool_result/usage/notice 行（与 ACP 共用 wire 词汇表常量）；`session/new` 以请求 cwd 建会话（hf 的提示词/MCP/git 都读进程 cwd，构建期进入请求目录——hf 线程单回合串行所以无并发窗口）；`session/load` 按快照 cwd 回原目录并回放 user/assistant 文本 chunk；Truncated（§24）驱动 `stopReason=max_tokens`，取消驱动 `cancelled`（取消导致的错误一律映射 cancelled，符合 ACP 规范要求）；MCP 服务器请求参数未接（hf 的 MCP 走自己的 config.toml 面，客户端注入留待后续批次）。`hf prompt --jsonl` 的 stdout 锁按行获取（notify 闭包必须 Send，`StdoutLock` 不是）。
+
+测试 8 个（cli 343→351）：`map.rs` 语义投影 5 个 + `mod.rs` 3 个，含**内存双工端到端**——SDK 的 `Lines` 传输接 `futures` channel，测试以裸 JSON-RPC 线路流量驱动完整 handler 链（initialize 会话信息、session/new 真建 hf 会话并返回 modes、未知方法报错不挂）。真机冒烟：`hf acp` 对畸形输入返回规范 parse error（stdout JSON-RPC、日志 stderr）。**待真机验证**：T3 Code/Orca/Zed 实测、`hf prompt --jsonl` 全流程、session/load 回放、权限往返（需要真 ACP 客户端）。P3（OSC 7501）、P4（doctor/models --json）、P5 观察项未动。
 **来源（2026-11-27 核实）**：ACP 官网 [overview](https://agentclientprotocol.com/protocol/overview)、[v2 overview](https://agentclientprotocol.com/protocol/v2/overview)、[registry](https://agentclientprotocol.com/get-started/registry)、[clients](https://agentclientprotocol.com/get-started/clients)、[Rust SDK](https://docs.rs/agent-client-protocol/5.6.0/agent_client_protocol/)；T3 Code [README](https://github.com/pingdotgg/t3code)、[providers-acp](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-acp.md)、[architecture](https://github.com/pingdotgg/t3code/blob/main/docs/internals/01_architecture.md)；Orca [README](https://github.com/stablyai/orca)、[CLI overview](https://orca.dev/docs/cli/overview)、[native chat](https://orca.dev/docs/agents/native-chat)；Rex [program-status 规范](https://www.superlogical.com/rex/docs/build/program-status) 与 [Mitchell 发布文](https://mitchellh.com/writing/program-status-osc7501)；wezterm [multiplexing](https://wezterm.org/multiplexing.html)、[cli](https://wezterm.org/cli/cli/index.html)、[notification_handling](https://wezterm.org/config/lua/config/notification_handling.html)；nushell [externs](https://www.nushell.sh/book/externs.html)、[plugins](https://www.nushell.sh/book/plugins.html)。第三方佐证仅 OSC 9999 现状：[Caudra notifications](https://caudra.ai/docs/notifications/)、[teru](https://teru.sh/blog/claude-code-terminal)。
 ### 21. 发布版本与资产命名的跨平台统一（2026-11-27 批次，迁移方案，未落地）
 
@@ -416,64 +447,9 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 
 来源（2026-11-28 核实）。magpie README.md:79/81/94-101/113 与 `internal/gateway/ir.go`、go.mod；CC Switch `src-tauri/src/app_config.rs`、`live/project/claude.rs`、`mode/operation.rs`、`live/engine.rs`、`proxy/server.rs`、`README.md:254`；ACP 官网 overview；heartflow `crates/provider/src/config.rs:24-29`、`crates/provider/src/load.rs:636-703`、`crates/cli/src/config.rs:287-343`、`crates/runtime/src/conversation.rs:68`。本地浅克隆在 `/tmp/hf-research/{magpie,cc-switch}`，不入库。
 
-### 23. GPUI GUI 封装 hf 工具的取舍（2026-11-28 批次，网络调研定案，未落地）
+### 23. GPUI GUI 封装 hf 工具的取舍
 
-用户命题：未来项目要不要让 heartflow 配合一个 GPUI 封装的 GUI，作为使用 hf 工具的界面。需给出合理设计取舍。
-
-总判决：可以做，但必须是独立项目，不是 heartflow .workspace 里的一个 crate。接缝走 §20 已定的 ACP 客户端协议（条件未成熟时先用 `--jsonl`），GUI 通过子进程驱动 `hf`，不链接 heartflow 内部 crate、不共享内部类型。前置条件是 §20 P1 ACP v1 适配落地；在此之前只做原型验证，不进本仓路线执行面。
-
-为什么是独立项目。
-
-1. 依赖方向。heartflow 的分层是 api → provider → runtime → cli，cli 只做装配与交互。把 GPUI 引入 workspace 会让核心 crate 背上 GPU 渲染管线、平台后端（Metal / Vulkan / DirectX / WebAssembly）与窗口系统依赖，破坏"runtime 不感知传输与界面"的边界。
-2. 版本节奏。crates.io 的 gpui 是 0.2.2（2024 edition，Apache-2.0，约一年前发布），官网明确写着 "for the near future, GPUI is tied to Zed"，贡献需在 Zed 仓库进行并与之同步。Zed 工作区内部的 `crates/gpui` 与发布版可能已分叉。把这套节奏绑进 hf 的发布链，会让一个 CLI 工具的 MSRV 与构建时间被 GUI 框架牵动。
-3. 既有形态。heartflow 已有 ratatui TUI，渲染、输入视口、键位与主题都在 cli crate 内。再叠一套 GPU 渲染等于维护两套界面语义，且两者的焦点、滚动、IME 行为不一致。
-4. 可替换性。独立 GUI 走 ACP 后，Zed、JetBrains、T3 Code、Orca 等任何 ACP 客户端都能驱动同一个 hf。为一个 GUI 定制接口会丢掉这个收益。
-
-架构设计（候选，未实施）。
-
-    GUI 进程（独立仓）  --ACP stdio-->  hf 子进程（hf acp）
-                       --ACP session/update-->  文本、思考、工具卡、plan、权限请求
-                       --session/request_permission-->  GUI 审批弹窗
-                       --MCP server 列表注入-->  hf 既有 MCP 客户端
-
-- GUI 只负责呈现与审批，不实现 agent 循环、工具执行、权限策略与会话持久化。这些都留在 hf。
-- 权限模型沿用 ACP 的 `session/request_permission`：gated 工具（bash/write/edit/apply_patch）发请求给 GUI 裁决，REPL 弹窗不复用，也不默认 full。这条与 §20 的映射一致。
-- 会话管理用 ACP 的 `session/new` 与 `session/load`，底层接 heartflow 既有的 JSON 快照与 `<id>.jsonl` 追加段，不另造会话格式。
-- 配置与密钥不进 GUI。provider 选择、模型切换、环境变量仍由 hf 的 config.toml 与目录负责；GUI 如需展示，走 ACP 的 config options（v2）或只读查询，不直接读写 hf 配置文件。
-- 工具面沿用 MCP。heartflow 已是 MCP 客户端；GUI 若要提供宿主侧工具（例如读取未保存的编辑缓冲），按 ACP 的 fs/terminal 回调或 subprocess MCP server 暴露，不扩 heartflow 原生工具集。
-
-采纳（可以做的部分）。
-
-1. 原型验证。在 §20 P1 完成后，写一个最小 ACP 客户端（新建会话、发提示、收流式文本、批准一次写操作），证明 hf 能被 GUI 驱动。这一步不需要 GPUI，用任意 ACP 客户端即可。
-2. 独立仓库的 GUI 外壳。若原型成立，另起仓库做 GPUI 应用，依赖 `gpui` 与 ACP 客户端 SDK，运行时 spawn `hf acp`。仓库内只放界面代码与集成测试。
-3. 复用 design 资产。本机 `gitmine/heartflow-ui-optimization.design` 存有配色与版式（`colors_and_type.css`、pages/、validation-report.json），可作为 GUI 视觉基线，避免重新设计。
-
-不采纳（明确不做）。
-
-1. 不把 GPUI 加进 heartflow 的 Cargo workspace 或任何 crate 的依赖。
-2. 不让 GUI 链接 `runtime`、`cli` 的 Rust 类型。跨进程只走 ACP JSON-RPC 与 JSONL。
-3. 不做内嵌式 GUI（同一进程里跑 agent 循环与渲染）。ACP 的模型是 agent 作为子进程，编辑器是能力宿主；跟随这个模型可保留崩溃隔离与权限边界。
-4. 不在本仓实现 GUI 专用的工具集或会话格式。
-5. 不复制 Zed 的 UI 组件代码。Zed 的 `crates/ui` 依赖其整套 workspace，不可直接搬用。
-
-前置条件与风险。
-
-- 前置：§20 P1 ACP v1 适配落地并通过官方 Test Compatibility Kit。未落地时 GUI 只能靠屏幕抓取或私有协议，两者都不稳定。
-- 风险一：gpui 版本号与 API 漂移。缓解 = GUI 独立仓、依赖锁定、与 hf 发布解耦。
-- 风险二：ACP v2 Preview 的能力（`usage_update`、subagent child sessions、`session/resume` 回放、elicitation）尚未稳定。GUI 首版只依赖 v1 基线方法，v2 等转稳定后再评估。
-- 风险三：本机 `gitmine` 目录下未见 ferrous 仓库或其他 GPUI 骨架可复用。GUI 需从零起，或由用户确认既有 ferrous 的位置后再决定复用。这条是事实记录，不是假设。
-- 风险四：Windows 平台的字体、IME 与 GPU 后端。heartflow 主要用户在 Windows；GPUI 的 Windows 后端成熟度需在原型阶段实测，不能只按 macOS 体验推断。
-
-验收条件（若启动 GUI 项目）。
-
-- ACP 兼容：GUI 通过 ACP 新建会话、流式显示文本与工具卡、批准与拒绝写操作、cancel、重载会话全部通过。
-- 进程隔离：GUI 崩溃不影响 hf 会话；hf 退出后 GUI 显示明确状态而不是挂起。
-- 配置边界：GUI 不直接写 `~/.heartflow/` 下任何文件；密钥不出现在 GUI 日志或进程参数里。
-- 平台：Windows 与 macOS 各跑一次完整回合，含中文输入与 CJK 宽度验证。
-
-回退与迁移。GUI 是独立项目，回退不影响 heartflow。若 ACP 适配失败，可临时用 `hf prompt --jsonl` 做只读展示型 GUI，但不得绕过权限请求直接执行工具。无数据迁移。
-
-来源（2026-11-28 核实）。crates.io gpui 0.2.2 页面（发布日期、2024 edition、Apache-2.0、仓库链接）；gpui.rs 官网（"GPUI is tied to Zed" 声明、平台文档入口）；ACP 官网 protocol/v1/overview（基线方法、可选方法、`session/update` 覆盖内容、绝对路径与 1-based 行号约束）；§20 归档节的既有判决；heartflow 分层边界见根 AGENTS.md。本机 `gitmine` 目录枚举未发现 ferrous 仓库。
+已于 2026-11-30 移入 [roadmap-deferred.md](../src/roadmap-deferred.md)（用户裁决：现在不做）。原文逐字搬运到那边作判据；§22 的「不做 GUI 桌面壳」引用照旧成立。
 
 ### 24. 长回答静默截断：finish_reason / stop_reason 可见性（2026-11-28 会话事故定案，未落地）
 
@@ -497,6 +473,17 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 
 **回退**：适配层映射是新增分支，回退只需移除 `Truncated` 发送；不影响已有文本保留与 MessageStop。
 
+
+**P1 落地（2026-11-30，未提交）**
+
+四条路径全部接通，映射函数与文案单一来源（`crates/provider/src/adapter.rs`）：
+
+- 映射：`openai_truncation`（`length` → max_tokens、`content_filter` → content_filter，`stop`/`tool_calls`/未知原因一律放行）与 `anthropic_truncation`（仅 `max_tokens`，`end_turn`/`stop_sequence`/`tool_use` 正常结束）。未识别的原因不猜测、不上报。
+- 发射点：Anthropic 流在 `MessageStop` 臂内先发通知（stop_reason 取自 `message_delta`，最后一个非空胜出）；OpenAI 流在 `saw_content` 关闭前；两条非流回退路径（`emit_response` / `emit_chat_response`）在 Usage 后 MessageStop 前。通知恰一次、严格先于 `MessageStop`，已流文本不丢弃——事件序由 mpsc 直驱测试断言而非假定。无内容即截断的场景维持既有「回落非流重试」语义，与 Responses 方言的 Transport 处理一致，本批不改重试行为。
+- 文案（`truncation_reason`，两方言两模式共用一份）：命名触发者、给出配置值（请求里拿得到 `max_tokens` 时给数字，拿不到如实说 provider default）、两条出路（调高 `[provider] max_tokens` 或发「继续」）。content_filter 单独措辞，不冒充 token 上限。
+- `max_tokens` 穿透：两个 emit 函数签名加参，调用点只有各自流式回落一处，无第三方调用方。
+
+测试（provider 70 全绿，新增 5 个）：两条非流路径经 mpsc 直驱端到端断言事件序 `TextDelta* → Usage → Truncated → MessageStop`、通知恰一次且文案含 4096/config.toml/继续；`end_turn`/`stop`/`tool_calls`/未知原因回归零通知；content_filter 措辞独立；无配置值时如实说 provider default。**流式路径的事件序覆盖仍须真服务器夹具**（AGENTS.md 流式铁律）：SSE 流构造器持私有 reqwest Response，内存不可构造；本批覆盖到决策函数与发射点可审计，真机冒烟沿用既有 cassette 纪律。P2（usage 显示 out N/上限）与 P3（预算评估）未动。
 **来源**：本仓 `doc/会话.md` 事故记录；`crates/provider` / `crates/api` 上述行号；Responses 方言既有实现（`adapter.rs:1040-1055`）作为同构范本。
 
 ### 25. 系统提示词 v2：信任边界、完成判据与注意力预算（2026-11-28 复盘 + 网络调研，未落地）
@@ -580,6 +567,18 @@ P2（用户可见摘要 + 压缩质量）
 
 **来源（2026-11-28 核实）**：本仓上述行号与 `docs/history/系统提示词编写原则研究.md`；Anthropic《Effective context engineering for AI agents》（compaction、structured note-taking、sub-agent 三类上下文策略，https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents）；Anthropic《The components of agent memory》（transcript/log + 离线巩固/reflection，https://www.anthropic.com/research/components-of-agent-memory）；Claude Code session management（fresh context / subagent 隔离，https://claude.com/blog/using-claude-code-session-management-and-1m-context）；本仓 plan 模式的 `build_task_seeds` / `task_memory_note` 既有实现（`plan.rs:186-204`）。
 
+
+**P1 落地（2026-11-30，未提交）**
+
+P0 已于 `dad8298` 落地（当前请求保护、任务归请求、mission 让位、§27 manifest 观测）。本次落地 P1 的三项：
+
+1. **Session 项目元数据（P1.4）**：`Session` 增 `cwd` / `provider_model` / `tasks` 三个 serde default 字段（缺省与 `None` 都跳过序列化，旧快照字节不变；`from_json` 对损坏的 tasks 块降级为 None 不阻断加载）。保存路径在 `redact_for_save` 后统一盖章：cwd 刷新为当前目录、provider_model 取运行时构建的身份（协议 + 脱敏凭据来源 + 模型，沿用 `/model` 的「只报来源不报值」契约）。恢复时目录不一致：交互式打印横幅让用户选「回原项目（进程切回原目录后重建运行时，规则/git/工具随原项目；裸回车默认此项）」或「当前目录（下个保存刷新记录）」；`--run` 一次性执行改 stderr 响亮警告——两条路径都杜绝静默混用。决策逻辑抽成纯函数 `resume_cwd_decision` 可测。
+2. **任务账本落盘（P1.5）**：`TodoLedger` 增 `export_state` / `restore_state` / `render`；共享账本移入 `SessionState`（与 web_access 同一共享模式），保存时盖章进快照、运行时构建时回填（幂等，覆盖 /restart 与配置热重建）。投影是逐条携带自己的请求分区号（`TaskEntry.request_id`）——暂停的旧请求条目与当前请求条目并存，单一账本级分区号会错标归属；分区计数器从 r0 起名（此前首写条目挂在空串分区上），恢复后计数器停在恢复分区号上、下次 begin_request 顺延。压缩存活不走快照：任务投影作为 `Task ledger` 段每回合经 `set_turn_context` 重建注入，压缩折叠掉清单原文也带不走它。损坏投影降级为不加载。
+3. **项目上下文刷新（P1.6）**：`runtime::workspace_context_inventory` 用与提示词构建完全相同的发现逻辑（祖先链 AGENTS、两层 rules/skills、两层 MEMORY、git status）对每项内容取 hash；两宿主在回合边界经共享的 `build_turn_context` 比对，首回合静默建基线，其后每次漂移注入一条短节点名变化项（上限 6 个 + 溢出计数），并刷新基线（同一次漂移只提示一次）。哈希对 trim 后内容取值，行尾换行/行尾符差异不算漂移。
+
+设计取舍与裁剪：设计稿 P1.4 列的 `project_root` 与「最后活跃 mission」字段未落——本仓项目上下文全部由 cwd 派生，独立 project_root 无信息量；mission 元数据无行为，留待 P2 有消费者时再加。设计稿说的「Session 或 sidecar 存 TaskState」选了 Session 字段（与快照同原子性、恢复路径单一）。REPL 与 TUI 的回合投影合并进单一 `build_turn_context`（`cli/turn.rs`），顺带消除了两宿主自 dad8298 起并存的重复拼接逻辑。任务分区号的「r0 起名」与「逐条分区」是对实现期的两处真实不一致（空串分区、跨分区条目被单号错标）的修正，由回环测试抓出。
+
+离线验证：runtime 315、tools 108、CLI 343 测试通过（新增 session 元数据回环与旧快照兼容、账本导出/恢复回环与分区顺延、resume 决策表、turn context 组装与漂移节流共 7 个用例）；fmt / clippy(-D warnings) / panic 预算（debt=0 justified=7）全绿。真机冒烟项（REPL 双目录 resume 提示、TUI 任务面板恢复、真实漂移提示）待用户陪测——本批无法在 agent 无 TTY 环境验证交互路径。
 ### 27. 分级上下文注入、去重与主动提醒：Agent 能力 vs 系统支撑能力（2026-11-28 调研定案，未落地）
 
 **现状（源码实证）**：heartflow 的上下文注入是“全量、每回合、无账本”的平面结构，规模一上来就同时踩 context rot、重复注入和提示词越权三个坑。
@@ -714,3 +713,21 @@ P2 是质量与扩展。正文 SimHash 近重，跨 host 合并转载；现成 `
 同一 URL 的 utm_*、fbclid/gclid、锚点、尾斜杠、index 文件、locale 前缀、host 大小写变体只出现一次；path 与 query 大小写不被合并，http 与 https 不合并。多引擎下跨引擎共识结果排在单引擎高排名结果之前；RRF 离线断言覆盖无效 URL 不占 rank、命中引擎集合、更长摘要优先与平局稳定排序；失败引擎进入冷却且成功可重置。站点适配器命中的请求不经过 HTML 解析，进上下文字节下降有前后对比。每主机并发不超过 1、间隔不低于 120ms，429 退避次数与耗时可观测，Retry-After 被遵守且有 30s 上限。缓存命中带标记，空结果不缓存。`web_search` 与 `web_fetch` 走同一代理决策且 direct 模式不读环境代理。403/429 不静默 fallback。
 
 **来源（2026-11-29 核实）**：本仓 `crates/tools/src/web.rs` 上述行号、`docs/src/roadmap-deferred.md:11-38` §2、`docs/src/roadmap.md` 国内 provider 面条目；Hermes Web Tools 架构（https://github.com/cclank/Hermes-Wiki/blob/master/concepts/web-tools-architecture.md）；Hermes Agent Web Search 文档（https://www.firecrawl.dev/blog/hermes-web-search）；SearXNG ResultContainer 源码解读（https://deepwiki.com/searxng/searxng/3.3-bing-search-engine-family）；DSH Search Enhance workflow（https://github.com/umineko987/dsh-search-enhance/raw/refs/heads/main/guides/search-workflow.md）；三级去重与 canonical 判据（https://cubxxw.com/zh/ai-agent/posts/ai-auto-news-pipeline-limits、http://quidproquo.cc/posts/ai/2026-08-22-search-results-reliable-citations）；RRF 与 SimHash 参数（https://lobehub.com/es/mcp/nuoyax-web-search-mcp）；每主机限速与 TTL 缓存（同上）；spider-rs 配置模型与许可证（https://github.com/spider-rs/spider，MIT）；零认证公开端点清单（https://blog.gitcode.com/066f403a06710ac8b84b3cf48ec450f1.html、https://hermes-agent.nousresearch.com/docs/zh-Hans/user-guide/skills/bundled/research/research-arxiv）；Rust 抓取选型与 HTTP 优先原则（https://proxidize.com/blog/web-scraping-with-rust/、https://www.capsolver.com/zh/blog/web%20scraping/rust-web-scraping）；Rust 生态源码实证：spider 2.54.2（MIT，https://github.com/spider-rs/spider）、scraper 0.29.0（ISC，https://github.com/rust-scraper/scraper）、feed-rs 3.1.0（MIT，https://github.com/feed-rs/feed-rs）、reqwest-middleware / reqwest-retry 0.9.1（MIT OR Apache-2.0，https://github.com/TrueLayer/reqwest-middleware）、http-cache-reqwest 1.0.0-alpha.11、governor 0.10.4、metasearch-rust / `metadata-search-engine-rs` 0.4.0（MIT，https://github.com/MikeLuu99/metasearch-rust）、a3s-search 3.4.0（MIT，https://crates.io/crates/a3s-search）、`simhash` crate（https://docs.rs/simhash/latest/simhash/）。以上均于 2026-11-29 浅克隆到 `D:/Users/JliuPureey/Downloads/gitmine/_rust-web-research/` 逐文件核对，副本不入库。
+
+**P0 余下部分落地（2026-11-30，未提交）**
+
+代码在 `crates/tools/src/search.rs` 与 `crates/tools/src/search/` 四个子模块，`web.rs` 只留公共类型与入口，`web_search` 的输入 schema 未动。落地内容与验收逐条对应：
+
+- URL 归一去重（`normalize.rs`）：去重键去掉 `utm_*` 前缀与 fbclid、gclid、dclid、msclkid、yclid、mc_cid、mc_eid、igshid、ref、source 十个跟踪参数，去掉 fragment、尾斜杠与 `index.html|htm|php`，按整对排序 query；保留 scheme、path 与 query 大小写，http 与 https 不合并，`www.` 不折叠。locale 前缀以 ISO 639-1 全表（184 码）锚定，`/go`、`/in` 不算语言码，支持 `en-US`、`pt_BR`、`zh-Hans`、`es-419`。DDG 的 `uddg=` 跳转先展开再比较。
+- RRF 融合（`fuse.rs`）：k=60，rank 只对 URL 可解析的结果递增，每条命中带引擎集合与各引擎名次，更长标题与摘要胜出，平局按标题再按 URL 稳定排序。聚合按引擎配置序而不是线程完成序。
+- 每引擎闸门（`health.rs`）：并发 1、间隔不低于 120ms、失败冷却 30s 起逐次翻倍封顶 10min、403/429 为 5min 起、成功清零。冷却中的引擎不发包，在 `failed` 里报剩余时间。
+- 引擎（`engines.rs`）：ddg 与 bing 是默认对，`searxng:<实例地址>` 可选，清单读 `HEARTFLOW_SEARCH_ENGINES`。Bing 是新增的纯字符串解析器，取 `<li class="b_algo">` 内 `<h2>` 锚点的标题与链接；容器 `id="b_results"` 缺失时报「不是结果页」而不是空结果。DDG 的 202 与 `challenge-form` 同样按拦截上报。SearXNG 走 `?q=&categories=general&format=json`，非 JSON 回复点名 `search.formats`。
+- 报告：`provider` 是应答引擎的 `+` 连接，`hits[].engines` 与 `ranks` 是逐条来源，`failed` 是失败或冷却中的引擎及原因（空则省略），`char_budget` 与 `truncated` 是显式字符预算，默认 12000，从排名最低处截断，首条必留。`web_search_with` 与 `WebSearchOptions` 是调用方入口。
+
+三处比参考实现更保守，理由如下。第一，locale 合并：metasearch-rust 把前缀整个抹掉，`/en/docs` 与 `/ja/docs` 会并成一条，那是两份不同语言的文档；本实现只在带前缀与不带前缀之间、或同 locale 不同写法之间合并。第二，同引擎重复出现：metasearch-rust 每次出现都累加，a3s-search 只按最好名次计一次，这里取后者，重复仍占 SERP 位次但不投票。第三，展示 URL：参考实现一律保留首次出现者的原始拼写，本实现取名次最好的一次并去掉跟踪参数与 fragment，路径、locale 与 scheme 不动，因为那是服务器可能严格对待的部分。
+
+两处顺手修正了共享的 `html_to_text`：行内格式标签（strong、b、em 等 25 个）不再插空格，否则 Bing 中文标题里 `<strong>` 会把词切成「正则 表达式」；补了 ensp、emsp、hellip、mdash 等排版实体。两者同样作用于 `web_fetch` 的正文与标题。
+
+真机冒烟（本机，经 Windows 系统代理，`cargo test -p heartflow-tools --lib live_search -- --ignored --nocapture`）：默认 ddg+bing 查 rust programming language 用时 1.75s，前 5 条全是双引擎共识命中，`doc.rust-lang.org/book` 在 ddg 第 4、bing 第 2，并成一条且 URL 取 bing 写法、摘要取更长的 ddg 版本；同一对引擎查中文 1.82s，两引擎结果集不重叠，按名次并列交替排列；只配 bing 1.51s，只配 ddg 1.78s；`searxng:https://searx.be` 报 connection failed、`search.inetol.net` 报未返回 JSON，bing 结果不受影响；只配一个不可用引擎时整体报错并点名原因；`HEARTFLOW_SEARCH_ENGINES=google` 回落默认并在 note 点名。
+
+边界与未验证项。curl 直连本机不通 DDG，但 heartflow 的代理解析读 WinINET 系统代理，所以 ddg 在工具内可用；「完全无代理时只剩 bing」这一场景没有实测到，只有设计上的覆盖。SearXNG 的成功路径没有真实实例可测：本机可达的公共实例都不返回 JSON，请求构造与解析改用回环一次性 HTTP 服务做端到端验证（`searxng_asks_for_general_results_as_json`）。Bing 的 `count` 参数对无 cookie 客户端不生效，每页仍是 10 条，故 `max_results` 超过 10 时主要靠多引擎并集。每主机限速、退避与 Retry-After、robots.txt、磁盘缓存、站点适配器、SimHash 与有界 crawl 均未做，仍是 P1 与 P2；闸门的并发 1 与 120ms 只覆盖搜索引擎，不覆盖 `web_fetch`。未复制任何外部项目代码，ISO 639-1 码表是标准数据。

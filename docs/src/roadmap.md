@@ -6,9 +6,9 @@
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。
 
-> **状态总览（2026-11-27）**：
+> **状态总览（2026-11-30）**：
 > | 工作流 | 状态 | 下一动作 |
 > |---|---|---|
 > | §1 双 Agent 架构（队列 / mission / steer / job / 泳道） | 已落地（核心） | 真机陪测；竞态编辑保护见 §17 |
@@ -18,21 +18,20 @@
 > | C-1 模式系统（spec/loop 档、/web 三态、/effort、键位） | 核心落地 | spec overlay 确认流 + loop 自动续跑已接；KI-007 待修 |
 > | C-2 本地小模型赛道 | 设计定案 | Ollama embeddings 先行实验 |
 > | §12 Provider 身份链 | 设计定案（混线 401 事故已解剖） | 三条判据裁决后实施 |
-> | §13 提示词内参数自举 / §14 TUI 视觉体系 | 设计规格 | 未排期 |
+> | §13 提示词内参数自举 / §14 TUI 视觉体系 | §14 现状复审完成（2026-11-30 文档审计，锚点已刷新，见 designs-pending §14 复审节） | 排期待用户：P-A 开工先裁决 surface 走中性暗阶（.design 资产现成）还是 Kurosawa 同 hue 派生 |
 > | §15 Agent 循环本体借鉴 | 调研定案 | 凭据发现/保险丝/取消传播待排期 |
 > | §16 稳定性止血四相 | 非流式部分已落地；流式路径已补 idle timeout + blocks 落盘 | TUI autopilot S2 真机冒烟（KI-005/006） |
 > | §17 子 agent 竞态编辑保护 | 三层设计定案 | E1 文件锁基建 → E2 接入三写工具 |
 > | §18 会话回溯 / 自动命名 / 调度治理 | 调研定案 | S1 `session_search`/`session_read` 工具壳 |
 > | §19 压缩可恢复性 | P0 压缩前归档已实施 | P2 运行中落盘 → P3 摘要指针 |
-> | §20 ACP / 终端状态协议 / 结构化输出 | 调研定案 | P1 ACP v1 适配 → P2 JSONL |
+> | §20 ACP / 终端状态协议 / 结构化输出 | P1+P2 落地 | `hf acp`（ACP v1，客户端裁决权限 + acp 权限模式）与 `hf prompt --jsonl` 已落地（2026-11-30，见 designs-pending §20 末）；P3 OSC 7501 → P4 `--json` 补齐 → P5 观察项 |
 > | §21 发布资产命名统一 | 迁移方案 | V0 冻结，V1 双写待排期 |
-> | §22 外部 agent 桥梁与接口统一 | 调研定案 | 三条既有接缝对接；不内嵌网关与配置切换器 |
-> | §23 GPUI GUI 封装 hf | 调研定案 | 前置 §20 P1；GUI 独立仓走 ACP 客户端 |
-> | §24 长回答静默截断 | 事故定案 | P1 provider 映射 `finish_reason`/`stop_reason` → Truncated |
+> | §22 外部 agent 桥梁与接口统一 | 事件接缝已通 | 配置/传输两条接缝零代码；事件接缝（ACP+JSONL）随 §20 P1+P2 落地（2026-11-30），magpie/Orca/T3 的被驱动面全通 |
+> | §24 长回答静默截断 | P1 落地 | 四条路径（OpenAI/Anthropic × 流式/非流）映射 finish_reason/stop_reason → Truncated，通知在 MessageStop 前仅发一次、文案可行动（2026-11-30）；P2 usage 显示 out N/上限 → P3 预算评估 |
 > | §25 系统提示词 v2 | 复盘+调研定案 | P1 信任边界/完成判据/去冗余；P2 八场景回放验证 |
-> | §26 记忆 / 会话 / 项目上下文 | 根因定案（用户反馈） | P0 当前请求保护 + 任务归请求 + mission 让位；P1 持久任务账本 / 会话 cwd；P2 摘要开关与复用 |
+> | §26 记忆 / 会话 / 项目上下文 | P0+P1 落地 | P0 当前请求保护 + 任务归请求 + mission 让位（`dad8298`）；P1 cwd/provider 元数据 + 任务账本落盘恢复 + 项目上下文刷新（2026-11-30，见 `roadmap-designs-pending.md` §26 末）；P2 摘要开关与复用；真机冒烟待陪测 |
 > | §27 分级上下文注入与能力分层 | 调研定案 | P0 manifest + hash 去重（已落地，见 `dad8298`）；P1 T0–T3 分层与按需加载；P2 deferred 工具；P3 主动提醒 |
-> | §28 搜索与网页工具升级 | P0 部分落地 | 代理分叉已修（共享 client + 显式 `.no_proxy()` + 离线回归测试）；P0 余下 URL 归一与多引擎 RRF；P1 capability 注册表 / 限速缓存 / 站点适配器；P2 SimHash 与有界 crawl |
+> | §28 搜索与网页工具升级 | P0 落地 | URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算已落地（2026-11-30，见 `roadmap-designs-pending.md` §28 末）；下一步 P1：capability 注册表 / 退避与 Retry-After / robots 与缓存 / 站点适配器 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |

@@ -235,6 +235,10 @@ pub(crate) async fn dispatch_slash_command(
             plan.spec_path = None;
             LoopControl::Continue
         }
+        _ if trimmed == "/summary" || trimmed.starts_with("/summary ") => {
+            handle_summary_command(trimmed);
+            LoopControl::Continue
+        }
         _ if trimmed == "/bootstrap" || trimmed.starts_with("/bootstrap ") => {
             handle_bootstrap_command(state, trimmed, selection, runtime, mode, catalog).await;
             plan.planning = false;
@@ -628,6 +632,11 @@ pub(crate) const REPL_HELP: &[(&str, &str, Option<&str>)] = &[
     (
         "/effort <LEVEL>",
         "Reasoning depth: none / low / medium / high / max",
+        None,
+    ),
+    (
+        "/summary <MODE>",
+        "Turn summary: off / brief / detailed",
         None,
     ),
     (
@@ -2141,6 +2150,41 @@ fn handle_effort_command(
             }
         }
         Err(error) => println!("failed to switch effort: {error}"),
+    }
+}
+
+/// `/summary off|brief|detailed` — per-turn summary switch (§26 P2.7). Reads
+/// and writes the merged `[summary] mode` in the user's config.toml, so the
+/// choice survives restart and both hosts (REPL/TUI) see it at the next turn
+/// boundary without a runtime rebuild. `detailed` currently degrades to a
+/// brief deterministic digest; the model polish pass is planned but not yet
+/// implemented, and the command says so rather than promising it.
+fn handle_summary_command(input: &str) {
+    use provider::config::{load_merged_settings, TurnSummaryMode};
+
+    let requested = input
+        .strip_prefix("/summary")
+        .map(str::trim)
+        .unwrap_or_default();
+    let current = load_merged_settings(&cwd_dir(), &home_dir()).summary.mode();
+    if requested.is_empty() {
+        println!("turn summary: {}", current.as_str());
+        println!("switch with: /summary off|brief|detailed");
+        return;
+    }
+    let Some(mode) = TurnSummaryMode::parse(requested) else {
+        println!("unknown summary mode '{requested}'; choose off, brief or detailed.");
+        return;
+    };
+    // Explicit `brief` is written as a key; `None` (removing the key) means the
+    // same default but is not what the user asked for, so always persist some.
+    if let Err(error) = provider::persist_summary_mode(&home_dir(), Some(mode)) {
+        println!("(could not persist summary mode: {error})");
+        return;
+    }
+    println!("turn summary -> {}", mode.as_str());
+    if mode == TurnSummaryMode::Detailed {
+        println!("  note: detailed currently uses the brief deterministic digest; model polish is not yet available.");
     }
 }
 

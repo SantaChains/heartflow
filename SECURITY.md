@@ -23,7 +23,7 @@
 
 heartflow 是会执行 shell 命令、持有模型 API 密钥、主动发起网络请求的终端 AI agent。以下属于重点关注面：
 
-- `web_fetch` / `web_search` 的 SSRF 防护绕过（内网、回环、云元数据地址的可达性）
+- `web_fetch` / `web_search` 的 SSRF 防护绕过（内网、回环、云元数据地址的可达性）。内置搜索引擎端点与 `web_fetch` 同走公网地址校验；`HEARTFLOW_SEARCH_ENGINES` 里的 `searxng:<实例地址>` 是运维显式配置的目标，按配置直连（局域网实例因此可用），模型能影响的只有经 URL 编码的查询参数，改不了目标主机
 - bash 与文件工具的权限模型逃逸（read-only / workspace-write 门禁的绕过）
 - 密钥、会话内容在日志、错误信息、历史库中的意外泄漏
 - MCP 握手与远程服务器的信任边界问题

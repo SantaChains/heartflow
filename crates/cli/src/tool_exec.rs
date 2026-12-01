@@ -82,9 +82,12 @@ impl NativeToolExecutor {
     pub(crate) fn new(
         questioner: Option<Arc<dyn UserQuestioner>>,
         web_access_arc: Arc<AtomicU8>,
+        todo: Arc<TodoLedger>,
     ) -> Self {
         Self {
-            todo: Arc::new(TodoLedger::new()),
+            // §26 P1: the ledger lives in `SessionState`, so the save path can
+            // stamp its projection into snapshots and a resume can restore it.
+            todo,
             web_access: web_access_arc,
             questioner,
         }
@@ -267,9 +270,10 @@ impl AgentToolExecutor {
         mcp: Arc<McpToolset>,
         questioner: Option<Arc<dyn UserQuestioner>>,
         web_access_arc: Arc<AtomicU8>,
+        todo: Arc<TodoLedger>,
     ) -> Self {
         Self {
-            native: NativeToolExecutor::new(questioner, web_access_arc),
+            native: NativeToolExecutor::new(questioner, web_access_arc, todo),
             mcp,
         }
     }

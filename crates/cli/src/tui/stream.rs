@@ -42,6 +42,9 @@ where
     /// blocked while a turn is live, so this equals the active index; carrying
     /// it explicitly lets the settle phase route without relying on that.
     section: usize,
+    /// The request that opened this turn (§26 P2.7): carried to the settle
+    /// phase because `input` is consumed by the turn future.
+    request: String,
 }
 
 /// Drive the live turn to completion, borrowing it *in place*: a race lost to
@@ -320,28 +323,19 @@ where
                 let steer = SteerMailbox::default();
                 let mut runtime = runtime;
                 runtime.set_steer_mailbox(steer.clone());
-                // D1.3 mission reminder: same per-turn projection the REPL
-                // injects — the on-disk ledger rendered as one system-prompt
-                // section, rebuilt fresh at every turn boundary. The ledger
-                // also arms the D1.2 mid-turn token guard with the single
-                // active mission's remaining budget.
+                // D1.3 + §26 P1: the same per-turn projection the REPL injects
+                // (mission reminder, mode contract, task ledger, workspace
+                // drift), rebuilt fresh at every turn boundary by the shared
+                // builder so the two surfaces cannot drift. The mission ledger
+                // also arms the D1.2 mid-turn token guard.
                 let missions_root = crate::storage::sessions_dir().join("missions");
                 let missions = MissionLedger::load(&missions_root).list();
-                let mission_section = turn_reminder_with_input(&missions, has_user_input);
                 runtime.set_turn_token_budget(turn_token_budget(&missions));
-                let mode_section = crate::mode_prompt_segment(
-                    &crate::storage::lock_state(&states[shell.active_index()]).mode,
+                let merged = crate::turn::build_turn_context(
+                    &states[shell.active_index()],
+                    &missions,
+                    has_user_input,
                 );
-                let merged = match (mission_section, mode_section) {
-                    (Some(mission), Some(segment)) => Some(format!(
-                        "{mission}
-
-{segment}"
-                    )),
-                    (Some(mission), None) => Some(mission),
-                    (None, Some(segment)) => Some(segment.to_string()),
-                    (None, None) => None,
-                };
                 runtime.set_turn_context(merged);
                 let tx = channels.msg_tx.clone();
                 let mut notify = move |event: &AgentEvent| {
@@ -350,6 +344,9 @@ where
                         event: event.clone(),
                     });
                 };
+                // §26 P2: keep the request text for the brief digest built at
+                // settle; `input` moves into the turn future below.
+                let summary_request = input.clone();
                 let blocks = expand_attachments(&input);
                 // The loop keeps its own token clone so the input phase can
                 // cancel without borrowing the turn future.
@@ -374,6 +371,7 @@ where
                 turn = Some(LiveTurn {
                     future: Box::pin(future),
                     section: active,
+                    request: summary_request,
                 });
                 turn_cancel = Some(cancel);
                 turn_steer = Some(steer);
@@ -400,9 +398,10 @@ where
                 turn_cancel = None;
                 turn_steer = None;
                 let section = live.section;
-                // The finished future drops here; its output is already in
-                // `outcome`.
-                drop(live);
+                let settled_request = live.request;
+                // The finished future's output is already in `outcome`; dropping
+                // the pin here releases its captured runtime/prompter handles.
+                drop(live.future);
                 let Some(TurnResult {
                     mut runtime,
                     prompter: finished_prompter,
@@ -419,6 +418,10 @@ where
                 prompter = Some(finished_prompter);
                 let mut mission_attention: Option<String> = None;
                 let mut timing_note = String::new();
+                // §26 P2.7: same brief digest as the REPL host, shared via the
+                // helper so the two surfaces cannot drift. Built before the
+                // outcome match consumes the summary.
+                let turn_summary_for_record = turn_outcome.as_ref().ok().cloned();
                 let (ok, err_note, turn_error_kind) = match turn_outcome {
                     // The summary's contents (iteration count, tool results)
                     // are already folded into the session and the transcript;
@@ -452,6 +455,38 @@ where
                         (false, Some(error.to_string()), Some(error.kind()))
                     }
                 };
+                // §26 P2.7: print the brief digest into this section's stream
+                // and stamp it into state before the snapshot save. The TUI
+                // paints stdout lines differently, so render the section line
+                // here rather than through the REPL helper's `println!`.
+                let summary_mode = provider::config::load_merged_settings(
+                    &crate::slash::cwd_dir(),
+                    &crate::storage::home_dir(),
+                )
+                .summary
+                .mode();
+                if summary_mode != provider::TurnSummaryMode::Off {
+                    if let Some(turn_summary) = &turn_summary_for_record {
+                        let tasks = crate::storage::lock_state(&states[section])
+                            .todo
+                            .export_state()
+                            .unwrap_or_default();
+                        let record = runtime::build_brief_record(
+                            &settled_request,
+                            turn_summary,
+                            &tasks,
+                            runtime::epoch_ms(),
+                        );
+                        let app = shell.section_index_mut(section);
+                        for line in runtime::render_brief(&record).lines() {
+                            app.push_line(muted_line(line.to_string()));
+                        }
+                        runtime::push_record(
+                            &mut crate::storage::lock_state(&states[section]).turn_summaries,
+                            record,
+                        );
+                    }
+                }
                 // With the runtime back in hand, persist the turn — success or
                 // failure, the transcript on disk stays the source of truth.
                 // Archive any compaction's dropped region first: the snapshot

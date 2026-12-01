@@ -13,7 +13,7 @@ use provider::StatusConfig;
 use runtime::{
     auto_record_turn_attributed, continue_nudge_mission_id, truncate_chars,
     turn_reminder_with_input, turn_token_budget, AgentEvent, ContentBlock, ConversationMessage,
-    ErrorKind, MessageRole, MissionLedger, PermissionPrompter, TokenUsage,
+    ErrorKind, MessageRole, Mission, MissionLedger, PermissionPrompter, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -476,6 +476,116 @@ pub(crate) fn fmt_duration(ms: u64) -> String {
     format!("{hours}h{:02}m", minutes % 60)
 }
 
+/// Assemble the per-turn context both hosts inject (§26 P1): mission reminder,
+/// mode contract, the todo ledger's projection, and a workspace-drift note.
+/// Everything here is a per-turn projection — set, never persisted — so the
+/// task block survives compaction by being rebuilt every turn rather than
+/// living in the transcript.
+pub(crate) fn build_turn_context(
+    state: &SessionShared,
+    missions: &[Mission],
+    has_user_input: bool,
+) -> Option<String> {
+    let mission_section = turn_reminder_with_input(missions, has_user_input);
+    // C-1 mode segment: the session's permission mode carries its own contract
+    // (plan token-frugal / spec research-first / loop autonomous drive).
+    let mode_section = mode_prompt_segment(&crate::storage::lock_state(state).mode);
+    let task_section = task_ledger_section(state);
+    let drift_section = workspace_drift_note(state);
+    let recent_section = recent_work_section(state);
+    let sections: Vec<String> = [
+        mission_section,
+        mode_section.map(str::to_string),
+        task_section,
+        recent_section,
+        drift_section,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// The todo ledger's projection (§26 P1.5): carried into every turn's context
+/// so the model sees its task list even after compaction folded the transcript
+/// where the list was written. `None` when nothing has been written.
+fn task_ledger_section(state: &SessionShared) -> Option<String> {
+    crate::storage::lock_state(state)
+        .todo
+        .render()
+        .map(|rendered| {
+            format!(
+                "Task ledger (runtime projection, survives compaction; update via todo_write):\n{rendered}"
+            )
+        })
+}
+
+/// Build, print, and queue one brief turn digest (§26 P2.7). Shared by the
+/// REPL and TUI hosts so the two surfaces cannot drift. `None` when the mode
+/// is `off` or the turn produced no summary (a failure before any response).
+pub(crate) fn emit_turn_summary(
+    state: &SessionShared,
+    request: &str,
+    turn_summary: Option<&runtime::TurnSummary>,
+) {
+    let mode = provider::config::load_merged_settings(
+        &crate::slash::cwd_dir(),
+        &crate::storage::home_dir(),
+    )
+    .summary
+    .mode();
+    if mode == provider::TurnSummaryMode::Off {
+        return;
+    }
+    let Some(turn_summary) = turn_summary else {
+        return;
+    };
+    let tasks = crate::storage::lock_state(state)
+        .todo
+        .export_state()
+        .unwrap_or_default();
+    let record = runtime::build_brief_record(request, turn_summary, &tasks, runtime::epoch_ms());
+    println!("{}", runtime::render_brief(&record));
+    runtime::push_record(
+        &mut crate::storage::lock_state(state).turn_summaries,
+        record,
+    );
+}
+
+/// Recent-work section (§26 P2.8): a restored session's summaries are injected
+/// once into the first turn context, then the pending flag clears. Live turns
+/// and `/effort` rebuilds never re-inject — the transcript already holds those
+/// facts, so repeating them would only burn tokens.
+fn recent_work_section(state: &SessionShared) -> Option<String> {
+    let mut guard = crate::storage::lock_state(state);
+    if !guard.turn_summaries_inject_pending {
+        return None;
+    }
+    guard.turn_summaries_inject_pending = false;
+    runtime::recent_section(&guard.turn_summaries)
+}
+
+/// Compare the workspace-context inventory against the last turn's baseline
+/// (§26 P1.6). The session's first turn establishes the baseline silently; a
+/// later turn whose AGENTS/rules/memory/git drifted gets one short note naming
+/// what changed, so a startup snapshot is never mistaken for live truth.
+fn workspace_drift_note(state: &SessionShared) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let inventory = runtime::workspace_context_inventory(&cwd, crate::storage::home_dir()).ok()?;
+    let mut guard = crate::storage::lock_state(state);
+    let note = guard.context_inventory.as_ref().and_then(|baseline| {
+        runtime::inventory_changes(baseline, &inventory).map(|changes| {
+            format!(
+                "Workspace context changed since the last turn ({changes}). Anything \
+                     read at session start (AGENTS, rules, memory, git status) may be \
+                     stale; re-read what the current task depends on."
+            )
+        })
+    });
+    guard.context_inventory = Some(inventory);
+    note
+}
+
 /// Run one interactive turn: stream events to the terminal, abort on Ctrl+C,
 /// and auto-save the session afterwards.
 ///
@@ -513,20 +623,10 @@ pub(crate) async fn run_turn_interactive(
     // background context for this turn.
     let nudge_mission_id = continue_nudge_mission_id(input_text);
     let has_user_input = !input_text.trim().is_empty() && nudge_mission_id.is_none();
-    let mission_section = turn_reminder_with_input(&missions, has_user_input);
-    // C-1 mode segment: the session's permission mode carries its own contract
-    // (plan token-frugal / spec research-first / loop autonomous drive).
-    let mode_section = mode_prompt_segment(&crate::storage::lock_state(state).mode);
-    let merged = match (mission_section, mode_section) {
-        (Some(mission), Some(segment)) => Some(format!(
-            "{mission}
-
-{segment}"
-        )),
-        (Some(mission), None) => Some(mission),
-        (None, Some(segment)) => Some(segment.to_string()),
-        (None, None) => None,
-    };
+    // §26 P1: the per-turn projection (mission reminder, mode contract, task
+    // ledger, workspace drift) is assembled in one place and shared with the
+    // TUI host, so the two surfaces cannot drift.
+    let merged = build_turn_context(state, &missions, has_user_input);
     runtime.set_turn_context(merged);
     // D1.2 mid-turn half: arm the token guard with the single active
     // mission's remaining budget (uncapped when there is none).
@@ -558,6 +658,9 @@ pub(crate) async fn run_turn_interactive(
         }
     }
 
+    // §26 P2: keep a snapshot of the turn's tool facts for the brief digest
+    // built after the outcome is decided (the match below consumes `result`).
+    let turn_summary_for_record = result.as_ref().ok().cloned();
     let outcome = match result {
         Ok(summary) => {
             // `runtime_ms` already includes this turn (the runtime wrapper adds
@@ -660,6 +763,11 @@ pub(crate) async fn run_turn_interactive(
         }
     };
 
+    // §26 P2.7: a brief, deterministic digest of this turn, printed before
+    // the save so it is visible and inspectable. `off` skips; `detailed`
+    // currently uses the brief projection (model polish is a later phase).
+    emit_turn_summary(state, input_text, turn_summary_for_record.as_ref());
+
     // Archive before the snapshot: compaction dropped the region in memory and
     // the save below makes the compacted transcript the only copy.
     crate::storage::archive_pending(state, runtime);
@@ -677,7 +785,42 @@ pub(crate) async fn run_turn_interactive(
 
 #[cfg(test)]
 mod tests {
-    use super::{settle_ready, StreamingMarkdown};
+    use super::{build_turn_context, settle_ready, StreamingMarkdown};
+
+    #[test]
+    fn turn_context_carries_the_task_ledger_and_one_drift_note() {
+        let state: crate::storage::SessionShared = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::storage::SessionState::default(),
+        ));
+        // Nothing written and no missions: the first call only establishes the
+        // workspace baseline, silently.
+        assert_eq!(build_turn_context(&state, &[], true), None);
+
+        // The ledger's projection rides every turn once something is written.
+        crate::storage::lock_state(&state)
+            .todo
+            .write(r#"{"todos":[{"content":"fix parser","status":"in_progress"}]}"#)
+            .expect("seed ledger");
+        let context = build_turn_context(&state, &[], true).expect("task section");
+        assert!(context.contains("Task ledger"), "{context}");
+        assert!(context.contains("fix parser"), "{context}");
+
+        // A drifted baseline yields exactly one note naming the label; the
+        // refreshed baseline silences the next turn.
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut baseline = runtime::workspace_context_inventory(&cwd, crate::storage::home_dir())
+            .expect("inventory");
+        if let Some(entry) = baseline.iter_mut().find(|entry| entry.label == "git") {
+            entry.hash ^= 1;
+        }
+        crate::storage::lock_state(&state).context_inventory = Some(baseline);
+        let note = build_turn_context(&state, &[], true).expect("drift note");
+        assert!(note.contains("Workspace context changed"), "{note}");
+        assert!(note.contains("git"), "{note}");
+        let next = build_turn_context(&state, &[], true).expect("task section");
+        assert!(!next.contains("Workspace context changed"), "{next}");
+        assert!(next.contains("Task ledger"), "{next}");
+    }
 
     #[test]
     fn settle_waits_for_a_blank_line_and_includes_it() {

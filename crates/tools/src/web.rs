@@ -9,11 +9,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use proxy as hfproxy;
 use serde::{Deserialize, Serialize};
 
+use crate::search;
+
 /// Maximum response bytes pulled off the wire; bounds memory and tokens.
-const MAX_RESPONSE_BYTES: u64 = 1_048_576; // 1 MiB
+pub(crate) const MAX_RESPONSE_BYTES: u64 = 1_048_576; // 1 MiB
 /// Characters of extracted text handed back to the model.
 const MAX_TEXT_CHARS: usize = 20_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wall-clock ceiling for one search engine request. Shorter than a page
+/// fetch's: engines answer in about a second, and a hung one must not hold
+/// back the fused result.
+const SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const SEARCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A current Chrome/Windows x64 UA: many sites 403 bare or custom agents, so
 /// `web_fetch` impersonates a mainstream browser to get the real page.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
@@ -38,18 +45,32 @@ pub(crate) fn apply_proxy(
     }))
 }
 
-/// Build a blocking client with the shared UA, timeout, redirect policy and
-/// explicit proxy decision. Both web tools go through here so a transport can
-/// never silently opt out of the proxy layer.
-fn blocking_client() -> Result<reqwest::blocking::Client, WebError> {
+/// Every web client starts here: shared UA, redirect policy and the explicit
+/// proxy decision. Callers add only their timeout.
+fn client_builder() -> reqwest::blocking::ClientBuilder {
     apply_proxy(
         reqwest::blocking::Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(5)),
     )
-    .build()
-    .map_err(|error| WebError::Http(error.to_string()))
+}
+
+/// Build a blocking client for `web_fetch`.
+fn blocking_client() -> Result<reqwest::blocking::Client, WebError> {
+    client_builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| WebError::Http(error.to_string()))
+}
+
+/// Build a blocking client for the search engines: the same proxy decision as
+/// `web_fetch` through the same builder, on a tighter clock.
+pub(crate) fn search_client() -> Result<reqwest::blocking::Client, WebError> {
+    client_builder()
+        .timeout(SEARCH_REQUEST_TIMEOUT)
+        .connect_timeout(SEARCH_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|error| WebError::Http(error.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +106,9 @@ pub enum WebError {
     BlockedHost(String),
     #[error("fetch failed: {0}")]
     Http(String),
+    /// Every search engine is unavailable, with each one's reason.
+    #[error("search failed: {0}")]
+    Search(String),
 }
 
 /// Fetch `url` over HTTP(S) and return extracted text. Guards against SSRF by
@@ -519,7 +543,7 @@ fn extract_title(html: &str) -> Option<String> {
 
 /// Strip markup to readable text: drop script/style/head/svg/template blocks,
 /// remove remaining tags, decode common entities, and collapse whitespace.
-fn html_to_text(html: &str) -> String {
+pub(crate) fn html_to_text(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
     let skip = [
@@ -553,11 +577,16 @@ fn html_to_text(html: &str) -> String {
             continue;
         }
         if bytes[i] == b'<' {
+            // A block tag is a word boundary; an inline tag is not. Dropping
+            // `<strong>` from `正则<strong>表达式</strong>` must leave 正则表达式
+            // whole, which only matters for scripts without spaces between words.
+            if !is_inline_tag(&lower[i..]) {
+                out.push(' ');
+            }
             while i < bytes.len() && bytes[i] != b'>' {
                 i += 1;
             }
             i = (i + 1).min(bytes.len());
-            out.push(' ');
             continue;
         }
         // Search the entity window by byte: `;` is ASCII, so its offset is always
@@ -578,8 +607,24 @@ fn html_to_text(html: &str) -> String {
     collapse_whitespace(&out)
 }
 
+/// Tags that format or link text inside a word.
+const INLINE_TAGS: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "em", "font", "i", "kbd", "mark", "nobr", "q",
+    "s", "small", "span", "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
+];
+
+/// Whether the tag starting at `tag` (which begins with `<`) is inline.
+fn is_inline_tag(tag: &str) -> bool {
+    let name = tag
+        .strip_prefix("</")
+        .or_else(|| tag.strip_prefix('<'))
+        .unwrap_or_default();
+    let len = name.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    INLINE_TAGS.contains(&&name[..len])
+}
+
 /// Decode the handful of HTML entities that commonly appear in body text.
-fn decode_entity(name: &str) -> String {
+pub(crate) fn decode_entity(name: &str) -> String {
     match name {
         "amp" => "&".to_string(),
         "lt" => "<".to_string(),
@@ -587,6 +632,15 @@ fn decode_entity(name: &str) -> String {
         "quot" => "\"".to_string(),
         "apos" => "'".to_string(),
         "nbsp" => " ".to_string(),
+        // Typographic spacing and punctuation: search engines lean on these.
+        "ensp" | "emsp" | "thinsp" => " ".to_string(),
+        "hellip" => "…".to_string(),
+        "mdash" => "—".to_string(),
+        "ndash" => "–".to_string(),
+        "lsquo" | "rsquo" => "'".to_string(),
+        "ldquo" | "rdquo" => "\"".to_string(),
+        "middot" => "·".to_string(),
+        "copy" => "©".to_string(),
         other => {
             if let Some(hex) = other
                 .strip_prefix("#x")
@@ -609,7 +663,7 @@ fn decode_entity(name: &str) -> String {
 }
 
 /// Collapse all runs of whitespace (including newlines) into single spaces.
-fn collapse_whitespace(text: &str) -> String {
+pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -669,7 +723,7 @@ fn push_text(out: &mut String, text: &str, collapse: bool) {
 /// after `<`). Byte offsets of the lower-cased copy line up with the original
 /// because only ASCII folding differs, so the value is sliced case-preservingly
 /// (URL paths are case sensitive) and entity-decoded.
-fn attr(tag: &str, key: &str) -> Option<String> {
+pub(crate) fn attr(tag: &str, key: &str) -> Option<String> {
     let lower_tag = tag.to_ascii_lowercase();
     let at = lower_tag.find(key)?;
     let after = &lower_tag[at + key.len()..];
@@ -922,22 +976,35 @@ fn finalize_markdown(src: &str) -> String {
 }
 
 /// One ranked search result: a title, its URL (the actionable handle to pass to
-/// `web_fetch`), and a short snippet.
+/// `web_fetch`), a short snippet, and where it came from.
 #[derive(Debug, Clone, Serialize)]
 pub struct WebSearchHit {
     pub title: String,
     pub url: String,
     pub snippet: String,
+    /// Engines that returned this URL, in the configured engine order.
+    pub engines: Vec<String>,
+    /// 1-based rank within each engine, parallel to `engines`. A URL several
+    /// engines agree on is the safer pick, and these say how strongly.
+    pub ranks: Vec<usize>,
 }
 
-/// Output of [`web_search`]. `provider` names the engine used so the model (and
-/// a future BYOK path) can tell where results came from.
+/// Output of [`web_search`].
 #[derive(Debug, Serialize)]
 pub struct WebSearchReport {
     pub query: String,
-    pub provider: &'static str,
+    /// Engines that answered, joined with `+`: where the results came from.
+    pub provider: String,
     pub hits: Vec<WebSearchHit>,
     pub note: Option<String>,
+    /// Engines that failed or were skipped, each with its reason. A failure is
+    /// reported, never quietly replaced by another engine's results.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed: BTreeMap<String, String>,
+    /// Characters of title + URL + snippet this call was allowed to return.
+    pub char_budget: usize,
+    /// Whether lower-ranked hits were cut to stay within `char_budget`.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -946,76 +1013,54 @@ pub struct WebSearchInput {
     pub max_results: Option<usize>,
 }
 
-/// Default and cap for the number of results returned.
-const SEARCH_DEFAULT_RESULTS: usize = 8;
-const SEARCH_MAX_RESULTS: usize = 25;
+/// Caller-side knobs of a search, as opposed to [`WebSearchInput`], which is
+/// what the model fills in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebSearchOptions {
+    /// Characters of title + URL + snippet the report may contain. Hits are
+    /// kept in rank order until the next one would not fit; the best hit is
+    /// kept regardless.
+    pub char_budget: usize,
+}
 
-/// Keyless web search over one engine (`DuckDuckGo`'s HTML endpoint), returning
-/// ranked `(title, url, snippet)` references rather than page bodies — the
-/// agent then fetches the URL it wants. Deliberately lean: a single engine and a
-/// pure, unit-tested parser, not a multi-engine consensus/rerank stack. Empty
-/// results are reported honestly (never a fabricated answer).
+impl Default for WebSearchOptions {
+    fn default() -> Self {
+        Self {
+            char_budget: search::DEFAULT_CHAR_BUDGET,
+        }
+    }
+}
+
+/// Web search with the default options: the engines named by
+/// `HEARTFLOW_SEARCH_ENGINES` and the default character budget.
 ///
 /// # Errors
-/// Fails when the HTTP client cannot be built, the request to the search
-/// engine cannot be sent or its body read, or the engine returns a non-2xx
-/// status.
+/// Fails when the HTTP client cannot be built or every engine is unavailable
+/// (each one's reason is in the message).
 pub fn web_search(input: &WebSearchInput) -> Result<WebSearchReport, WebError> {
+    web_search_with(input, &WebSearchOptions::default())
+}
+
+/// Web search with explicit options. See [`web_search`] for the behavior.
+///
+/// # Errors
+/// Same conditions as [`web_search`].
+pub fn web_search_with(
+    input: &WebSearchInput,
+    options: &WebSearchOptions,
+) -> Result<WebSearchReport, WebError> {
     let limit = input
         .max_results
-        .unwrap_or(SEARCH_DEFAULT_RESULTS)
-        .clamp(1, SEARCH_MAX_RESULTS);
-    let mut endpoint = reqwest::Url::parse("https://html.duckduckgo.com/html/")
-        .map_err(|e| WebError::InvalidUrl(e.to_string()))?;
-    endpoint.query_pairs_mut().append_pair("q", &input.query);
-    ensure_public(&endpoint)?;
-
-    let client = blocking_client()?;
-    let response = client
-        .get(endpoint)
-        .send()
-        .map_err(|e| WebError::Http(e.to_string()))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(WebError::Http(format!("search engine returned {status}")));
-    }
-    let mut buf = Vec::new();
-    response
-        .take(MAX_RESPONSE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| WebError::Http(e.to_string()))?;
-    if buf.len() as u64 > MAX_RESPONSE_BYTES {
-        buf.truncate(usize::try_from(MAX_RESPONSE_BYTES).unwrap_or(usize::MAX));
-    }
-    let body = String::from_utf8_lossy(&buf).into_owned();
-
-    let mut hits = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for hit in parse_duckduckgo(&body) {
-        if hit.url.is_empty() || hit.title.is_empty() || !seen.insert(hit.url.clone()) {
-            continue;
-        }
-        hits.push(hit);
-        if hits.len() >= limit {
-            break;
-        }
-    }
-    let note = hits.is_empty().then(|| {
-        "no results from the keyless engine; refine the query or web_fetch a known URL".to_string()
-    });
-    Ok(WebSearchReport {
-        query: input.query.clone(),
-        provider: "duckduckgo",
-        hits,
-        note,
-    })
+        .unwrap_or(search::DEFAULT_RESULTS)
+        .clamp(1, search::MAX_RESULTS);
+    search::search(&input.query, limit, options.char_budget)
 }
 
 /// Parse `DuckDuckGo`'s HTML SERP into ranked hits. Each result is an anchor with
 /// `class="result__a"` (the title, behind a `uddg=` redirect) followed by a
 /// `class="result__snippet"` anchor. Pure and offline-testable; the live fetch
-/// only feeds it bytes.
-fn parse_duckduckgo(html: &str) -> Vec<WebSearchHit> {
+/// only feeds it bytes. Fusion fills in `engines` and `ranks`.
+pub(crate) fn parse_duckduckgo(html: &str) -> Vec<WebSearchHit> {
     let lower = html.to_ascii_lowercase();
     let mut hits = Vec::new();
     let mut from = 0usize;
@@ -1048,6 +1093,8 @@ fn parse_duckduckgo(html: &str) -> Vec<WebSearchHit> {
                 title,
                 url,
                 snippet,
+                engines: Vec::new(),
+                ranks: Vec::new(),
             });
         }
         from = close.max(at + 1);
@@ -1058,7 +1105,7 @@ fn parse_duckduckgo(html: &str) -> Vec<WebSearchHit> {
 /// `DuckDuckGo` wraps every result URL as `//duckduckgo.com/l/?uddg=<encoded>`.
 /// Unwrap the real target (percent-decoded via the URL parser); pass through a
 /// plain http(s) link, and drop anything else (e.g. ad or internal links).
-fn decode_ddg_redirect(href: &str) -> String {
+pub(crate) fn decode_ddg_redirect(href: &str) -> String {
     let candidate = if href.strip_prefix("//").is_some() {
         format!("https:{href}")
     } else {
@@ -1085,7 +1132,8 @@ mod tests {
         attr, blocking_client, build_cookie_header, collapse_whitespace, decode_ddg_redirect,
         decode_entity, decode_html_text, ensure_public, extract_title, hfproxy, host_matches,
         html_to_markdown, html_to_text, is_blocked_ip, load_cookie_jar, parse_duckduckgo,
-        parse_set_cookie, path_matches, save_cookie_jar, store_set_cookies, CookieJar,
+        parse_set_cookie, path_matches, save_cookie_jar, search_client, store_set_cookies,
+        CookieJar,
     };
     use std::env;
     use std::net::IpAddr;
@@ -1115,6 +1163,9 @@ mod tests {
 
         let client = blocking_client().expect("client builds");
         let _ = client.get("http://127.0.0.1:1/").send();
+        // The search engines go through the same builder on a tighter clock.
+        let search = search_client().expect("search client builds");
+        let _ = search.get("http://127.0.0.1:1/").send();
 
         env::remove_var("HTTP_PROXY");
         assert!(
@@ -1188,6 +1239,25 @@ mod tests {
     }
 
     #[test]
+    fn inline_tags_do_not_split_words() {
+        // Search engines emphasize the matched terms inside a title.
+        assert_eq!(
+            html_to_text("正则<strong>表达式</strong> – 语法"),
+            "正则表达式 – 语法"
+        );
+        assert_eq!(
+            html_to_text("<b>Rust</b> Programming <em>Language</em>"),
+            "Rust Programming Language"
+        );
+        assert_eq!(html_to_text("<a href=\"x\">doc</a>.rust"), "doc.rust");
+        // Block tags and line breaks still separate words.
+        assert_eq!(
+            html_to_text("<p>one</p><p>two</p><div>three</div>a<br>b"),
+            "one two three a b"
+        );
+    }
+
+    #[test]
     fn extracts_title() {
         let html = "<html><head><title> My Page &amp; More </title></head><body>x</body></html>";
         assert_eq!(extract_title(html).as_deref(), Some("My Page & More"));
@@ -1200,6 +1270,10 @@ mod tests {
         assert_eq!(decode_entity("#x41"), "A");
         assert_eq!(decode_entity("unknown"), "&unknown;");
         assert_eq!(collapse_whitespace("  a \n b\tc  "), "a b c");
+        // Typographic entities search engines put in snippets.
+        assert_eq!(decode_entity("ensp"), " ");
+        assert_eq!(decode_entity("hellip"), "…");
+        assert_eq!(html_to_text("<p>a&ensp;&#0183;&ensp;b</p>"), "a · b");
     }
 
     #[test]

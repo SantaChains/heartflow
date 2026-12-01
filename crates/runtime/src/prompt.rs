@@ -608,6 +608,137 @@ fn load_memory(roots: &[&Path]) -> String {
     clamp_lines(&merged, MAX_MEMORY_BYTES).to_string()
 }
 
+/// One entry of a workspace-context inventory (§26 P1): what the label names
+/// and a hash of its current content. Two inventories of the same workspace
+/// differ exactly where the injected context would differ, so a host that
+/// compares them per turn can say *what* changed, not just that something did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextInventoryEntry {
+    /// Stable human-readable name: `agents:AGENTS.md`, `rule:style.md`,
+    /// `skills`, `memory:user`, `memory:project`, `git`.
+    pub label: String,
+    /// Content hash; the same content always hashes the same within a process.
+    pub hash: u64,
+}
+
+/// Fingerprint every asset the system prompt projects, using the same discovery
+/// as [`load_system_prompt_with_manifest`]: instruction files along the ancestor
+/// chain, rules and skills at both layers, both memory files, and the git
+/// status snapshot. Pure observation — nothing here affects injection; hosts
+/// compare consecutive inventories at turn boundaries and surface a short note
+/// when the workspace drifted (§26 P1.6).
+///
+/// # Errors
+/// Propagates a read failure on an instruction file that exists but cannot be
+/// read, exactly like the prompt builder does.
+pub fn workspace_context_inventory(
+    cwd: impl AsRef<Path>,
+    home: impl AsRef<Path>,
+) -> std::io::Result<Vec<ContextInventoryEntry>> {
+    let cwd = cwd.as_ref();
+    let home = home.as_ref();
+    let roots = [home, cwd];
+    let mut entries = Vec::new();
+
+    for file in discover_instruction_files(cwd)? {
+        // The label is cwd-relative when the file lives under the cwd and the
+        // full path otherwise (ancestor files above the cwd); a stable short
+        // form keeps the change note readable and the label test-friendly.
+        let label = file
+            .path
+            .strip_prefix(cwd)
+            .unwrap_or(&file.path)
+            .display()
+            .to_string();
+        entries.push(ContextInventoryEntry {
+            label: format!("agents:{label}"),
+            hash: hash_inventory_input(&file.content),
+        });
+    }
+    for rule in discover_rules(&roots) {
+        entries.push(ContextInventoryEntry {
+            label: format!(
+                "rule:{}",
+                rule.path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            hash: hash_inventory_input(&rule.content),
+        });
+    }
+    let skills = discover_skills(&roots);
+    let skill_names = skills
+        .iter()
+        .map(|skill| format!("{}:{}", skill.name, skill.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+    entries.push(ContextInventoryEntry {
+        label: "skills".to_string(),
+        hash: hash_inventory_input(&skill_names),
+    });
+    for (index, root) in roots.iter().enumerate() {
+        let label = if index == 0 {
+            "memory:user"
+        } else {
+            "memory:project"
+        };
+        let path = root.join(".heartflow").join("MEMORY.md");
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        entries.push(ContextInventoryEntry {
+            label: label.to_string(),
+            hash: hash_inventory_input(content.trim()),
+        });
+    }
+    entries.push(ContextInventoryEntry {
+        label: "git".to_string(),
+        hash: hash_inventory_input(&read_git_status(cwd).unwrap_or_default()),
+    });
+    Ok(entries)
+}
+
+/// Hash one inventory item over a trimmed copy so whitespace-only edits (a
+/// trailing newline, line-ending flips) do not register as context drift.
+fn hash_inventory_input(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&text.trim(), &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
+/// The note a host shows when the workspace drifted since the last turn: the
+/// labels whose content changed, capped so a noisy repo does not flood the
+/// turn context. `None` when nothing changed.
+#[must_use]
+pub fn inventory_changes(
+    before: &[ContextInventoryEntry],
+    after: &[ContextInventoryEntry],
+) -> Option<String> {
+    let changed: Vec<&str> = after
+        .iter()
+        .filter(|entry| {
+            before
+                .iter()
+                .find(|previous| previous.label == entry.label)
+                .is_none_or(|previous| previous.hash != entry.hash)
+        })
+        .map(|entry| entry.label.as_str())
+        .collect();
+    if changed.is_empty() {
+        return None;
+    }
+    const MAX_LABELS: usize = 6;
+    let listed = changed
+        .iter()
+        .take(MAX_LABELS)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let overflow = changed.len().saturating_sub(MAX_LABELS);
+    let tail = if overflow > 0 {
+        format!(" and {overflow} more")
+    } else {
+        String::new()
+    };
+    Some(format!("workspace context changed: {listed}{tail}"))
+}
+
 /// Truncate to at most `max_bytes` while dropping the trailing lines that would
 /// cross the budget, so a memory note is never cut mid-sentence. Falls back to a
 /// byte clamp only when a single oversized first line would otherwise vanish.
@@ -805,7 +936,8 @@ fn get_actions_section() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        render_external_tools, ProjectContext, SystemPromptBuilder, EXTERNAL_TOOL_HINTS,
+        inventory_changes, render_external_tools, workspace_context_inventory,
+        ContextInventoryEntry, ProjectContext, SystemPromptBuilder, EXTERNAL_TOOL_HINTS,
         SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
     };
     use crate::agent_assets::{RuleFile, SkillSummary};
@@ -1276,5 +1408,78 @@ mod tests {
     fn builder_section_count_without_extras() -> usize {
         let (sections, _) = SystemPromptBuilder::new().build_with_manifest();
         sections.len() + 2
+    }
+    #[test]
+    fn inventory_is_stable_until_the_workspace_changes() {
+        let root = temp_dir().join("ctx-inventory");
+        fs::create_dir_all(root.join(".agent").join("rules")).expect("rules dir");
+        fs::write(root.join("AGENTS.md"), "be terse.").expect("agents file");
+
+        let first = workspace_context_inventory(&root, &root).expect("inventory");
+        let again = workspace_context_inventory(&root, &root).expect("inventory");
+        assert_eq!(
+            first, again,
+            "an unchanged workspace inventories identically"
+        );
+        assert!(
+            first.iter().any(|entry| entry.label == "agents:AGENTS.md"),
+            "instruction files are inventoried: {first:?}"
+        );
+        assert!(
+            first.iter().any(|entry| entry.label == "git"),
+            "git is watched"
+        );
+
+        // Same bytes: no drift. Different bytes: the label names the file.
+        assert_eq!(inventory_changes(&first, &again), None);
+        fs::write(root.join("AGENTS.md"), "be verbose.").expect("edit agents file");
+        let changed = workspace_context_inventory(&root, &root).expect("inventory");
+        assert_eq!(
+            inventory_changes(&first, &changed).as_deref(),
+            Some("workspace context changed: agents:AGENTS.md")
+        );
+
+        // A new rule file is a new label; memory and git edits name their group.
+        fs::write(root.join(".agent").join("rules").join("tone.md"), "calm.").expect("rule");
+        fs::create_dir_all(root.join(".heartflow")).expect("memory dir");
+        fs::write(root.join(".heartflow").join("MEMORY.md"), "note.").expect("memory");
+        let drifted = workspace_context_inventory(&root, &root).expect("inventory");
+        let labels = inventory_changes(&first, &drifted).expect("drift");
+        for expected in ["rule:tone.md", "memory:project"] {
+            assert!(
+                labels.contains(expected),
+                "{expected} missing from {labels}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inventory_changes_reports_every_changed_label_without_flooding() {
+        let entry = |label: &str, hash: u64| ContextInventoryEntry {
+            label: label.to_string(),
+            hash,
+        };
+        let before: Vec<_> = (0..9)
+            .map(|index| entry(&format!("rule:r{index}"), index))
+            .collect();
+        let after: Vec<_> = (0..9)
+            .map(|index| entry(&format!("rule:r{index}"), index + 100))
+            .collect();
+        let note = inventory_changes(&before, &after).expect("everything changed");
+        assert!(note.contains("workspace context changed"), "{note}");
+        assert!(note.contains("rule:r5"), "{note}");
+        assert!(note.contains("and 3 more"), "9 labels cap at 6: {note}");
+        // A label absent before (new file) counts as a change — but the cap
+        // lists the first six only, so the tenth change shows in the overflow.
+        let with_new = [after.clone(), vec![entry("rule:new.md", 1_u64)]].concat();
+        let note = inventory_changes(&before, &with_new).expect("new label");
+        assert!(note.contains("and 4 more"), "{note}");
+        assert!(
+            !note.contains("rule:new.md"),
+            "beyond the cap the label is overflowed, not shown: {note}"
+        );
+        // The empty inventory is a valid baseline: everything is then new.
+        assert!(inventory_changes(&[], &after).is_some());
     }
 }

@@ -343,6 +343,84 @@ impl StatusConfig {
     }
 }
 
+/// Per-turn summary switch (roadmap §26 P2.7): `off` records nothing, `brief`
+/// emits a deterministic one-block digest, `detailed` additionally asks the
+/// model to polish it (the model pass is a later phase; for now `detailed`
+/// behaves as `brief` and says so). Distinct from `compact::SummaryMode`,
+/// which picks the *compaction* summarizer (deterministic vs model) — that
+/// one lives in the runtime crate and is not a user preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TurnSummaryMode {
+    Off,
+    #[default]
+    Brief,
+    Detailed,
+}
+
+impl TurnSummaryMode {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "brief" | "on" => Some(Self::Brief),
+            "detailed" | "full" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Brief => "brief",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
+/// `[summary]` table: one optional key. `Option` keeps "never mentioned"
+/// distinct from an explicit `brief`, so a later layer can set the mode
+/// without an absent sibling erasing it (same discipline as `[status]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SummaryConfig {
+    pub mode: Option<TurnSummaryMode>,
+}
+
+impl SummaryConfig {
+    #[must_use]
+    pub fn from_table(table: &toml::Table, source: &str) -> Self {
+        let Some(summary) = table.get("summary").and_then(toml::Value::as_table) else {
+            return Self::default();
+        };
+        for key in summary.keys() {
+            if key != "mode" {
+                debug!(file = %source, field = %key, "unknown [summary] field; ignored");
+            }
+        }
+        let mode = string_field(summary, "mode", source).and_then(|text| {
+            let parsed = TurnSummaryMode::parse(&text);
+            if parsed.is_none() {
+                warn!(file = %source, value = %text, "unknown summary mode; skipped");
+            }
+            parsed
+        });
+        Self { mode }
+    }
+
+    pub fn merge(&mut self, source: Self) {
+        if source.mode.is_some() {
+            self.mode = source.mode;
+        }
+    }
+
+    /// Absent means `brief` — the designed default, so an untouched config
+    /// starts recording digests without a migration.
+    #[must_use]
+    pub fn mode(&self) -> TurnSummaryMode {
+        self.mode.unwrap_or_default()
+    }
+}
+
 /// Source-level `[provider]` settings, safe to export: secret values never
 /// appear here, only the names of the environment variables holding them.
 ///
@@ -375,6 +453,8 @@ pub struct ProviderSettings {
     /// `[status]` table: per-turn status-line segment toggles. Absent keys
     /// mean on; see [`StatusConfig`].
     pub status: StatusConfig,
+    /// `[summary]` table: per-turn summary switch. See [`SummaryConfig`].
+    pub summary: SummaryConfig,
 }
 
 impl ProviderSettings {
@@ -403,12 +483,14 @@ impl ProviderSettings {
         // `[status]` lives beside `[provider]`, so it parses even when the
         // provider table is missing (same reason `proxy` does).
         let status = StatusConfig::from_table(table, source);
+        let summary = SummaryConfig::from_table(table, source);
 
         let Some(provider) = table.get("provider").and_then(toml::Value::as_table) else {
             return Self {
                 version,
                 proxy,
                 status,
+                summary,
                 ..Self::default()
             };
         };
@@ -469,6 +551,7 @@ impl ProviderSettings {
             version,
             proxy,
             status,
+            summary,
         }
     }
 
@@ -533,6 +616,7 @@ impl ProviderSettings {
             }
         }
         self.status.merge(source.status);
+        self.summary.merge(source.summary);
     }
 
     /// Render as canonical config.toml text (version header plus `[provider]`).
@@ -623,6 +707,10 @@ impl ProviderSettings {
             if let Some(value) = status.session_total {
                 let _ = writeln!(out, "session_total = {value}");
             }
+        }
+        if let Some(mode) = self.summary.mode {
+            out.push_str("\n[summary]\n");
+            let _ = writeln!(out, "mode = {}", quote_toml_string(mode.as_str()));
         }
         out
     }
@@ -1806,9 +1894,35 @@ mod tests {
                 cache_hit: Some(false),
                 ..super::StatusConfig::default()
             },
+            summary: super::SummaryConfig {
+                mode: Some(super::TurnSummaryMode::Detailed),
+            },
         };
         let parsed = settings(&original.to_toml_string());
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn summary_mode_parses_and_defaults_to_brief() {
+        let parsed = settings("[summary]\nmode = \"off\"\n");
+        assert_eq!(parsed.summary.mode(), super::TurnSummaryMode::Off);
+        let parsed = settings("[summary]\nmode = \"detailed\"\n");
+        assert_eq!(parsed.summary.mode(), super::TurnSummaryMode::Detailed);
+        // Absent table and unknown values both land on the brief default.
+        assert_eq!(settings("").summary.mode(), super::TurnSummaryMode::Brief);
+        assert_eq!(
+            settings("[summary]\nmode = \"bogus\"\n").summary.mode(),
+            super::TurnSummaryMode::Brief
+        );
+    }
+
+    #[test]
+    fn summary_mode_layer_merge_keeps_explicit_value() {
+        let mut base = settings("[summary]\nmode = \"off\"\n");
+        base.merge(settings("")); // an absent layer must not reset the mode
+        assert_eq!(base.summary.mode(), super::TurnSummaryMode::Off);
+        base.merge(settings("[summary]\nmode = \"brief\"\n"));
+        assert_eq!(base.summary.mode(), super::TurnSummaryMode::Brief);
     }
 
     #[test]

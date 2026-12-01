@@ -319,11 +319,14 @@ async fn run_one_task(
             .await?;
             // Deterministic verify (no judge): turn succeeded, no tool errors,
             // and the model marked the single focused task completed. Check by
-            // id, not `pending_tasks()`: §26 request partitioning pauses the
-            // seeded item when the kickoff opens its request, so the pending
-            // count no longer reflects this task. `status_of` ignores the
-            // request partition and reads the item the loop actually seeded.
-            let task_completed = ledger.status_of(&task.id) == Some(TodoStatus::Completed);
+            // id AND content, not `pending_tasks()`: §26 request partitioning
+            // pauses the seeded item when the kickoff opens its request, so
+            // the pending count no longer reflects this task — and an id alone
+            // can land on a rewritten list's positional row (KI-008), so the
+            // content must agree too. A mismatch reads as "not found", which
+            // fails the verify conservatively.
+            let task_completed =
+                ledger.task_status(&task.id, &task.content) == Some(TodoStatus::Completed);
             if outcome.ok && outcome.tool_errors == 0 && task_completed {
                 if let Err(error) = mark_plan_task_done(task.plan_path, task.index) {
                     println!("(note) could not update the plan checkbox: {error}");
@@ -337,7 +340,7 @@ async fn run_one_task(
                 task.id,
                 outcome.ok,
                 outcome.tool_errors,
-                ledger.status_of(&task.id)
+                ledger.task_status(&task.id, &task.content)
             );
         }
         // The match is the loop's tail: Retry/Reword fall through to a fresh

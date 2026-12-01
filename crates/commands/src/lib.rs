@@ -123,6 +123,7 @@ mod tests {
                     text: "recent".to_string(),
                 }]),
             ],
+            ..Session::default()
         };
 
         let result = handle_slash_command(
@@ -160,6 +161,7 @@ mod tests {
                     text: "last".to_string(),
                 }]),
             ],
+            ..Session::default()
         };
 
         let pinned = handle_slash_command("/pin", &session, CompactionConfig::default())

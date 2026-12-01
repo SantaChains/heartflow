@@ -161,6 +161,21 @@ session_total = true   # session 累计用量
 
 四项的占用口径不同：进度条取最后一次请求的计费输入（事后真相），auto-compact 半窗阈值取 estimated-tokens（事前估计）；两数分叉是设计，不是 bug。
 
+## 回合摘要（config.toml `[summary]`）
+
+回合末的确定性摘要开关，热重载于下回合生效：
+
+```toml
+[summary]
+mode = "brief"   # off | brief | detailed，默认 brief
+```
+
+- `off`：不生成、不打印、不落盘。
+- `brief`（默认）：runtime 从本回合事件生成一段结构化摘要——目标、改动文件、跑过的命令与结果、未完成项、下一步——先打印给人看，再写入会话快照。≤1KB，不写 `AGENTS.md`/`MEMORY.md`。恢复会话时最近 ≤5 条注入一次「Recent work (already done, do not redo)」；同一进程内的后续回合与 `/effort` 重建不重复注入。
+- `detailed`：当前等同 `brief`（模型润色尚未落地，`/summary detailed` 会明确提示）。
+
+`/summary off|brief|detailed` 在 REPL 切换并持久化到用户层 config.toml。注意这与 `HEARTFLOW_COMPACT_SUMMARY`（压缩摘要来源，deterministic/model）是两个正交的开关。
+
 ## Shell 行为（settings.toml）
 
 若干此前为编译期常量的 shell 行为旋钮，可免重编调校。文件位于 `~/.heartflow/settings.toml`（用户）与 `.heartflow/settings.toml`（项目，逐项胜出）。每个字段可选，缺省复现内置行为；类型错或越界的值跳过并告警，绝不阻断启动。改后于下一回合边界热重载生效（`frame_budget_ms` 例外，仅启动时读取）。`hf config export settings` 导出当前生效值作为模板。

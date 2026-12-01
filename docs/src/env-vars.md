@@ -1,4 +1,4 @@
-<!-- llms-desc: 全部环境变量清单：provider 密钥与基址、权限模式、上下文压缩、job 并发、超时、代理与诊断开关。 -->
+<!-- llms-desc: 全部环境变量清单：provider 密钥与基址、权限模式、上下文压缩、job 并发、超时、代理、搜索与诊断开关。 -->
 
 # 环境变量
 
@@ -26,6 +26,7 @@
 | HEARTFLOW_BASH_IDLE_TIMEOUT_MS | 前台命令的「无输出挂起」看门狗毫秒数（默认关闭；`>0` 生效）。命令在两条流上连续这么久没有任何输出即按挂死终止，结果标 `interrupted` + `idle_timeout`，静默前的部分输出保留；后台任务不受此看门狗约束 |
 | HEARTFLOW_IMAGE_API_KEY / HEARTFLOW_IMAGE_BASE_URL / HEARTFLOW_IMAGE_MODEL / HEARTFLOW_IMAGE_SIZE | 配置后启用 `generate_image` 工具并参数化端点、模型与尺寸 |
 | HEARTFLOW_COOKIE_JAR | 指向一个文件即开启 `web_fetch` 的会话 cookie 复用 |
+| HEARTFLOW_SEARCH_ENGINES | `web_search` 查询的引擎，逗号分隔：`ddg`（别名 `duckduckgo`）、`bing`、`searxng:<实例地址>`。未设或留空为 `ddg,bing`；不可用的条目在结果 `note` 里点名，全部不可用时回落默认 |
 | HEARTFLOW_PROXY | 传输代理 URL（如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`）。优先级高于 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 与 Windows 系统代理，低于 `config.toml` 的 `[proxy] address` |
 | HEARTFLOW_PROXY_MODE | `direct`（完全不走代理，忽略环境与系统代理）/ `auto`（默认）/ `global`。见配置文档的 `[proxy]` 节 |
 | HEARTFLOW_NO_PROXY | 逗号分隔的 bypass 列表（主机、`.后缀`、IP、CIDR、`*`），与 `[proxy] no_proxy` 合并生效 |

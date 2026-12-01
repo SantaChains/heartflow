@@ -79,9 +79,13 @@ fn measure<F: FnMut()>(mut f: F, iters: usize) -> Duration {
 fn main() {
     let transcript = fixture_transcript();
     let session = Session {
+        turn_summaries: None,
         version: 1,
         runtime_ms: 0,
         messages: transcript.clone(),
+        cwd: None,
+        provider_model: None,
+        tasks: None,
     };
 
     // Session-size sanity: a fixture change must not silently shrink the
