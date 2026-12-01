@@ -1103,7 +1103,7 @@ impl ReplEditor {
             // Any key other than the arrows exits pwsh-style history browsing:
             // the recalled entry must never swallow a freshly typed draft.
             if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
-                *history_browsing = false;
+                history_browsing = false;
             }
             if self.handle_key(
                 key,
@@ -1111,7 +1111,7 @@ impl ReplEditor {
                 completions,
                 completion_idx,
                 prefix_search,
-                history_browsing,
+                &mut history_browsing,
                 status,
                 exit,
             ) {
@@ -1523,7 +1523,7 @@ impl ReplEditor {
                             *prefix_search = None;
                         }
                     } else if textarea.cursor().0 + 1 >= textarea.lines().len()
-                        && (*history_browsing || textarea.lines().iter().all(str::is_empty))
+                        && (*history_browsing || textarea.lines().iter().all(|l| l.is_empty()))
                     {
                         // Browsing history (or standing on an empty box): Down
                         // walks toward newer entries; past the newest lands on
@@ -1532,7 +1532,7 @@ impl ReplEditor {
                             Some(entry) => textarea_from(entry),
                             None => blank_textarea(),
                         };
-                        if textarea.lines().iter().all(str::is_empty) {
+                        if textarea.lines().iter().all(|l| l.is_empty()) {
                             *history_browsing = false;
                         }
                     } else {
@@ -2345,6 +2345,7 @@ mod tests {
         let mut prefix_search: Option<(String, usize)> = None;
         let mut status: Option<String> = None;
         let mut exit = Exit::Quit;
+        let mut browsing = false;
         let mut drive = |editor: &mut ReplEditor,
                          code,
                          textarea: &mut _,
@@ -2355,6 +2356,7 @@ mod tests {
                 &mut completions,
                 &mut completion_idx,
                 prefix_search,
+                &mut browsing,
                 &mut status,
                 &mut exit,
             )
@@ -2393,7 +2395,8 @@ mod tests {
         assert_eq!(textarea.lines().join("\n"), "check the", "esc keeps draft");
 
         // An empty box keeps the plain history walk: Up recalls the newest
-        // entry wholesale, Down returns to the blank draft.
+        // entry wholesale (browsing mode), Down returns to the blank draft —
+        // and a freshly typed draft is never discarded by the arrows.
         let mut textarea = blank_textarea();
         let mut prefix_search = None;
         drive(&mut editor, KeyCode::Up, &mut textarea, &mut prefix_search);
