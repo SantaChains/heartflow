@@ -357,7 +357,15 @@ ACP v2 Preview（SDK `unstable_protocol_v2`）：`usage_update`、subagent child
 4. **回放不丢文本块**：`replay_updates` 原实现每消息只取首个文本块（`.next()`），多条 prose 被截断。拆出纯函数 `replay_updates_from` 并全量回放所有文本块。
 5. **stdin EOF 孤儿进程（真 bug，真机冒烟发现）**：ACP 规范把 EOF 策略交给 agent，SDK 默认不终止连接——客户端关掉 stdin 后 hf 永久滞留为孤儿进程（干净 HEAD 复现确认，非本批回归）。修复三件套：注册 `on_close` 回调（置 client_closed 标志 + 返回 Err 作关闭杠杆）→ `connect_to` 结果不再 `?` 逃逸（join 永远先于返回执行）→ hf 线程循环收尾时 await 在飞回合的 JoinHandle（回合收尾保存快照后才退出）；连带修掉 `hf_tx` 原件滞留 `run_acp_over` 作用域导致 hf 线程永远收不到 None 的隐性挂死。真机复测：EOF 后 exit 0。对照面记录：codex-acp 同样未注册 `on_close`（依赖客户端杀子进程）；hf 选择显式优雅退出。
 
-另：`mode_prompt_segment` 为 ACP 模式档补契约段（read-only / full），`workspace-write` 默认档维持无契约；`hf prompt` 普通路径（`run_turn_capture`）签名加 `state` 以接入统一装配。测试 8→10（`prompt_blocks` 全谱映射 + 回放多文本块），initialize 端到端测试加 `promptCapabilities` 断言；cli 351→363 全绿，clippy 无新增告警（pedantic 告警与全仓既有状态一致），panic 棘轮 debt=0。**仍未真机验证**：T3 Code/Orca/Zed 实测、cancel 真机往返、图像 prompt（需真 ACP 客户端）；对照面剩余差距（评估后刻意不做）：codex-acp 的 AllowAlways 权限选项（hf 权限模型无持久 allow 账本，属 §17/权限治理范畴）、Plan/AvailableCommands update（hf 无 plan 工具面）、`session/resume`（v2 Preview）。
+另：`mode_prompt_segment` 为 ACP 模式档补契约段（read-only / full），`workspace-write` 默认档维持无契约；`hf prompt` 普通路径（`run_turn_capture`）签名加 `state` 以接入统一装配。测试 8→10（`prompt_blocks` 全谱映射 + 回放多文本块），initialize 端到端测试加 `promptCapabilities` 断言；cli 351→363 全绿，clippy 无新增告警（pedantic 告警与全仓既有状态一致），panic 棘轮 debt=0。**仍未真机验证**：T3 Code/Orca/Zed 实测、cancel 真机往返、图像 prompt（需真 ACP 客户端）；对照面剩余差距（评估后刻意不做）：codex-acp 的 AllowAlways 权限选项（hf 权限模型无持久 allow 账本，属 §17/权限治理范畴）、`session/resume`（v2 Preview）。
+
+**2026-12-01 第二批（审计驱动，同日落地）**：
+
+1. **EOF 宽限传输（真 bug，冒烟复现）**：上一批的 EOF 修复存在竞态——管道式客户端把请求全部写入后立即关 stdin，传输层 EOF 即时终止连接，SDK 在 close 回调前**失败挂起请求的响应**：客户端收不到 initialize 应答（实测 stdout 0 字节，stdin 保持 2s 时同代码正常输出，竞态实证）。修法：`GracefulStdio` 取代裸 `Stdio`——stdin 由专用读线程逐行投递，EOF 后 incoming 流保持 750ms 再终止（窗内零产出，只延迟 transport-closed 信号），挂起 handler 在窗内完成响应写出。真机复测：立即 EOF 下 initialize 响应完整可见（577 字节）。管线中 `session/new` 报 "initialization must complete first" 属协议正确裁决（客户端提前发），非缺陷。
+2. **Plan 接线（任务账本上屏）**：修正上批「Plan/AvailableCommands update 刻意不做」的归类——SDK v1 `SessionUpdate::Plan` 不要求 hf 具备 plan 工具面，是 hf todo 账本向 plan 能力客户端（Zed/T3 Code）的原生渲染通道。initialize 读 `client_capabilities.plan` 置 `AtomicBool`；`plan_sync` 在回合开始与每个 ToolResult 后对账本做签名差分（内容+状态，paused 项排除），变更即发全量替换 Plan。映射：`map::plan_from_tasks`（Pending/InProgress/Completed 直映，统一 Medium——hf 账本无优先级维度）。
+3. **摘要账本补链**：`run_turn_capture`（`--json`）补 `record_turn_summary`（worker 跳过：瞬态会话不落盘，记录会指向不存在的 transcript）；`hf prompt --jsonl` host 补同链（保存前记录）；ACP `session/load` 补 `turn_summaries_inject_pending` 置位（账本由 `build_runtime` 重放但注入标志缺失，恢复会话的「Recent work」段落失效）。
+4. **五 host 装配收敛**：TUI 内联装配（missions 加载 + budget + build_turn_context 三行）收敛到 `arm_turn_context`（泛型化 `ConversationRuntime<C, E>` 以适配 TUI 多态 runtime）；`risk_invariant_tests` 模块补上缺失的 `#[cfg(test)]`（普通构建把测试代码编译为死代码）。
+
 ### 21. 发布版本与资产命名的跨平台统一（2026-11-27 批次，迁移方案，未落地）
 
 **用户命题**：当前版本/资产格式是否要提前调整，使 Windows、其他系统与其他包管理器都能统一识别；若需改动则先写入路线图，后续迁移。

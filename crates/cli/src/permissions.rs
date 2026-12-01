@@ -419,6 +419,7 @@ impl PermissionPrompter for SpecPrompter {
 
 /// §29.1 invariant tests: the blast-radius stage must bind every mode the
 /// policy builder can produce, `full`/`loop` included.
+#[cfg(test)]
 mod risk_invariant_tests {
     use super::permission_policy_for_mode_in;
     use runtime::{

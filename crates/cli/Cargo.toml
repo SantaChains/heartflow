@@ -17,6 +17,9 @@ path = "src/main.rs"
 winresource = "0.1"
 
 [dependencies]
+# GracefulStdio assembles the line transport as a futures Sink/Stream pair
+# (EOF grace window for pipelining clients, §20 hardening).
+futures = "0.3"
 api = { workspace = true }
 clap = { version = "4.6", features = ["derive"] }
 commands = { workspace = true }
@@ -70,8 +73,7 @@ unicode-width = "0.2"
 
 [dev-dependencies]
 # In-memory ACP transports for the agent-mode tests (`Lines` needs a
-# futures Sink/Stream pair); futures itself rides in via the SDK's tree.
-futures = "0.3"
+# futures Sink/Stream pair).
 
 [lints]
 workspace = true

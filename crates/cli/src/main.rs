@@ -379,7 +379,7 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 &default_permission_mode(false),
             )?;
             if quiet || json {
-                let (text, usage) = run_turn_capture(&state, &mut runtime, &prompt).await?;
+                let (text, usage) = run_turn_capture(&state, &mut runtime, &prompt, true).await?;
                 let saved = save_session_async(&state, runtime.session()).await.ok();
                 if json {
                     println!("{}", turn_json(&text, usage.as_ref(), saved.as_deref()));
@@ -1488,7 +1488,7 @@ impl runtime::JobRunner for WorkerRunner {
             };
             let mut worker = build_runtime(&state, Session::new(), selection, false, mode)
                 .map_err(|error| format!("worker runtime build failed: {error}"))?;
-            let (text, _usage) = run_turn_capture(&state, &mut worker, prompt)
+            let (text, _usage) = run_turn_capture(&state, &mut worker, prompt, false)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(text)
@@ -2167,18 +2167,30 @@ async fn run_turn_capture(
     state: &SessionShared,
     runtime: &mut AgentRuntime,
     input: &str,
+    record_summary: bool,
 ) -> Result<(String, Option<TokenUsage>), Box<dyn std::error::Error>> {
     let cancel = CancellationToken::new();
     let mut sink = |_event: &AgentEvent| {};
     crate::turn::arm_turn_context(state, runtime, input, true);
-    if let Err(error) = runtime
+    let turn_summary = match runtime
         .run_turn_with_blocks(expand_attachments(input), None, &mut sink, &cancel)
         .await
     {
-        crate::turn::disarm_turn_context(runtime);
-        return Err(error.to_string().into());
-    }
+        Ok(summary) => Some(summary),
+        Err(error) => {
+            crate::turn::disarm_turn_context(runtime);
+            return Err(error.to_string().into());
+        }
+    };
     crate::turn::disarm_turn_context(runtime);
+    // §26 P2: the `--json` one-shot host feeds the same summary ledger as
+    // every other surface, so a later resume sees this work in "Recent work".
+    // Nothing is printed — scripts receive only the answer. Workers skip the
+    // ledger: their sessions are ephemeral and never saved, so a record would
+    // linger in shared memory pointing at a transcript that does not exist.
+    if record_summary {
+        crate::turn::record_turn_summary(state, input, turn_summary.as_ref());
+    }
     let session = runtime.session();
     let last_assistant = session
         .messages

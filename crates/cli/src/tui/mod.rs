@@ -79,7 +79,7 @@ use tokio_util::sync::CancellationToken;
 use tui_textarea::{CursorMove, TextArea};
 
 use runtime::{
-    auto_record_turn_attributed, continue_nudge_mission_id, turn_token_budget, AgentEvent,
+    auto_record_turn_attributed, continue_nudge_mission_id, AgentEvent,
     ApiClient, ConversationRuntime, MissionLedger, PermissionPromptDecision, PermissionPrompter,
     PermissionRequest, RuntimeError, SteerMailbox, TokenUsage, ToolExecutor, TurnSummary,
 };

@@ -234,6 +234,45 @@ pub(crate) fn prompt_blocks(blocks: &[acp::ContentBlock]) -> Vec<runtime::Conten
         .collect()
 }
 
+/// The session's task ledger as an ACP plan, so plan-capable clients (Zed,
+/// T3 Code, …) render hf's todo checklist natively. Only live work rides:
+/// `paused` items belong to older request partitions and would read as
+/// pending work that nobody is doing. hf's ledger carries no priority
+/// dimension, so every entry is uniform `Medium`. Whole-list replace
+/// semantics on the wire — the agent resends everything each update.
+pub(crate) fn plan_from_tasks(tasks: &runtime::TaskState) -> acp::Plan {
+    let entries = tasks
+        .items
+        .iter()
+        .filter(|entry| entry.status != "paused")
+        .map(|entry| {
+            acp::PlanEntry::new(
+                entry.content.clone(),
+                acp::PlanEntryPriority::Medium,
+                match entry.status.as_str() {
+                    "in_progress" => acp::PlanEntryStatus::InProgress,
+                    "completed" => acp::PlanEntryStatus::Completed,
+                    _ => acp::PlanEntryStatus::Pending,
+                },
+            )
+        })
+        .collect();
+    acp::Plan::new(entries)
+}
+
+/// A cheap change signature for a task ledger projection: content plus
+/// status per live item, joined. Two ledgers with the same signature render
+/// the same plan, so the ACP host can skip redundant `Plan` updates.
+pub(crate) fn plan_signature(tasks: &runtime::TaskState) -> String {
+    tasks
+        .items
+        .iter()
+        .filter(|entry| entry.status != "paused")
+        .map(|entry| format!("{}|{}", entry.content, entry.status))
+        .collect::<Vec<_>>()
+        .join("\u{1f}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{names, prompt_text, semantic, SemanticEvent, ToolCategory};
@@ -384,6 +423,44 @@ mod tests {
             "embedded text resources arrive as a context block"
         );
         assert_eq!(super::prompt_blocks(&[]), Vec::new());
+    }
+
+    #[test]
+    fn plan_from_tasks_skips_paused_and_maps_statuses() {
+        let entry = |content: &str, status: &str| runtime::TaskEntry {
+            id: String::new(),
+            content: content.to_string(),
+            status: status.to_string(),
+            request_id: String::new(),
+        };
+        let tasks = runtime::TaskState {
+            request_id: "r1".to_string(),
+            items: vec![
+                entry("write the parser", "in_progress"),
+                entry("add tests", "pending"),
+                entry("old partition item", "paused"),
+                entry("done thing", "completed"),
+            ],
+        };
+        let plan = super::plan_from_tasks(&tasks);
+        assert_eq!(plan.entries.len(), 3, "paused items stay off the plan");
+        assert_eq!(plan.entries[0].content, "write the parser");
+        assert!(matches!(
+            plan.entries[0].status,
+            acp::PlanEntryStatus::InProgress
+        ));
+        assert!(matches!(plan.entries[1].status, acp::PlanEntryStatus::Pending));
+        assert!(matches!(
+            plan.entries[2].status,
+            acp::PlanEntryStatus::Completed
+        ));
+        // Signature: paused items excluded, status changes produce a new one.
+        let sig = super::plan_signature(&tasks);
+        assert!(sig.contains("write the parser|in_progress"));
+        assert!(!sig.contains("paused"));
+        let mut changed = tasks.clone();
+        changed.items[0].status = "completed".to_string();
+        assert_ne!(sig, super::plan_signature(&changed));
     }
 
     #[test]

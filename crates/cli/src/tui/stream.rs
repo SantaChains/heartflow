@@ -325,19 +325,15 @@ where
                 runtime.set_steer_mailbox(steer.clone());
                 // D1.3 + §26 P1: the same per-turn projection the REPL injects
                 // (mission reminder, mode contract, task ledger, workspace
-                // drift), rebuilt fresh at every turn boundary by the shared
-                // builder so the two surfaces cannot drift. The mission ledger
-                // also arms the D1.2 mid-turn token guard.
-                let missions_root = crate::storage::sessions_dir().join("missions");
-                let missions = MissionLedger::load(&missions_root).list();
-                runtime.set_turn_token_budget(turn_token_budget(&missions));
-                let merged = crate::turn::build_turn_context(
+                // drift), armed through the single-source helper so all five
+                // hosts (REPL/TUI/ACP/one-shot/worker) cannot drift — including
+                // the D1.2 mid-turn token guard it also arms.
+                crate::turn::arm_turn_context(
                     &states[shell.active_index()],
-                    &missions,
-                    has_user_input,
+                    &mut runtime,
                     &input,
+                    has_user_input,
                 );
-                runtime.set_turn_context(merged);
                 let tx = channels.msg_tx.clone();
                 let mut notify = move |event: &AgentEvent| {
                     let _ = tx.send(Msg::Event {

@@ -519,13 +519,18 @@ pub(crate) fn build_turn_context(
 /// on-demand constraints matched against `request`. Every host that drives a
 /// turn goes through here (REPL/TUI/ACP/one-shot/worker), so the injected
 /// context cannot drift between surfaces. Disarm with
-/// [`disarm_turn_context`] when the turn ends.
-pub(crate) fn arm_turn_context(
+/// [`disarm_turn_context`] when the turn ends. Generic over the client and
+/// executor because the TUI drives a polymorphic runtime; the projection
+/// itself only reads the shared state.
+pub(crate) fn arm_turn_context<C, E>(
     state: &SessionShared,
-    runtime: &mut AgentRuntime,
+    runtime: &mut runtime::ConversationRuntime<C, E>,
     request: &str,
     has_user_input: bool,
-) {
+) where
+    C: runtime::ApiClient,
+    E: runtime::ToolExecutor,
+{
     let missions_root = crate::storage::sessions_dir().join("missions");
     let missions = runtime::MissionLedger::load(&missions_root).list();
     let merged = build_turn_context(state, &missions, has_user_input, request);
@@ -536,7 +541,11 @@ pub(crate) fn arm_turn_context(
 }
 
 /// Clear the per-turn projection after a turn (§26 P1: set, never persisted).
-pub(crate) fn disarm_turn_context(runtime: &mut AgentRuntime) {
+pub(crate) fn disarm_turn_context<C, E>(runtime: &mut runtime::ConversationRuntime<C, E>)
+where
+    C: runtime::ApiClient,
+    E: runtime::ToolExecutor,
+{
     runtime.set_turn_context(None);
     runtime.set_turn_token_budget(None);
 }

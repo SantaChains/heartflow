@@ -28,7 +28,7 @@ use agent_client_protocol::v1::schema::{
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::{Agent, Client, ConnectTo, Responder, Stdio, V1};
+use agent_client_protocol::{Agent, Client, ConnectTo, Lines, Responder, V1};
 use runtime::{PermissionPromptDecision, PermissionPrompter, PermissionRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -110,10 +110,74 @@ enum Outbound {
 /// request failures are answered on the wire, not here.
 pub(crate) async fn run_acp() -> Result<bool, Box<dyn std::error::Error>> {
     let selection = crate::resolve_selection(None, None)?;
-    run_acp_over(Stdio::new(), selection).await
+    run_acp_over(GracefulStdio, selection).await
 }
 
-/// Serve one ACP connection over any transport — `Stdio::new()` in
+/// Stdio transport with an EOF grace window (§20 hardening, 2026-12-01).
+///
+/// A pipelining client — a script, a test harness — sends its requests and
+/// closes stdin immediately. A bare-EOF transport ends the incoming stream
+/// the moment the pipe drains, and the SDK fails pending request handlers
+/// before their responses reach stdout: the client dies having never seen
+/// its answers (observed as a 0-byte stdout race in smoke tests). Holding
+/// the incoming stream open for a short window after EOF lets in-flight
+/// request handlers finish writing. Interactive clients never hit the
+/// window: they wait for responses before closing.
+#[derive(Debug, Default)]
+pub(crate) struct GracefulStdio;
+
+impl<R: agent_client_protocol::Role> ConnectTo<R> for GracefulStdio {
+    async fn connect_to(
+        self,
+        client: impl ConnectTo<R::Counterpart>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        const EOF_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+        // Stdin lines from a blocking thread (std read on a dedicated worker;
+        // the process is short-lived so the thread needs no join).
+        let (line_tx, line_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = std::thread::Builder::new()
+            .name("hf-acp-stdin".to_string())
+            .spawn(move || {
+                use std::io::BufRead as _;
+                let stdin = std::io::stdin();
+                for line in std::io::BufReader::new(stdin).lines() {
+                    if line_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        let incoming = futures::stream::unfold((line_rx,), move |(mut line_rx,)| async move {
+            match line_rx.recv().await {
+                Some(line) => Some((line, (line_rx,))),
+                None => {
+                    // EOF: hold the stream open for the grace window, then
+                    // end it. The window yields no items — it only delays the
+                    // transport-closed signal.
+                    tokio::time::sleep(EOF_GRACE).await;
+                    None
+                }
+            }
+        });
+
+        // Stdout: one JSON-RPC line per write, flushed eagerly. Writes are
+        // small and infrequent; a blocking write on the connection task is
+        // what the SDK's own stdio path does behind a helper.
+        let outgoing = futures::sink::unfold(
+            std::io::stdout(),
+            |mut out: std::io::Stdout, line: String| async move {
+                use std::io::Write as _;
+                writeln!(out, "{line}").map_err(std::io::Error::other)?;
+                out.flush().map_err(std::io::Error::other)?;
+                Ok::<_, std::io::Error>(out)
+            },
+        );
+
+        ConnectTo::<R>::connect_to(Lines::new(outgoing, incoming), client).await
+    }
+}
+
+/// Serve one ACP connection over any transport — `GracefulStdio` in
 /// production, an in-memory [`Lines`] pair in tests.
 async fn run_acp_over(
     transport: impl ConnectTo<Agent> + 'static,
@@ -122,12 +186,17 @@ async fn run_acp_over(
     let (hf_tx, hf_rx) = mpsc::unbounded_channel::<HfCommand>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outbound>();
     let load_out = out_tx.clone();
+    // Whether the client advertised `plan` support at initialize: the
+    // protocol forbids plan updates without that advertisement, and hf's
+    // turn loop consults the flag before pushing the task ledger (§20).
+    let client_plan = Arc::new(AtomicBool::new(false));
+    let plan_for_hf = Arc::clone(&client_plan);
 
     // The hf thread: one current-thread runtime owning every session's
     // non-Send runtime. It lives until the channels close.
     let hf_handle = std::thread::Builder::new()
         .name("hf-acp-agent".to_string())
-        .spawn(move || run_hf_side(hf_rx, out_tx, selection))?;
+        .spawn(move || run_hf_side(hf_rx, out_tx, selection, plan_for_hf))?;
 
     let new_tx = hf_tx.clone();
     let load_tx = hf_tx.clone();
@@ -145,7 +214,10 @@ async fn run_acp_over(
             async move |request: InitializeRequest,
                         responder: Responder<InitializeResponse, V1>,
                         _connection: ConnectionTo<Client>| {
-                let _ = request;
+                client_plan.store(
+                    request.client_capabilities.plan.is_some(),
+                    Ordering::Release,
+                );
                 responder.respond(
                     InitializeResponse::new(request.protocol_version)
                         .agent_info(v1::Implementation::new(
@@ -427,6 +499,7 @@ fn run_hf_side(
     mut rx: mpsc::UnboundedReceiver<HfCommand>,
     out: mpsc::UnboundedSender<Outbound>,
     selection: ProviderSelection,
+    client_plan: Arc<AtomicBool>,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -523,9 +596,10 @@ fn run_hf_side(
                     let out = out.clone();
                     let cancel = session.cancel.clone();
                     let task_session_id = session_id.clone();
+                    let plan_flag = Arc::clone(&client_plan);
                     let handle = tokio::task::spawn_local(async move {
                         let result =
-                            run_prompt_session(&mut session, &out, &task_session_id, blocks, &text)
+                            run_prompt_session(&mut session, &out, &task_session_id, blocks, &text, plan_flag)
                                 .await;
                         let _ = reply.send(result);
                         // The session goes back on the shelf whether the turn
@@ -611,6 +685,13 @@ fn load_session(
     let runtime = crate::build_runtime(&state, session, selection, false, "acp")
         .map_err(|error| error.to_string())?;
     lock_state_mode(&state, ACP_DEFAULT_MODE);
+    // §26 P2: a resumed snapshot's summaries inject once into the next turn
+    // context ("already done, do not redo") — same contract as the REPL
+    // resume path. The ledger itself was replayed by `build_runtime`.
+    {
+        let mut guard = crate::storage::lock_state(&state);
+        guard.turn_summaries_inject_pending = !guard.turn_summaries.is_empty();
+    }
     sessions.insert(
         id.to_string(),
         AcpSession {
@@ -644,6 +725,39 @@ fn set_mode(
     Ok(())
 }
 
+/// Push the session's task ledger to a plan-capable client when it changed.
+/// Returns the signature now on the wire — `None` when the client cannot
+/// receive plans or nothing was ever sent. An emptied ledger clears the
+/// client's checklist with an empty plan (whole-list replace semantics);
+/// a ledger that was never shown and is still empty sends nothing.
+fn plan_sync(
+    state: &SessionShared,
+    client_plan: &AtomicBool,
+    out: &mpsc::UnboundedSender<Outbound>,
+    session_id: &SessionId,
+    last: Option<&str>,
+) -> Option<String> {
+    if !client_plan.load(Ordering::Acquire) {
+        return None;
+    }
+    let tasks = crate::storage::lock_state(state)
+        .todo
+        .export_state()
+        .unwrap_or_default();
+    let signature = map::plan_signature(&tasks);
+    if last == Some(signature.as_str()) {
+        return last.map(str::to_string);
+    }
+    if signature.is_empty() && last.is_none() {
+        return None;
+    }
+    let _ = out.send(Outbound::Update {
+        session: session_id.clone(),
+        update: Box::new(SessionUpdate::Plan(map::plan_from_tasks(&tasks))),
+    });
+    Some(signature)
+}
+
 /// Run one prompt turn for a session checked out of the map: assemble the
 /// same per-turn context the REPL hosts inject (§26/§27), stream updates
 /// through the outbound channel, then report the terminal stop reason. The
@@ -657,6 +771,7 @@ async fn run_prompt_session(
     session_id: &str,
     blocks: Vec<runtime::ContentBlock>,
     text: &str,
+    client_plan: Arc<AtomicBool>,
 ) -> Result<StopReason, String> {
     let session_id_owned = SessionId::new(session_id.to_string());
     // The ACP client's prompt is always real user input (there is no
@@ -678,6 +793,14 @@ async fn run_prompt_session(
     let notify_last_tool = Arc::clone(&last_tool);
     let notify_truncated = Arc::clone(&truncated);
     let out_for_notify = out.clone();
+    // Plan-capable clients get the ledger's live checklist up front, then a
+    // fresh update whenever a tool result may have changed it. The signature
+    // lives in this closure: per-turn re-sync against the ledger is the
+    // contract (Plan is a whole-list replace, redundant sends are harmless
+    // but skipped anyway).
+    let plan_session = session_id_owned.clone();
+    let plan_state = Arc::clone(&session.state);
+    let mut last_plan = plan_sync(&plan_state, &client_plan, out, &plan_session, None);
     let mut notify = move |event: &runtime::AgentEvent| {
         // The permission flow needs the card id of the tool currently gating.
         if let runtime::AgentEvent::ToolUse { id, name, .. } = event {
@@ -685,6 +808,15 @@ async fn run_prompt_session(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = (id.clone(), acp_tool_kind(map::tool_category(name)));
+        }
+        if let runtime::AgentEvent::ToolResult { .. } = event {
+            last_plan = plan_sync(
+                &plan_state,
+                &client_plan,
+                &out_for_notify,
+                &plan_session,
+                last_plan.as_deref(),
+            );
         }
         if matches!(event, runtime::AgentEvent::Truncated(_)) {
             *notify_truncated
@@ -978,6 +1110,12 @@ pub(crate) async fn run_prompt_jsonl(
                 &cancel,
             )
             .await;
+        // §26 P2: the one-shot --jsonl host feeds the same summary ledger as
+        // every other surface (nothing printed — stdout stays pure JSONL).
+        // Recorded before the save so the record rides the snapshot to disk.
+        if let Ok(summary) = &result {
+            crate::turn::record_turn_summary(state, instruction, Some(summary));
+        }
         let _ = storage::save_session_async(state, runtime.session()).await;
         crate::turn::disarm_turn_context(&mut runtime);
         match result {
