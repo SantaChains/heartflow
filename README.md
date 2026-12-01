@@ -9,6 +9,7 @@ Rust 实现的终端 AI agent，二进制命令 hf。在 REPL 中通过流式输
 本文件是导航层。命令的语义、参数细节和设计判据见下方文档地图指向的对应页面。
 
 ![show it!](image/README/show.png)
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2FSantaChains%2Fheartflow.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2FSantaChains%2Fheartflow?ref=badge_shield)
 
 ## 从这里开始
 
@@ -175,3 +176,7 @@ release.yml 挂在 push main 上，推 main 会触发自动发版。未经用户
 部分工具脚本与设计取舍参考 jcode，MIT License，Copyright (c) 2025 Jeremy Huang。scripts/check_panic_budget.py 衍生自其同名脚本。MIT 许可全文见仓库根 NOTICE，衍生细节与双许可说明见 docs/src/acknowledgements.md。
 
 本项目自身以 Apache License 2.0 开源，见 LICENSE。
+
+
+## License
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2FSantaChains%2Fheartflow.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2FSantaChains%2Fheartflow?ref=badge_large)
