@@ -300,6 +300,7 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut restart = false;
     match cli.into_action()? {
         Action::PrintSystemPrompt { cwd, date, explain } => print_system_prompt(cwd, date, explain),
+        Action::PrintCapabilities => println!("{}", runtime::render_capabilities()),
         Action::ResumeSession {
             session_path,
             command,
@@ -2264,6 +2265,14 @@ fn build_runtime_with_mcp(
     let (os_name, os_version) = os_platform();
     let system_prompt =
         load_system_prompt(cwd.clone(), home_dir(), current_date(), os_name, os_version)?;
+    // §27 P2/P3: arm the deferred-tool predicate on the shared state so the
+    // reminder controller knows discovery is active. Computed from the same
+    // threshold `specs()` uses, so the reminder can never contradict the
+    // advertised toolset.
+    {
+        let count = mcp.tool_count();
+        lock_state(state).deferred_tools_active = count > MCP_DEFERRED_THRESHOLD;
+    }
     let compaction = compaction_config(&selection);
     // Remember the concrete credential values so redaction can scrub them from
     // disk even when they match no structural secret pattern.

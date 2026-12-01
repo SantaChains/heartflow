@@ -335,6 +335,7 @@ where
                     &states[shell.active_index()],
                     &missions,
                     has_user_input,
+                    &input,
                 );
                 runtime.set_turn_context(merged);
                 let tx = channels.msg_tx.clone();

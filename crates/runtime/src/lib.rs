@@ -1,8 +1,10 @@
 mod agent_assets;
 mod bash;
+mod capabilities;
 mod checkpoint;
 mod compact;
 mod config;
+mod context_budget;
 mod context_manifest;
 mod conversation;
 mod diagnostics;
@@ -26,6 +28,7 @@ pub use agent_assets::{discover_rules, discover_skills, RuleFile, SkillSummary};
 pub use bash::{
     execute_bash, is_dangerous_command, scrub_credential_env, BashCommandInput, BashCommandOutput,
 };
+pub use capabilities::{render_capabilities, Capability, CapabilityOwner, CAPABILITIES};
 pub use checkpoint::{
     list_snapshots, purge_new_files_since, restore_snapshot, set_checkpoint_root,
     snapshot_failures, PurgeReport, Snapshot,
@@ -41,6 +44,11 @@ pub use compact::{
 pub use config::{
     ConfigEntry, ConfigError, ConfigLoader, ConfigSource, RuntimeConfig,
     HEARTFLOW_SETTINGS_SCHEMA_NAME,
+};
+pub use context_budget::{
+    build_index, index_documents, match_sections, render_hits, render_index, split_sections,
+    ContextHit, ContextIndex, ContextIndexEntry, ContextSection as IndexedSection, MAX_GIST_CHARS,
+    MAX_ON_DEMAND_BYTES, MAX_ON_DEMAND_SECTIONS,
 };
 pub use context_manifest::{ContextManifest, ContextSection};
 pub use conversation::{
@@ -80,8 +88,9 @@ pub use permissions::{
 pub use private_fs::{harden_dir, harden_file};
 pub use prompt::{inventory_changes, workspace_context_inventory, ContextInventoryEntry};
 pub use prompt::{
-    load_system_prompt, load_system_prompt_with_manifest, ContextFile, ProjectContext,
-    PromptBuildError, SystemPromptBuilder, FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    load_on_demand_constraints, load_system_prompt, load_system_prompt_with_manifest, ContextFile,
+    ProjectContext, PromptBuildError, SystemPromptBuilder, FRONTIER_MODEL_NAME,
+    SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use redact::{redact_messages, redact_session, redact_text, REDACTED};
 pub use schedule::{

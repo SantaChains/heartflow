@@ -24,7 +24,7 @@
     },
     {
       "title": "CLI Reference",
-      "purpose": "crates/cli 的子命令面(chat/prompt/search/config/doctor/init/models/system-prompt)、全局参数与 -v/--version、-c/--config 显式配置文件层(高于项目/用户 config.toml)、doctor 的 --fix/--ai、config export [config|theme|keymap|settings|provider] 导出面、--resume 交互契约与退出码 0/1/2"
+      "purpose": "crates/cli 的子命令面(chat/prompt/search/config/doctor/init/models/system-prompt/capabilities)、全局参数与 -v/--version、-c/--config 显式配置文件层(高于项目/用户 config.toml)、doctor 的 --fix/--ai、config export [config|theme|keymap|settings|provider] 导出面、--resume 交互契约与退出码 0/1/2"
     },
     {
       "title": "REPL & Slash Commands",
@@ -36,7 +36,7 @@
     },
     {
       "title": "Context Engineering",
-      "purpose": ">50% 预压缩 summarize-then-compact、HEARTFLOW_AUTO_COMPACT_TOKENS 与 [provider] context_window、/pin 免疫、replay_verbatim_tail 注入折叠"
+      "purpose": ">50% 预压缩 summarize-then-compact、HEARTFLOW_AUTO_COMPACT_TOKENS 与 [provider] context_window、/pin 免疫、replay_verbatim_tail 注入折叠;§27 P1-P4 分级注入(context_budget.rs 大 AGENTS 章节索引+请求命中全文加载 ≤3节/6KB,manifest 观测 hf system-prompt --explain)、MCP 工具>24 延迟 schema+search_tools 元工具(Codex 四步协议)、可选提醒封顶 2 条/回合(一次性的 deferred 工具发现提醒与 Recent work、漂移短节,沉默默认)、hf capabilities 能力矩阵(system/shared/agent 三归属)"
     },
     {
       "title": "Sessions & History Store",

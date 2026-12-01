@@ -11,6 +11,7 @@
 //! sections run turns concurrently.
 
 use std::env;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -255,6 +256,12 @@ impl McpToolset {
             .map(|(server, tool)| format!("mcp__{}__{}", server.name, tool.name))
             .collect()
     }
+
+    /// Total advertised tools across every connected server (§27 P2): the
+    /// input to the deferral predicate.
+    pub(crate) fn tool_count(&self) -> usize {
+        self.servers.iter().map(|server| server.tools.len()).sum()
+    }
 }
 
 /// Routes tool calls between the native tools and connected MCP servers. The
@@ -314,6 +321,153 @@ impl AgentToolExecutor {
     }
 }
 
+/// MCP tools above this count are deferred (roadmap §27 P2): their schemas
+/// leave the per-request tools array and are materialized only through
+/// `search_tools`, so the prompt stops growing linearly with server tool
+/// counts. Native tools are the always-loaded core.
+pub(crate) const MCP_DEFERRED_THRESHOLD: usize = 24;
+/// Default number of matches `search_tools` returns.
+const SEARCH_TOOLS_DEFAULT_LIMIT: usize = 5;
+
+/// The §27 P2 discovery metatool: keyword search over deferred MCP tools that
+/// returns each hit's full call schema. Follows the Codex `tool_search`
+/// protocol: the result text carries everything needed to call the tool, and
+/// the tools array is not rebuilt — the model relies on the transcript.
+fn search_tools_spec() -> ToolSpec {
+    ToolSpec {
+        name: "search_tools".to_string(),
+        description: "Search deferred MCP tools by keyword. Returns each matching tool's full \
+             definition (name and input schema) so it can be called directly afterwards. \
+             mcp__ tools beyond the always-loaded core are deferred and must be discovered \
+             here before first use."
+            .to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords matched against tool names, descriptions and schema fields."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum matches to return (default 5)."
+                }
+            },
+            "required": ["query"]
+        }),
+    }
+}
+
+/// One deferred tool's searchable text: namespaced name, description and a
+/// flattened projection of the schema's property names and enum values, so a
+/// query on a parameter concept finds the tool that takes it.
+fn deferred_haystack(server: &str, tool: &McpTool) -> String {
+    let mut hay = format!("mcp__{server}__{} {}", tool.name, tool.description);
+    if let Some(properties) = tool
+        .input_schema
+        .get("properties")
+        .and_then(|value| value.as_object())
+    {
+        for (key, value) in properties {
+            hay.push(' ');
+            hay.push_str(key);
+            hay.push(' ');
+            hay.push_str(&value.to_string());
+        }
+    }
+    hay.to_lowercase()
+}
+
+impl AgentToolExecutor {
+    /// Total MCP tool count across servers.
+    fn mcp_tool_count(&self) -> usize {
+        self.mcp.tool_count()
+    }
+
+    /// Deferred flag: MCP schemas leave the request once the total crosses the
+    /// threshold. Never partial — either every MCP tool is advertised or the
+    /// set is deferred wholesale, so the model never sees an arbitrary subset.
+    fn mcp_deferred(&self) -> bool {
+        self.mcp_tool_count() > MCP_DEFERRED_THRESHOLD
+    }
+
+    /// `search_tools(query, limit)`: rank deferred tools by keyword overlap and
+    /// render the winners with their full input schemas.
+    fn run_search_tools(&self, input: &str) -> Result<String, ToolError> {
+        let views: Vec<(&str, &[McpTool])> = self
+            .mcp
+            .servers
+            .iter()
+            .map(|server| (server.name.as_str(), server.tools.as_slice()))
+            .collect();
+        search_deferred_tools(&views, input)
+    }
+}
+
+/// Pure core of `search_tools`, split out so tests can drive it without an
+/// MCP connection. Parses `{query, limit}`, ranks by keyword overlap over the
+/// searchable haystacks and renders complete call definitions.
+fn search_deferred_tools(servers: &[(&str, &[McpTool])], input: &str) -> Result<String, ToolError> {
+    let value: serde_json::Value = serde_json::from_str(input)
+        .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+    let query = value
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return Err(ToolError::new(
+            "search_tools needs a non-empty query".to_string(),
+        ));
+    }
+    let limit = value
+        .get("limit")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(SEARCH_TOOLS_DEFAULT_LIMIT, |limit| {
+            limit.clamp(1, 20) as usize
+        });
+    let tokens: Vec<&str> = query
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| token.len() >= 2)
+        .collect();
+    if tokens.is_empty() {
+        return Err(ToolError::new(format!(
+            "query {query:?} has no searchable keywords"
+        )));
+    }
+    let mut scored: Vec<(usize, String, &McpTool)> = servers
+        .iter()
+        .flat_map(|(server, tools)| tools.iter().map(move |tool| (*server, tool)))
+        .map(|(server, tool)| {
+            let hay = deferred_haystack(server, tool);
+            let score = tokens
+                .iter()
+                .map(|token| hay.matches(token).take(4).count())
+                .sum();
+            (score, format!("mcp__{server}__{}", tool.name), tool)
+        })
+        .filter(|(score, _, _)| *score > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if scored.is_empty() {
+        return Ok(format!(
+            "No deferred MCP tool matches {query:?}. Deferred tools stay hidden until \
+             discovered here; the always-loaded native tools cover common operations."
+        ));
+    }
+    let mut out = String::from("Matching tools (call by name; schemas are complete):");
+    for (_, name, tool) in scored.into_iter().take(limit) {
+        let _ = write!(
+            out,
+            "\n\n{name} — {}\ninput_schema: {}",
+            tool.description,
+            serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".to_string())
+        );
+    }
+    Ok(out)
+}
+
 impl ToolExecutor for AgentToolExecutor {
     fn set_web_access(&self, access: u8) {
         self.native.web_access.store(access, Ordering::Relaxed);
@@ -324,6 +478,11 @@ impl ToolExecutor for AgentToolExecutor {
     }
 
     fn execute(&self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+        // Host-reserved name: an MCP server can never shadow it because every
+        // MCP tool is namespaced behind the `mcp__` prefix checked below.
+        if tool_name == "search_tools" {
+            return self.run_search_tools(input);
+        }
         if let Some(route) = tool_name.strip_prefix("mcp__") {
             return self.call_mcp(route, input);
         }
@@ -343,6 +502,10 @@ impl ToolExecutor for AgentToolExecutor {
     }
 
     fn is_concurrent_safe(&self, tool_name: &str) -> bool {
+        if tool_name == "search_tools" {
+            // Pure read over the in-memory deferred catalog.
+            return true;
+        }
         if tool_name.starts_with("mcp__") {
             // A namespaced MCP tool overlaps only when it (or its server) is
             // annotated read-only; mutating tools run alone. Reuses the same
@@ -358,6 +521,13 @@ impl ToolExecutor for AgentToolExecutor {
 
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.native.specs();
+        // §27 P2: past the threshold, MCP schemas stop riding every request.
+        // `search_tools` materializes them on demand instead; the prompt stops
+        // growing linearly with the server fleet.
+        if self.mcp_deferred() {
+            specs.push(search_tools_spec());
+            return specs;
+        }
         for server in &self.mcp.servers {
             for tool in &server.tools {
                 let mut input_schema = tool.input_schema.clone();
@@ -467,4 +637,108 @@ pub(crate) fn expand_env_vars(value: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::{search_deferred_tools, search_tools_spec, MCP_DEFERRED_THRESHOLD};
+    use mcp::McpTool;
+
+    fn tool(name: &str, description: &str, schema: serde_json::Value) -> McpTool {
+        McpTool {
+            name: name.to_string(),
+            description: description.to_string(),
+            input_schema: schema,
+            read_only: false,
+        }
+    }
+
+    fn fleet(count: usize) -> Vec<McpTool> {
+        (0..count)
+            .map(|index| {
+                tool(
+                    &format!("tool_{index}"),
+                    &format!("utility number {index}"),
+                    serde_json::json!({"type": "object", "properties": {}}),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_tool_by_name_description_and_schema_field() {
+        let tools = vec![
+            tool(
+                "send_email",
+                "Send an email via SMTP",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"recipient": {"type": "string"}}
+                }),
+            ),
+            tool(
+                "resize_image",
+                "Scale a picture",
+                serde_json::json!({"type": "object"}),
+            ),
+        ];
+        let servers = vec![("mailer", tools.as_slice())];
+        let by_name = search_deferred_tools(&servers, r#"{"query":"send_email"}"#).expect("ok");
+        assert!(by_name.contains("mcp__mailer__send_email"));
+        let by_schema = search_deferred_tools(&servers, r#"{"query":"recipient"}"#).expect("ok");
+        assert!(by_schema.contains("send_email"));
+        assert!(!by_schema.contains("resize_image"));
+    }
+
+    #[test]
+    fn renders_complete_schema_and_respects_limit() {
+        let tools: Vec<McpTool> = (0..8)
+            .map(|index| {
+                tool(
+                    &format!("query_database_{index}"),
+                    "database search",
+                    serde_json::json!({"type": "object"}),
+                )
+            })
+            .collect();
+        let servers = vec![("db", tools.as_slice())];
+        let out = search_deferred_tools(&servers, r#"{"query":"database","limit":2}"#).expect("ok");
+        assert_eq!(out.matches("mcp__db__query_database_").count(), 2);
+        assert!(out.contains("input_schema"));
+    }
+
+    #[test]
+    fn no_match_reports_silence_not_error() {
+        let tools = fleet(3);
+        let servers = vec![("x", tools.as_slice())];
+        let out = search_deferred_tools(&servers, r#"{"query":"nonexistent"}"#).expect("ok");
+        assert!(out.contains("No deferred MCP tool matches"));
+    }
+
+    #[test]
+    fn empty_query_is_an_error() {
+        let tools = fleet(3);
+        let servers = vec![("x", tools.as_slice())];
+        assert!(search_deferred_tools(&servers, r#"{"query":""}"#).is_err());
+        assert!(search_deferred_tools(&servers, r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn metatool_schema_requires_query() {
+        let spec = search_tools_spec();
+        assert_eq!(spec.name, "search_tools");
+        assert_eq!(
+            spec.input_schema
+                .get("required")
+                .and_then(|value| value.as_array()),
+            Some(&vec![serde_json::Value::String("query".to_string())])
+        );
+    }
+
+    #[test]
+    fn threshold_is_conservative_but_not_aggressive() {
+        // The deferral contract must engage well before prompt growth becomes
+        // the dominant cost, yet small fleets (the common case) stay verbatim.
+        assert!((16..=48).contains(&MCP_DEFERRED_THRESHOLD));
+    }
 }

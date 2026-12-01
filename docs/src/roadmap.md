@@ -30,7 +30,7 @@
 > | §24 长回答静默截断 | P1 落地 | 四条路径（OpenAI/Anthropic × 流式/非流）映射 finish_reason/stop_reason → Truncated，通知在 MessageStop 前仅发一次、文案可行动（2026-11-30）；P2 usage 显示 out N/上限 → P3 预算评估 |
 > | §25 系统提示词 v2 | 复盘+调研定案 | P1 信任边界/完成判据/去冗余；P2 八场景回放验证 |
 > | §26 记忆 / 会话 / 项目上下文 | P0+P1 落地 | P0 当前请求保护 + 任务归请求 + mission 让位（`dad8298`）；P1 cwd/provider 元数据 + 任务账本落盘恢复 + 项目上下文刷新（2026-11-30，见 `roadmap-designs-pending.md` §26 末）；P2 摘要开关与复用；真机冒烟待陪测 |
-> | §27 分级上下文注入与能力分层 | 调研定案 | P0 manifest + hash 去重（已落地，见 `dad8298`）；P1 T0–T3 分层与按需加载；P2 deferred 工具；P3 主动提醒 |
+> | §27 分级上下文注入与能力分层 | P0-P4 落地 | P0 manifest+hash 去重（`dad8298`）；P1 章节索引+请求命中加载（实测 -84%）；P2 deferred schema+search_tools；P3 提醒封顶+冷却；P4 能力矩阵+权限不变量（2026-12-01，见 designs-pending §27 末）；真机陪测待做 |
 > | §28 搜索与网页工具升级 | P0 落地 | URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算已落地（2026-11-30，见 `roadmap-designs-pending.md` §28 末）；下一步 P1：capability 注册表 / 退避与 Retry-After / robots 与缓存 / 站点适配器 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |

@@ -485,25 +485,80 @@ pub(crate) fn build_turn_context(
     state: &SessionShared,
     missions: &[Mission],
     has_user_input: bool,
+    request: &str,
 ) -> Option<String> {
     let mission_section = turn_reminder_with_input(missions, has_user_input);
     // C-1 mode segment: the session's permission mode carries its own contract
     // (plan token-frugal / spec research-first / loop autonomous drive).
     let mode_section = mode_prompt_segment(&crate::storage::lock_state(state).mode);
     let task_section = task_ledger_section(state);
-    let drift_section = workspace_drift_note(state);
-    let recent_section = recent_work_section(state);
+    // §27 P3 reminder controller: optional reminders are silent by default,
+    // priority-ordered and capped per turn. Core sections above always ride;
+    // these compete for the remaining slots, so a noisy turn cannot stack
+    // every advisory at once.
+    let optional = optional_reminders(state);
+    // §27 P1 T3: full text of the constraint sections this request matches.
+    // Recomputed every turn on purpose — turn context never persists into the
+    // transcript, so last turn's hits are invisible to this turn's model.
+    let on_demand = on_demand_constraints(request);
     let sections: Vec<String> = [
         mission_section,
         mode_section.map(str::to_string),
         task_section,
-        recent_section,
-        drift_section,
+        optional,
+        on_demand,
     ]
     .into_iter()
     .flatten()
     .collect();
     (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// Optional per-turn reminders (§27 P3), capped to [`MAX_OPTIONAL_REMINDERS`]
+/// after priority ordering. Each entry is gated by its own predicate and
+/// cooldown ledger; the cap is the last line of defense, so even three
+/// simultaneously-armed advisories inject at most two.
+const MAX_OPTIONAL_REMINDERS: usize = 2;
+
+fn optional_reminders(state: &SessionShared) -> Option<String> {
+    let sections: Vec<String> = [
+        deferred_tools_reminder(state),
+        recent_work_section(state),
+        workspace_drift_note(state),
+    ]
+    .into_iter()
+    .flatten()
+    .take(MAX_OPTIONAL_REMINDERS)
+    .collect();
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// §27 P2/P3: one-shot reminder that MCP discovery is deferred. Predicated on
+/// the session's toolset crossing the deferral threshold; the cooldown ledger
+/// (`tools_reminder_shown`) keeps it to a single injection per session.
+fn deferred_tools_reminder(state: &SessionShared) -> Option<String> {
+    let mut guard = crate::storage::lock_state(state);
+    if !guard.deferred_tools_active || guard.tools_reminder_shown {
+        return None;
+    }
+    guard.tools_reminder_shown = true;
+    Some(
+        "Tool discovery is deferred for this session: MCP tools beyond the native core \
+         are not listed in the toolset. Call search_tools(query) to materialize a tool's \
+         full definition before calling it."
+            .to_string(),
+    )
+}
+
+/// §27 P1: the request-driven full text of workspace constraint sections.
+/// Silent when the request is empty (a pure continuation turn) or matches
+/// nothing — the T1 index already advertises every section.
+fn on_demand_constraints(request: &str) -> Option<String> {
+    if request.trim().is_empty() {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    runtime::load_on_demand_constraints(cwd, request)
 }
 
 /// The todo ledger's projection (§26 P1.5): carried into every turn's context
@@ -626,7 +681,7 @@ pub(crate) async fn run_turn_interactive(
     // §26 P1: the per-turn projection (mission reminder, mode contract, task
     // ledger, workspace drift) is assembled in one place and shared with the
     // TUI host, so the two surfaces cannot drift.
-    let merged = build_turn_context(state, &missions, has_user_input);
+    let merged = build_turn_context(state, &missions, has_user_input, input_text);
     runtime.set_turn_context(merged);
     // D1.2 mid-turn half: arm the token guard with the single active
     // mission's remaining budget (uncapped when there is none).
@@ -794,14 +849,14 @@ mod tests {
         ));
         // Nothing written and no missions: the first call only establishes the
         // workspace baseline, silently.
-        assert_eq!(build_turn_context(&state, &[], true), None);
+        assert_eq!(build_turn_context(&state, &[], true, ""), None);
 
         // The ledger's projection rides every turn once something is written.
         crate::storage::lock_state(&state)
             .todo
             .write(r#"{"todos":[{"content":"fix parser","status":"in_progress"}]}"#)
             .expect("seed ledger");
-        let context = build_turn_context(&state, &[], true).expect("task section");
+        let context = build_turn_context(&state, &[], true, "").expect("task section");
         assert!(context.contains("Task ledger"), "{context}");
         assert!(context.contains("fix parser"), "{context}");
 
@@ -814,12 +869,83 @@ mod tests {
             entry.hash ^= 1;
         }
         crate::storage::lock_state(&state).context_inventory = Some(baseline);
-        let note = build_turn_context(&state, &[], true).expect("drift note");
+        let note = build_turn_context(&state, &[], true, "").expect("drift note");
         assert!(note.contains("Workspace context changed"), "{note}");
         assert!(note.contains("git"), "{note}");
-        let next = build_turn_context(&state, &[], true).expect("task section");
+        let next = build_turn_context(&state, &[], true, "").expect("task section");
         assert!(!next.contains("Workspace context changed"), "{next}");
         assert!(next.contains("Task ledger"), "{next}");
+    }
+
+    #[test]
+    fn deferred_tools_reminder_fires_once_then_stays_silent() {
+        let state: crate::storage::SessionShared = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::storage::SessionState::default(),
+        ));
+        {
+            let mut guard = crate::storage::lock_state(&state);
+            guard.deferred_tools_active = true;
+            guard
+                .todo
+                .write(r#"{"todos":[{"content":"x","status":"pending"}]}"#)
+                .expect("seed");
+        }
+        let first = build_turn_context(&state, &[], true, "").expect("reminder rides");
+        assert!(first.contains("search_tools"), "{first}");
+        // Cooldown ledger: the second turn stays silent about discovery.
+        let second = build_turn_context(&state, &[], true, "").expect("task section");
+        assert!(!second.contains("search_tools"), "{second}");
+    }
+
+    #[test]
+    fn optional_reminders_cap_at_two_even_when_three_are_armed() {
+        let state: crate::storage::SessionShared = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::storage::SessionState::default(),
+        ));
+        // Arm all three optional advisories: deferred discovery, recent work,
+        // and workspace drift.
+        {
+            let mut guard = crate::storage::lock_state(&state);
+            guard.deferred_tools_active = true;
+            guard
+                .todo
+                .write(r#"{"todos":[{"content":"x","status":"pending"}]}"#)
+                .expect("seed ledger");
+            guard.turn_summaries.push(runtime::TurnSummaryRecord {
+                at: 1,
+                goal: "did things".to_string(),
+                changed: Vec::new(),
+                commands: Vec::new(),
+                open: Vec::new(),
+                next: String::new(),
+            });
+            guard.turn_summaries_inject_pending = true;
+        }
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut baseline = runtime::workspace_context_inventory(&cwd, crate::storage::home_dir())
+            .expect("inventory");
+        if let Some(entry) = baseline.iter_mut().find(|entry| entry.label == "git") {
+            entry.hash ^= 1;
+        }
+        crate::storage::lock_state(&state).context_inventory = Some(baseline);
+
+        let first = build_turn_context(&state, &[], true, "").expect("reminders ride");
+        assert!(first.contains("search_tools"), "priority 1: {first}");
+        assert!(first.contains("Recent work"), "priority 2: {first}");
+        // The cap drops the lowest-priority advisory this turn.
+        assert!(
+            !first.contains("Workspace context changed"),
+            "capped: {first}"
+        );
+
+        // Both one-shot advisories are consumed; the capped drift note was
+        // dropped (its baseline refreshed during the first call), so the next
+        // turn carries only the core task ledger.
+        let second = build_turn_context(&state, &[], true, "").expect("task section");
+        assert!(!second.contains("search_tools"));
+        assert!(!second.contains("Recent work"));
+        assert!(!second.contains("Workspace context changed"));
+        assert!(second.contains("Task ledger"), "{second}");
     }
 
     #[test]

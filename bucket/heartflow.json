@@ -14,6 +14,7 @@
     "会话续接: hf --resume 重开历史会话;REPL 里 /sessions [F] 列出已存会话(开场消息主题打头,可过滤),/open N|TOPIC 按编号或开场消息主题匹配跳回。详见 https://github.com/SantaChains/heartflow",
     "回合遥测: 每回合末 usage 行显示上下文占用(进度条+余量,可 [status] 配置开关)/cache 命中率/会话累计;模型在 provider.toml 配了成对 price_in/price_out(USD 每 M tokens)再追加 req/session 成本估算;unix 终端发 OSC 133 标记与 kitty 键盘协议(Shift+Enter 换行);markdown 渲染含表格/分割线/主题化代码块高亮(Dracula 等主题一键切换)。",
     "回合摘要: /summary off|brief|detailed 控制回合末确定性摘要(默认 brief,写 [summary] mode 到 config.toml);brief 先打印目标/改动文件/跑过的命令与结果/未完成项/下一步再落进会话快照,恢复会话时注入「已完成,勿重做」避免重复劳动;detailed 暂等同 brief。",
+    "分级上下文注入(§27): 大 AGENTS.md(>8KB 带 ## 标题)只注入章节索引(路径+行号+首句),正文按当前请求关键词命中后注入全文(≤3节/6KB每回合);MCP 工具超 24 个时 schema 延迟加载,search_tools 元工具按关键词物化完整定义;可选提醒(工具发现/最近工作/工作区漂移)每回合封顶 2 条,沉默默认;hf capabilities 打印系统能力矩阵。",
     "内置 provider: deepseek/zai(智谱国际)/zhipu/kimi/qwen/openai/anthropic 七家,各绑定专属密钥环境变量;基址可被 {NAME}_BASE_URL 环境变量重定向(如 DEEPSEEK_BASE_URL,位于显式 config base_url 之下、内置默认之上)。",
     "配置优先级: CLI 参数(--provider/--model)> -c/--config 显式文件 > 项目 .heartflow/config.toml > 用户 ~/.heartflow/config.toml > {NAME}_BASE_URL 基址重定向 > 内置 provider 表 > 环境变量; -c/--config 仅提升 config.toml 一面,不影响 theme/keymap/settings/provider。",
     "联网搜索: web_search 默认并行查 DuckDuckGo 与 Bing,按倒数排名融合并做 URL 归一去重(跟踪参数/锚点/尾斜杠/locale 前缀变体只算一条),每条结果带命中引擎与排名;失败的引擎在 failed 里点名原因并进入冷却,不静默替换;HEARTFLOW_SEARCH_ENGINES 可改引擎清单(如 ddg,bing,searxng:https://你的实例)。",

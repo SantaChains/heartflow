@@ -34,6 +34,8 @@ pub(crate) enum Action {
         date: String,
         explain: bool,
     },
+    /// Print the §27 P4 capability matrix: system guarantees vs agent judgment.
+    PrintCapabilities,
     ResumeSession {
         session_path: Option<PathBuf>,
         command: Option<String>,
@@ -163,6 +165,8 @@ pub(crate) enum Command {
     },
     /// Print the assembled system prompt.
     SystemPrompt(SystemPromptArgs),
+    /// Print the capability matrix (§27 P4): system guarantees vs agent judgment.
+    Capabilities,
     /// Manage configuration (export/import).
     Config(ConfigArgs),
     /// Diagnose configuration, directories, and provider resolution.
@@ -302,6 +306,7 @@ impl Cli {
                     explain: args.explain,
                 })
             }
+            Some(Command::Capabilities) => Ok(Action::PrintCapabilities),
             Some(Command::Config(cfg)) => Ok(Action::Config {
                 action: match cfg.action {
                     ConfigCommand::Export { surface, output } => {

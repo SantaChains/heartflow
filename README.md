@@ -72,6 +72,7 @@ CLI 用法。
     hf init [--force]                                生成 AGENTS.md 骨架
     hf --provider NAME models [--balance]            列模型，发现的模型回写目录
     hf system-prompt [--cwd PATH] [--date YYYY-MM-DD] 打印系统提示词
+    hf capabilities                                 打印能力矩阵（系统保证 vs Agent 判断）
     hf -v | -V | --version                           打印版本号
 
 exit code 为 0 成功、1 运行时或 provider 错误、2 用法错误。--provider 与 --model 是全局 flag，须置于子命令之前。完整语义见 cli.md。

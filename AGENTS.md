@@ -87,6 +87,7 @@ CI 有三条链。release.yml 负责发版。docs.yml 负责文档站，仅当 d
     search <QUERY...> [--limit N=20] [--json]
     acp
     system-prompt [--cwd PATH] [--date YYYY-MM-DD]
+    capabilities
     config export [SURFACE=config|theme|keymap|settings|provider] [--output FILE]
     config import FILE
     doctor [--fix] [--ai]
@@ -259,7 +260,9 @@ ConfigWatcher 在 crates/cli/src/config.rs，每回合边界按 mtime 逐面探�
 
 磁盘转录不等于注入视图。crates/runtime/src/conversation.rs 的 build_replay_messages 把超出 replay_verbatim_tail（默认 12）条的旧 tool_result 正文折成占位，落盘仍存全文。tool_use 与 tool_result 的配对与顺序不可破。/pin 标记的消息逐字存活于压缩之后。窗口压缩阈值取半窗，即大于 50%，采用 summarize-then-compact。
 
-回合上下文是单一出口。REPL 与 TUI 两宿主都经 crates/cli/src/turn.rs 的 build_turn_context 组装回合投影——mission 提醒、mode 契约、todo 账本投影（Task ledger 段，压缩后模型靠它看任务状态）、工作区漂移短节——禁止宿主各自拼接。工作区漂移由 runtime::workspace_context_inventory 在回合边界比对（AGENTS/rules/skills/memory/git，内容 hash），第一条建立基线不提示，其后每次漂移提示一次并刷新基线。
+回合上下文是单一出口。REPL 与 TUI 两宿主都经 crates/cli/src/turn.rs 的 build_turn_context 组装回合投影——mission 提醒、mode 契约、todo 账本投影（Task ledger 段，压缩后模型靠它看任务状态）、可选提醒组、按请求命中的约束全文——禁止宿主各自拼接。工作区漂移由 runtime::workspace_context_inventory 在回合边界比对（AGENTS/rules/skills/memory/git，内容 hash），第一条建立基线不提示，其后每次漂移提示一次并刷新基线。可选提醒（§27 P3）：deferred 工具发现提醒（一次性）、recent work（恢复后一次）、工作区漂移（每次漂移一次）三者按优先级封顶 2 条/回合，沉默默认。
+
+分级注入（§27 P1-P4，2026-12-01 落地）：超 8KB 且带 ## 标题的 AGENTS.md 注入改为章节索引（路径+行号区间+首句 gist）+ 显式 read_file 契约，正文由 build_turn_context 按当前请求关键词命中后注入全文（≤3 节、6KB/回合）；小文件与无标题大文件保持全文注入。MCP 工具超 24 个时 schema 不再逐请求下发，改由 search_tools 元工具按需物化（Codex tool_search 四步协议：schema 进 tool_result，tools 数组不重建）。hf capabilities 输出系统能力矩阵（system 保证 vs agent 判断）；权限不变量测试坐实 AGENTS.md 内容永远进不了权限判定输入。实测本仓注入 42,439 → 6,778 字节（-84%）。实现面 crates/runtime/src/context_budget.rs、capabilities.rs，crates/cli/src/tool_exec.rs、turn.rs。
 
 ## 代码约定
 

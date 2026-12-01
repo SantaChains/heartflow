@@ -19,6 +19,7 @@ hf doctor [--fix] [--ai]                          诊断环境（含历史库完
 hf init [--force]                                 在当前目录生成 AGENTS.md 指令骨架（已存在不动，--force 覆盖）
 hf --provider NAME models [--balance]             provider 自举：列模型、报当前模型上下文窗口，发现的模型回写进 ~/.heartflow/provider.toml 目录；--balance 才查余额（省额度）
 hf system-prompt [--cwd PATH] [--date YYYY-MM-DD] 打印系统提示词
+hf capabilities                                 打印能力矩阵（§27 P4）：system 保证 vs agent 判断，每条附代码位置
 hf acp                                            服务一条 ACP v1 stdio 连接（§20）：Zed/T3 Code/Orca/JetBrains/自研 GUI 等 ACP 客户端驱动 hf 作为 agent；权限由客户端裁决（acp 模式），stdout 纯 JSON-RPC，日志走 stderr
 hf -v | -V | --version                            打印版本号
 ```

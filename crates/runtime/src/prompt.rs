@@ -481,11 +481,34 @@ fn render_project_context(project_context: &ProjectContext) -> String {
     lines.join("\n")
 }
 
+/// Files at or below this size stay verbatim: an index would cost more than it
+/// saves. Above it, a file with `##` headings projects to a section index and
+/// its full text loads on demand in T3 (roadmap §27 P1). A large file with no
+/// headings cannot be indexed without losing content, so it stays verbatim.
+const MAX_INLINE_INSTRUCTION_BYTES: usize = 8 * 1024;
+
 fn render_instruction_files(files: &[ContextFile]) -> String {
     let mut sections = vec!["Project instructions.".to_string()];
     for file in files {
-        sections.push(format!("From {}:", file.path.display()));
-        sections.push(file.content.trim().to_string());
+        let display = file.path.display().to_string();
+        if file.content.len() <= MAX_INLINE_INSTRUCTION_BYTES {
+            sections.push(format!("From {display}:"));
+            sections.push(file.content.trim().to_string());
+            continue;
+        }
+        let cut = crate::context_budget::split_sections(&display, &file.content);
+        if cut.is_empty() {
+            // Nothing to index: full injection is the only lossless option.
+            sections.push(format!("From {display}:"));
+            sections.push(file.content.trim().to_string());
+            continue;
+        }
+        let index = crate::context_budget::build_index(
+            cut,
+            file.content.len(),
+            crate::context_budget::MAX_GIST_CHARS,
+        );
+        sections.push(crate::context_budget::render_index(&index));
     }
     sections.join("\n\n")
 }
@@ -570,6 +593,33 @@ pub fn load_system_prompt_with_manifest(
         builder.append_section(render_memory_section(&memory))
     };
     Ok(builder.build_with_manifest())
+}
+
+/// The §27 P1 T3 on-demand projection: match the current request against the
+/// indexed sections of the ancestor-chain instruction files and render the
+/// hits with their full text. Turn context is appended per request and never
+/// persists into the transcript, so this must be re-computed every turn —
+/// without it the model would lose sight of constraints it saw last turn.
+/// `None` when the request matches nothing (silent default).
+#[must_use]
+pub fn load_on_demand_constraints(cwd: impl Into<PathBuf>, request: &str) -> Option<String> {
+    let cwd = cwd.into();
+    let files = discover_instruction_files(&cwd).ok()?;
+    let documents: Vec<(String, String)> = files
+        .iter()
+        .map(|file| (file.path.display().to_string(), file.content.clone()))
+        .collect();
+    let (index, _) =
+        crate::context_budget::index_documents(&documents, crate::context_budget::MAX_GIST_CHARS);
+    if index.sections.is_empty() {
+        return None;
+    }
+    let hits = crate::context_budget::match_sections(
+        &index,
+        request,
+        crate::context_budget::MAX_ON_DEMAND_SECTIONS,
+    );
+    crate::context_budget::render_hits(&hits, crate::context_budget::MAX_ON_DEMAND_BYTES)
 }
 
 /// Per-file budget for one `MEMORY.md`. Each layer (user, then project) gets
@@ -942,6 +992,7 @@ mod tests {
     };
     use crate::agent_assets::{RuleFile, SkillSummary};
     use crate::config::ConfigLoader;
+    use std::fmt::Write as _;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1095,6 +1146,135 @@ mod tests {
 
         assert!(prompt.contains("Project rules"));
         assert!(prompt.contains("permissionMode"));
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn large_instruction_file_projects_to_index_without_losing_section_titles() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".git")).expect("git boundary dir");
+        // A file well over the inline threshold, with distinct ## sections.
+        let mut body = String::new();
+        for index in 0..60 {
+            let _ = write!(
+                body,
+                "## 第{}节 主题{}\n{} 这段是重复的正文填充，用来验证全文不再注入。\n\n",
+                index,
+                index,
+                "x".repeat(300)
+            );
+        }
+        fs::write(root.join("AGENTS.md"), &body).expect("write large instructions");
+        assert!(body.len() > super::MAX_INLINE_INSTRUCTION_BYTES * 2);
+
+        let (sections, manifest) =
+            super::load_system_prompt_with_manifest(&root, &root, "2026-03-31", "linux", "6.8")
+                .expect("system prompt should load");
+        let prompt = sections.join("\n\n");
+
+        // The section index is present with its explicit read contract.
+        assert!(prompt.contains("Workspace constraint index"));
+        assert!(prompt.contains("read_file"));
+        assert!(prompt.contains("第59节 主题59"));
+        // The filler body itself is gone: injection is a fraction of the file.
+        assert!(!prompt.contains("x".repeat(300).as_str()));
+        let injected = manifest
+            .sections
+            .iter()
+            .find(|section| section.id == "instruction_files")
+            .expect("instruction_files section exists");
+        assert!(
+            injected.bytes < body.len() / 2,
+            "index {} bytes should be far smaller than {} byte file",
+            injected.bytes,
+            body.len()
+        );
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn on_demand_constraints_load_matched_section_full_text() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".git")).expect("git boundary dir");
+        let mut body = String::from("# Guide\n\n");
+        for index in 0..60 {
+            let _ = write!(
+                body,
+                "## 第{}节 主题{}\n{} 正文填充 {}。\n\n",
+                index,
+                index,
+                "y".repeat(300),
+                if index == 42 {
+                    "发布流程专项说明"
+                } else {
+                    "无关填充"
+                }
+            );
+        }
+        fs::write(root.join("AGENTS.md"), &body).expect("write large instructions");
+
+        let hit = super::load_on_demand_constraints(&root, "如何走发布流程")
+            .expect("one section should match");
+        assert!(
+            hit.contains("发布流程专项说明"),
+            "matched section body loaded"
+        );
+        assert!(hit.contains("AGENTS.md"));
+        // Only the matched section, never the whole file.
+        assert!(
+            hit.len() < body.len() / 2,
+            "on-demand text {} bytes should be a fraction of the {} byte file",
+            hit.len(),
+            body.len()
+        );
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn on_demand_constraints_silent_when_nothing_matches_or_request_empty() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".git")).expect("git boundary dir");
+        let mut body = String::new();
+        for index in 0..60 {
+            let _ = write!(
+                body,
+                "## 第{}节 主题{}\n{} 正文。\n\n",
+                index,
+                index,
+                "y".repeat(300)
+            );
+        }
+        fs::write(root.join("AGENTS.md"), &body).expect("write large instructions");
+
+        assert!(super::load_on_demand_constraints(&root, "").is_none());
+        assert!(super::load_on_demand_constraints(&root, "zzz qqq").is_none());
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn small_instruction_file_stays_verbatim() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".git")).expect("git boundary dir");
+        fs::write(root.join("AGENTS.md"), "## 小文件\n一句话规则。").expect("write");
+        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
+            .expect("load")
+            .join("\n\n");
+        assert!(prompt.contains("一句话规则。"));
+        assert!(!prompt.contains("Workspace constraint index"));
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn large_file_without_headings_stays_verbatim() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".git")).expect("git boundary dir");
+        let body = "a".repeat(super::MAX_INLINE_INSTRUCTION_BYTES * 2);
+        fs::write(root.join("AGENTS.md"), &body).expect("write");
+        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
+            .expect("load")
+            .join("\n\n");
+        assert!(prompt.contains(&body));
+        assert!(!prompt.contains("Workspace constraint index"));
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 

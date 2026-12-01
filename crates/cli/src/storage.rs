@@ -137,6 +137,15 @@ pub(crate) struct SessionState {
     /// a newest-`at` marker) is what keeps `/effort` runtime rebuilds and live
     /// turns from re-injecting a section already in the transcript.
     pub(crate) turn_summaries_inject_pending: bool,
+    /// MCP tools exceeded the deferral threshold this session (§27 P2), so
+    /// `search_tools` discovery applies. Computed at runtime build; `false`
+    /// means every tool is advertised verbatim and no reminder is due.
+    pub(crate) deferred_tools_active: bool,
+    /// Whether the deferred-discovery reminder (§27 P3) has been injected
+    /// once. Cooldown ledger: the reminder fires on the first turn after the
+    /// flag is armed, then stays silent — repeating it every turn would be the
+    /// noise the reminder controller exists to prevent.
+    pub(crate) tools_reminder_shown: bool,
     /// Append-only segment writer for this conversation. Created lazily by
     /// [`ensure_journal`] when a runtime is built; shared by every runtime
     /// rebuild so there is exactly one writer (and one open file) per session.
@@ -162,6 +171,8 @@ impl Default for SessionState {
             context_inventory: None,
             turn_summaries: Vec::new(),
             turn_summaries_inject_pending: false,
+            deferred_tools_active: false,
+            tools_reminder_shown: false,
             journal: None,
         }
     }

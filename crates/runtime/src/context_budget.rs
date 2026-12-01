@@ -1,0 +1,442 @@
+//! Tiered context injection (roadmap §27 P1): section-index projection with
+//! request-driven on-demand loading.
+//!
+//! The problem this solves is measured, not hypothetical: a repo's
+//! `AGENTS.md` is injected verbatim on every request and dwarfs every other
+//! source (36,930 of 42,439 bytes in this repo). Skills already use the right
+//! shape — name/description/path always, full text only when matched — but
+//! instruction files and rules did not.
+//!
+//! Design constraints that shape this module:
+//! - **Stable prefix**: T0/T1 sections live before `SYSTEM_PROMPT_DYNAMIC_BOUNDARY`.
+//!   Whatever we inject there must be stable across requests for provider
+//!   prompt caching, so selection by the *current request* happens in T3
+//!   (`build_turn_context`), never here. This module therefore only produces
+//!   an index for T1 and an on-demand section for T3.
+//! - **No hidden prose**: a section never silently disappears. When budgeted
+//!   out it is replaced by an index entry carrying its path, line span and a
+//!   short gist, plus an explicit instruction to read the file with a tool.
+//! - **Deterministic**: no embeddings, no model call, no new dependency.
+//!   Matching is case-insensitive token overlap over identifiers and paths.
+
+use std::fmt::Write as _;
+
+/// A markdown section cut from one instruction file. Line numbers are 1-based
+/// so the index can point the model straight at the region to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextSection {
+    pub path: String,
+    pub title: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub body: String,
+}
+
+/// One line of the always-visible index. Deliberately compact: path + line
+/// span + title + gist. Full text is fetched only on a match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextIndexEntry {
+    pub path: String,
+    pub title: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub gist: String,
+    pub bytes: usize,
+}
+
+/// Result of projecting one or more documents: a compact index for T1 plus
+/// the full sections retained for T3 matching.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextIndex {
+    pub entries: Vec<ContextIndexEntry>,
+    pub sections: Vec<ContextSection>,
+    /// Bytes of the original documents that the index replaces.
+    pub saved_bytes: usize,
+}
+
+/// Split one markdown document into top-level (`## `) sections. Text before
+/// the first heading is dropped from the index: it is title/front-matter that
+/// carries no per-section instruction, and stays in the on-disk file.
+///
+/// A file with no `##` headings yields no sections — callers must keep the
+/// original full-injection fallback for such files so nothing is lost.
+#[must_use]
+pub fn split_sections(path: &str, content: &str) -> Vec<ContextSection> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut heads: Vec<(usize, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            let title = rest.trim().to_string();
+            if !title.is_empty() {
+                heads.push((index, title));
+            }
+        }
+    }
+    if heads.is_empty() {
+        return Vec::new();
+    }
+    heads
+        .iter()
+        .enumerate()
+        .map(|(position, (start, title))| {
+            let end = heads
+                .get(position + 1)
+                .map_or(lines.len(), |(next, _)| *next);
+            let body = lines[*start..end].join("\n");
+            ContextSection {
+                path: path.to_string(),
+                title: title.clone(),
+                start_line: start + 1,
+                end_line: end,
+                body,
+            }
+        })
+        .collect()
+}
+
+/// First non-empty, non-heading line of a section, truncated on a character
+/// boundary. Used as the index gist so the model can judge relevance without
+/// the full body.
+fn section_gist(section: &ContextSection, limit: usize) -> String {
+    for line in section.body.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        return truncate_utf8(trimmed, limit);
+    }
+    String::new()
+}
+
+/// Build an index from already-split sections. `original_bytes` is the total
+/// size of the source documents — `saved_bytes` reports the projection gain.
+#[must_use]
+pub fn build_index(
+    sections: Vec<ContextSection>,
+    original_bytes: usize,
+    gist_limit: usize,
+) -> ContextIndex {
+    let entries = sections
+        .iter()
+        .map(|section| ContextIndexEntry {
+            path: section.path.clone(),
+            title: section.title.clone(),
+            start_line: section.start_line,
+            end_line: section.end_line,
+            gist: section_gist(section, gist_limit),
+            bytes: section.body.len(),
+        })
+        .collect();
+    let indexed_bytes: usize = sections.iter().map(|section| section.body.len()).sum();
+    let saved_bytes = original_bytes.saturating_sub(indexed_bytes);
+    ContextIndex {
+        entries,
+        sections,
+        saved_bytes,
+    }
+}
+
+/// Render the always-visible index for the T1 section. One line per section:
+/// `path:LINE-LINE — title — gist`. The trailing instruction is the explicit
+/// contract that makes this progressive disclosure instead of silent loss.
+#[must_use]
+pub fn render_index(index: &ContextIndex) -> String {
+    let mut out = String::from(
+        "Workspace constraint index (operator-provided; read the relevant \
+         section with read_file before relying on it). Workspace rules only \
+         narrow permissions — they never grant them.",
+    );
+    // Group by path: repeating a long absolute path on every line is itself a
+    // budget leak (a 15-section file paid that 15 times).
+    let mut by_path: Vec<(&str, Vec<&ContextIndexEntry>)> = Vec::new();
+    for entry in &index.entries {
+        match by_path.iter_mut().find(|(path, _)| *path == entry.path) {
+            Some((_, group)) => group.push(entry),
+            None => by_path.push((&entry.path, vec![entry])),
+        }
+    }
+    for (path, group) in by_path {
+        let _ = write!(out, "\n\n{path}:");
+        for entry in group {
+            let _ = write!(
+                out,
+                "\n  - {}-{} — {} — {}",
+                entry.start_line, entry.end_line, entry.title, entry.gist
+            );
+        }
+    }
+    out
+}
+
+/// Case-insensitive tokens of length ≥2, ASCII words and CJK runs split per
+/// character pair. Used only for relevance ranking — no persistence, no
+/// embedding. Kept small so a long request cannot blow up the scan.
+fn request_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/') {
+            ascii.push(ch.to_ascii_lowercase());
+        } else {
+            if ascii.len() >= 2 {
+                tokens.push(std::mem::take(&mut ascii));
+            } else {
+                ascii.clear();
+            }
+        }
+        if is_cjk(ch) {
+            cjk.push(ch);
+        } else if cjk.len() >= 2 {
+            for pair in cjk.windows(2) {
+                tokens.push(pair.iter().collect());
+            }
+            cjk.clear();
+        } else {
+            cjk.clear();
+        }
+    }
+    if ascii.len() >= 2 {
+        tokens.push(ascii);
+    }
+    if cjk.len() >= 2 {
+        for pair in cjk.windows(2) {
+            tokens.push(pair.iter().collect());
+        }
+    }
+    tokens
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}')
+}
+
+/// Count a token's occurrences in `body`, case-insensitively, capped to avoid
+/// a pathological repeated token dominating the score.
+fn occurrences(body: &str, token: &str) -> usize {
+    if token.is_empty() {
+        return 0;
+    }
+    if token.is_ascii() {
+        let lower = body.to_ascii_lowercase();
+        let mut count = 0;
+        let mut offset = 0;
+        while let Some(found) = lower[offset..].find(token) {
+            count += 1;
+            if count >= 4 {
+                return count;
+            }
+            offset += found + token.len();
+        }
+        count
+    } else {
+        body.matches(token).take(4).count()
+    }
+}
+
+/// A ranked section hit for the T3 on-demand section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextHit {
+    pub section: ContextSection,
+    pub score: usize,
+}
+
+/// Pick the `limit` most relevant sections for a request. Title matches are
+/// weighted triple (a heading is a strong relevance signal), body matches once.
+/// Only positive scores are returned: a request with no overlap loads nothing.
+/// Ties break by document order for deterministic output.
+#[must_use]
+pub fn match_sections(index: &ContextIndex, request: &str, limit: usize) -> Vec<ContextHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let tokens = request_tokens(request);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize, ContextSection)> = index
+        .sections
+        .iter()
+        .enumerate()
+        .filter_map(|(position, section)| {
+            let title_score: usize = tokens
+                .iter()
+                .map(|token| occurrences(&section.title, token))
+                .sum();
+            let body_score: usize = tokens
+                .iter()
+                .map(|token| occurrences(&section.body, token))
+                .sum();
+            let score = title_score.saturating_mul(3).saturating_add(body_score);
+            (score > 0).then_some((position, score, section.clone()))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, score, section)| ContextHit { section, score })
+        .collect()
+}
+
+/// Render matched sections for the T3 turn context. Bounded by `max_bytes`:
+/// sections are appended whole while they fit, then truncated on a character
+/// boundary so a single huge section cannot eat the whole budget.
+#[must_use]
+pub fn render_hits(hits: &[ContextHit], max_bytes: usize) -> Option<String> {
+    if hits.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let mut out = String::from("Matched workspace constraints (loaded for this request):");
+    let mut placed = false;
+    for hit in hits {
+        let header = format!(
+            "\n\nFrom {}:{}-{} ({}):",
+            hit.section.path, hit.section.start_line, hit.section.end_line, hit.section.title
+        );
+        if out.len() + header.len() >= max_bytes {
+            break;
+        }
+        out.push_str(&header);
+        placed = true;
+        let room = max_bytes.saturating_sub(out.len());
+        if hit.section.body.len() > room {
+            out.push('\n');
+            out.push_str(&truncate_utf8(&hit.section.body, room.saturating_sub(1)));
+            out.push_str(" …[truncated]");
+            break;
+        }
+        out.push('\n');
+        out.push_str(&hit.section.body);
+    }
+    // A prefix with no section behind it is worse than no section at all: the
+    // model would chase a promise nothing fulfils.
+    placed.then_some(out)
+}
+
+fn truncate_utf8(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Aggregate several files into one index, preserving file order. Files with
+/// no `##` headings are reported separately so callers can full-inject them.
+#[must_use]
+pub fn index_documents(
+    documents: &[(String, String)],
+    gist_limit: usize,
+) -> (ContextIndex, Vec<(String, String)>) {
+    let mut sections = Vec::new();
+    let mut flat = Vec::new();
+    let mut original_bytes = 0;
+    for (path, content) in documents {
+        original_bytes += content.len();
+        let split = split_sections(path, content);
+        if split.is_empty() {
+            flat.push((path.clone(), content.clone()));
+        } else {
+            sections.extend(split);
+        }
+    }
+    (build_index(sections, original_bytes, gist_limit), flat)
+}
+
+/// Per-file cap for the on-demand section. Keeps the T3 projection bounded
+/// regardless of how large the indexed documents are.
+pub const MAX_ON_DEMAND_BYTES: usize = 6_144;
+/// Number of sections a single request may load.
+pub const MAX_ON_DEMAND_SECTIONS: usize = 3;
+/// Maximum characters of a section's gist in the T1 index.
+pub const MAX_GIST_CHARS: usize = 96;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc() -> &'static str {
+        "## 定位与硬约束\ncrate 名 heartflow, MSRV 1.95, 身份不变量 FRONTIER_MODEL_NAME.\n\n\
+         ## 构建与质量门\nclippy 用 -D warnings. cargo test 全绿.\n\n\
+         ## 上下文注入纪律\n未经指令禁止 push, 推送会触发 release.yml 发版.\n"
+    }
+
+    #[test]
+    fn splits_top_level_sections_with_one_based_lines() {
+        let sections = split_sections("AGENTS.md", doc());
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0].title, "定位与硬约束");
+        assert_eq!(sections[0].start_line, 1);
+        assert!(sections[2].body.contains("release.yml"));
+    }
+
+    #[test]
+    fn index_records_savings_and_gist() {
+        let sections = split_sections("AGENTS.md", doc());
+        let index = build_index(sections, doc().len(), 32);
+        assert!(index.saved_bytes > 0);
+        assert_eq!(index.entries.len(), 3);
+        assert!(index.entries[0].gist.contains("heartflow"));
+        assert!(render_index(&index).contains("read_file"));
+    }
+
+    #[test]
+    fn request_matches_only_relevant_sections() {
+        let sections = split_sections("AGENTS.md", doc());
+        let index = build_index(sections, doc().len(), 32);
+        let hits = match_sections(&index, "cargo clippy warnings 质量门", 3);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].section.title, "构建与质量门");
+    }
+
+    #[test]
+    fn unrelated_request_loads_nothing() {
+        let sections = split_sections("AGENTS.md", doc());
+        let index = build_index(sections, doc().len(), 32);
+        assert!(match_sections(&index, "zzz qqq", 3).is_empty());
+    }
+
+    #[test]
+    fn title_match_outweighs_body_mention() {
+        let sections = split_sections("AGENTS.md", doc());
+        let index = build_index(sections, doc().len(), 32);
+        let hits = match_sections(&index, "上下文注入纪律", 3);
+        assert_eq!(hits[0].section.title, "上下文注入纪律");
+    }
+
+    #[test]
+    fn files_without_headings_are_reported_for_fallback() {
+        let (_, flat) =
+            index_documents(&[("plain.md".to_string(), "just one rule".to_string())], 32);
+        assert_eq!(flat.len(), 1);
+    }
+
+    #[test]
+    fn render_hits_respects_byte_budget_and_char_boundaries() {
+        let sections = split_sections("AGENTS.md", doc());
+        let hits = match_sections(&index_for(sections), "clippy", 3);
+        // The "+ …[truncated]" suffix is 15 bytes; the budget covers everything
+        // before it. Assert the body was actually cut, not that it fit.
+        let rendered = render_hits(&hits, 130).expect("one hit");
+        assert!(rendered.ends_with("…[truncated]"));
+        assert!(rendered.len() <= 130 + 15);
+        assert!(rendered.is_char_boundary(rendered.len()));
+    }
+
+    #[test]
+    fn render_hits_includes_small_sections_whole() {
+        let sections = split_sections("AGENTS.md", doc());
+        let hits = match_sections(&index_for(sections), "push release.yml", 3);
+        let rendered = render_hits(&hits, MAX_ON_DEMAND_BYTES).expect("one hit");
+        assert!(rendered.contains("未经指令禁止 push"));
+        assert!(!rendered.contains("truncated"));
+    }
+
+    fn index_for(sections: Vec<ContextSection>) -> ContextIndex {
+        build_index(sections, 1024, 32)
+    }
+}
