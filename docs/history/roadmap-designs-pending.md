@@ -1088,3 +1088,23 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 **明确不做**：REPL 全量异步重写（crossterm 事件循环与行编辑器整体重构，收益/风险比差，P0 最小并入即可）；steer 的回合中途打断注入（只在安全边界 drain，沿用 §11.2 裁决）；thinking 全文渲染进主输出流（干扰 markdown 块管线）。
 
 **分相**：P0 输入 + thinking 计数 → P1 输出契约注入 → P2 读取粒度 + subagent 合流。验收：长 reasoning 会话中可 Esc 中断、可键入 steer、spinner 显示思考计数；分析任务出现中间小结。
+
+## 36. jcode.sh 视觉语言移植：等宽极简站点/界面设计参考（2026-12-01 批次，一手抓取调研，低优先级）
+
+**调研方式**：抓取 `https://jcode.sh/` 原始 HTML（103KB）与 `site.css`（9.6KB）提取设计 token，非截图目测。
+
+**设计 token（site.css :root 实测）**：
+- 字体：全站等宽 JetBrains Mono（fallback ui-monospace/SFMono/Menlo）——终端工具品牌与排版一致性；字号阶梯 0.72/0.8/0.85/0.9/0.95/1.05/1.15/1.5/2/2.25/2.5rem
+- 配色：六阶灰阶双色体系——`--ink #111`（主文）/ `--muted #666`（次文）/ `--faint #999`（弱文）/ `--rule #ccc`（分隔线）/ `--wash #f4f4f4`（洗底）/ `--bg #fff`；无 accent 彩色，层级全靠灰阶与字重
+- 版式：单栏居中 `max-width: 860px`，正文限宽 `60ch`；圆角仅 8px/10px 两档 + 个别 2px
+- 分隔线签名细节：`linear-gradient(to right, transparent, var(--rule) 15%, var(--rule) 85%, transparent)`——两端 15% 淡出渐隐，克制感的核心来源；active 态只换 `--ink`
+- 内容结构：一句话定位 → curl 安装行 → 极少导航链接（6 个以内）→ 数据对比表（基准数据说话）→ 演示媒体 → FAQ
+
+**移植方向（hf 软件界面/官网/文档站通用）**：
+1. TUI/GUI 主题 token 对齐：六阶灰阶替代现有多彩 accent；分隔线/边框两端淡出在 GPUI/终端渲染层的等价实现
+2. 文档站（若立项）：860px 单栏 + 60ch 正文 + JetBrains Mono + curl 行首屏，信息密度优先于装饰
+3. README/文档排版沿用：基准数据表先行、导航链接收敛
+
+**明确不做**：全站暗色（jcode 主体亮色，hf 终端产品本身暗色，站点保持亮色对比即可）；引入彩色 accent（与 jcode 极简灰阶相悖）。
+
+**优先级**：P3 待评估——仅当 hf 官网/文档站立项或 GPUI GUI（§23）启动时作为视觉基准；不单独排期。
