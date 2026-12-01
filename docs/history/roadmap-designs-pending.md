@@ -894,3 +894,47 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 - **D30.6 fork 点选择面**：btw 默认 fork 在最新消息；SDK `resume_session_at`/codex fork_mode 式「从更早历史点分叉」是否提供？倾向 P2 再议。
 
 **依赖排序**：BranchSession 原语 → 侧聊面板（TUI）/`/btw`（REPL）与 `subagent` 工具 → QueueSource 扩展与 §1 D2 系列合流。§17 E1 文件锁先行（subagent 写面依赖）。
+
+**来源（2026-12-01 核实）**：上列 file:line；Claude Code 侧聊官方文档（https://code.claude.com/docs/en/desktop）；VS Code 1.110/1.113 更新日志（/fork、/side 语义）；pi-subagents 六项机制见 §1 与 `archive/pi-research/`。
+
+### 31. 会话中实时调参面与键位设计（2026-12-01 批次，盘点定案，部分已有）
+
+**需求回溯**：用户问——业界 agent 会话中给的实时调参（模式/权限/思考强度/联网等），hf 现状考量如何；快速修改与快捷键怎么设计；结合终端工具考量，不误碰常用键。
+
+**现状盘点（本仓一手核实）**：
+
+- **命令面全覆盖**：`/mode`（`slash.rs:516-540` → `set_runtime_mode_policy` 热生效）、`/web` 三态与 `/effort`（`slash.rs:2065-2152`，effort 持久化 profile）、`/model`、`/provider`、`/summary`、`/queue` 家族——业界问的四参数（模式/权限/effort/联网）命令面无缺口。
+- **键位面已是业界先进形态**：`crates/cli/src/keymap.rs` 15 个语义 Action（`keymap.rs:33-80`）——reducer 只认 Action 不认键；双层 `keymap.toml`（user → project，project 胜，`keymap.rs:455-460`）+ 敌意文件 fuzz（`:791-850`）+ turn 边界热重载 + `hf config export keymap`（`:349-365`）+ 抢占键位警告（`:384-404`）。默认绑定（`:226-289`）：Enter=Submit、Ctrl+S=Steer、Ctrl+C=Interrupt（双击）、Esc、Tab=ToggleFold、PgUp/PgDn=滚动、Ctrl+G=Guide、Ctrl+Q=QueuePanel、**Shift+Tab(BackTab)=CycleMode**（agent→plan→spec→loop）、**Ctrl+O=ToggleWeb**（on→off→local）、Ctrl+PgUp/PgDn=Prev/NextSection、Ctrl+T=NewSection、F1=Help（键位参考 overlay，mid-turn 可开，`help_rows` 显示实时绑定与键无关描述）。
+- **已知缺口**：① KI-007（`known-issues.md:87`）——CycleMode 切到 spec/loop 时权限策略被降级为 workspace-write，模式与权限的耦合链路有真 bug；② `/effort` 与 `/model` 无键（业界均有单键或面板：codex effort 键、opencode f2 model 循环、pi ctrl+p、Claude Meta+P）；③ 无 chord（leader）支持——键位面剩余空间有限时无法扩组合键；④ 状态常驻：当前 mode/effort/web/model 的常驻显示面待核实（对标 codex status line）；⑤ `/mode`/`/effort` 参数值的补全面待核实（editor 补全基建已在）。
+
+**业界实证**：
+
+- **Claude Code**（官方文档）：Shift+Tab 权限模式循环 auto→default→acceptEdits→plan（启用 bypassPermissions 时含之）；`chat:cycleMode` 官方键位可自定义（keybindings 文档按 context 分组）；Meta+P model picker、Meta+O fast mode；Ctrl+Z suspend 仅 Unix。
+- **codex**（`codex-rs/tui/src/keymap.rs`）：chat 域动作含 `interrupt_turn`/`decrease_reasoning_effort`/`increase_reasoning_effort`/`previous_permission_mode`/`next_permission_mode`/`edit_queued_message`（`:153-184`、`:358-365`）；effort 默认绑 `Ctrl+X +`/`Ctrl+X -`（chord，`keymap_setup/actions.rs:20-24`），权限模式默认**无绑定**（`:1948-1954`）；`RuntimeKeymap` 按 app/chord/chat/composer/approval 分域（`:75-102`），配置走 `tui.keymap.chat.*`（`:975-984`）。
+- **opencode**（`packages/tui/src/config/keybind.ts:41-322`）：leader `ctrl+x` + 150+ 动作集中定义；`agent.cycle: shift+tab`、`model.cycle_recent: f2/shift+f2`、`model.list: <leader>m`、`variant.cycle: ctrl+t`、`command.palette: ctrl+p`、which-key `ctrl+alt+k`（动态键位提示）。
+- **pi-mono**（`packages/tui/src/keybindings.ts:71-210` + `coding-agent/src/core/keybindings.ts`）：两层键位（tui 内核 48 动作 + declaration merging 可扩展；应用层 40 动作）——`app.thinking.cycle: shift+tab`、`app.model.cycleForward: ctrl+p`、`app.model.select: ctrl+l`、`app.interrupt: escape`；`KeybindingsManager` 运行时重绑 + 冲突检测（`:231-307`）；schema `additionalProperties: true` 允许插件注册键位。
+- **gemini-cli**（`packages/cli/src/ui/key/keyBindings.ts:17-405`）：Command 枚举 45 命令 9 类 + 默认键全表；`CYCLE_APPROVAL_MODE: shift+tab`（default→auto_edit→plan）、`TOGGLE_YOLO: ctrl+y`、`QUEUE_MESSAGE: tab`、HISTORY 用 `ctrl+p/ctrl+n`（Emacs 系）；配置支持 `-command` 解绑与带注释 JSON。
+- **同键不同语义的反例**（键位选型的警示）：shift+tab 在 Claude Code/gemini 是权限循环、opencode 是 agent 循环、pi 是 thinking 循环；ctrl+p 在 pi 是 model 循环、gemini 是 history-up——跨工具 muscle memory 无法统一，hf 选键应避开「其他工具高频语义」键，并在 F1 overlay 常驻自明。
+
+**终端安全键位分析（不误碰常用键）**：
+
+- **不可占用**：Ctrl+C/D/Z（中断/EOF/挂起）、Esc、Enter、Tab、Shift 裸键与 Ctrl+Space（中文 IME 切换）、Alt 裸键（Windows 菜单栏激活）、Ctrl+W/U/A/E/K 与 Ctrl+R/L（readline 行编辑与历史——保留给 input editor，不经 shell action）、F10/F11/F12（应用菜单/全屏/开发者工具）。
+- **已占但需文档化风险**：Ctrl+S/Q（流控键，raw mode 下安全，但用户在 tmux/无 raw 场景会有 XOFF 顾虑——F1 overlay 描述里注明）；Shift+Tab(BackTab)（部分终端/IME 报告差异——`mod_mask` 已把 SHIFT 排除、BackTab 独立绑定名，`keymap.rs:194-201` 处理正确）。
+- **hf 剩余安全空间**：F2–F9 功能键（几乎零冲突，opencode 已示范 f2 model 循环）、Ctrl+Y（Windows redo 语义弱冲突，gemini 用作 YOLO）、chord leader Ctrl+X（readline 剪行语义被牺牲换组合空间——codex/opencode 同款取舍）。
+- **hf 已占全集**（设计新键时避开自身冲突）：enter、tab、backtab、esc、f1、pgup/pgdn、ctrl+c/s/g/q/o/t、ctrl+pgup/pgdn。
+
+**设计定案**：
+
+1. **P0 修 KI-007**：CycleMode 切 spec/loop 的权限策略按 C-1 设计对齐（模式-权限耦合是 hf 既有架构，修 bug 而非加独立权限键——与 Claude Code「Shift+Tab 即权限循环」不同构，hf 的 CycleMode 本身就换权限档）。
+2. **P1 调参键补齐**：新增 Action `CycleEffort`（low→medium→high→xhigh 循环，对齐 /effort 档位）与 `CycleModelRecent`（最近模型循环，对齐 opencode `model.cycle_recent`）；默认键进 F 键区（建议 F2=model、F3=effort，待 D31.1 裁决），键位随 keymap.toml 可改；/effort /mode 参数值补全沿 editor 补全基建补齐。
+3. **P2 chord 系统（可选）**：为 Ctrl+X leader 引入 chord 状态机（codex 同款：ctrl+x +/- 微调 effort、ctrl+x m model 面板），只在 F 键区不够用且用户提出时实施——chord 是键位面扩展空间，不是当下缺口。
+4. **P2 状态常驻**：状态行显示当前 mode/effort/model/web 档位（对标 codex status line），切换动作给 1.5s 闪现确认（copilot-cli changelog 的「防误认」同思路）；F1 overlay 已有，不再重复建帮助面。
+5. **键位选型纪律**（写进 keymap.rs 模块注释）：新键先查「已占全集 + 不可占用清单 + 其他工具高频语义」三层；Ctrl+P/N、Ctrl+R、Ctrl+Z、Alt 裸键、Shift 裸键、Ctrl+Space 永不作为 shell action 默认键。
+6. **明确不做**：Ctrl+P model 循环（pi/gemini 语义相反且撞 Emacs 历史）、接管 Ctrl+Z、默认 chord leader、权限独立循环键（KI-007 修复后 CycleMode 已覆盖）、which-key 式动态提示（F1 overlay 已够）。
+
+**待裁决（D 编号）**：
+- **D31.1 默认键位分配**：F2=model 循环、F3=effort 循环——待用户拍板（键位偏好敏感）。
+- **D31.2 chord 系统**：Ctrl+X leader 是否立项——倾向暂缓（F 键区够用）。
+- **D31.3 状态行内容与位置**：常驻哪些参数、放 status line 还是输入条上方——待核实现有 status line 后裁决。
+
+**来源（2026-12-01 核实）**：本仓 `keymap.rs`/`slash.rs`/`permissions.rs`/`known-issues.md` 上列行号（keymap 全文一手核读）；Claude Code permission-modes 与 keybindings 官方文档（https://code.claude.com/docs/en/permission-modes、https://code.claude.com/docs/en/keybindings）；codex `codex-rs/tui/src/keymap.rs` 与 `keymap_setup/actions.rs`；opencode `packages/tui/src/config/keybind.ts`；pi-mono `packages/tui/src/keybindings.ts` 与 `coding-agent/src/core/keybindings.ts`；gemini-cli `packages/cli/src/ui/key/keyBindings.ts`。

@@ -6,7 +6,7 @@
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。同日第三批新增 §31（会话中实时调参面与键位设计：调参命令/键位现状盘点、codex/opencode/pi/gemini/Claude Code 五家键位实证、终端安全键位分析、KI-007 修复与新调参键 CycleEffort/CycleModelRecent 设计；见 designs-pending §31）。
 
 > **状态总览（2026-11-30）**：
 > | 工作流 | 状态 | 下一动作 |
@@ -34,6 +34,7 @@
 > | §28 搜索与网页工具升级 | P0 落地 | URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算已落地（2026-11-30，见 `roadmap-designs-pending.md` §28 末）；下一步 P1：capability 注册表 / 退避与 Retry-After / robots 与缓存 / 站点适配器 |
 > | §29 jcode 借鉴（命令风险瀑布 / 重试回滚 / 压缩数值） | 29.1 已落地 | 命令风险分级器已落地（2026-12-01：runtime `command_risk.rs` 双语法分级 + `authorize` 风险阶段，Catastrophic 全模式绝对拒、Confirm Allow 也问，见 designs-pending §29.1 末）；29.2 重试输出回滚（hf 已确认 UI 重复缺口）→ 29.3 图像 token 计费核对 |
 > | §30 分对话 / 侧聊（btw）与 subagent spawn 面 | 调研定案（六源深读 + hf 接入面盘点） | 设计裁决 D30.1–D30.6 后实施（分支原语/侧聊面板/subagent 工具，见 designs-pending §30） |
+> | §31 会话中实时调参面与键位 | 盘点定案（调参命令面已全覆盖，键位基建业界先进） | P0 修 KI-007 → P1 CycleEffort/CycleModelRecent 键位（D31.1 待拍板）→ P2 状态常驻 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |
