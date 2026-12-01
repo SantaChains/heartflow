@@ -9,6 +9,7 @@ Rust 实现的终端 AI agent，二进制命令 hf。在 REPL 中通过流式输
 本文件是导航层。命令的语义、参数细节和设计判据见下方文档地图指向的对应页面。
 
 ![show it!](image/README/show.png)
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2FSantaChains%2Fheartflow.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2FSantaChains%2Fheartflow?ref=badge_shield)
 
 ## 从这里开始
 
