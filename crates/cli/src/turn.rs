@@ -13,7 +13,7 @@ use provider::StatusConfig;
 use runtime::{
     auto_record_turn_attributed, continue_nudge_mission_id, truncate_chars,
     turn_reminder_with_input, turn_token_budget, AgentEvent, ContentBlock, ConversationMessage,
-    ErrorKind, MessageRole, Mission, MissionLedger, PermissionPrompter, TokenUsage,
+    ErrorKind, MessageRole, Mission, PermissionPrompter, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -514,6 +514,33 @@ pub(crate) fn build_turn_context(
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
+/// Arm the per-turn context projection on a runtime (§26/§27): mission
+/// reminder, mode contract, task ledger, optional reminders, and the §27 T3
+/// on-demand constraints matched against `request`. Every host that drives a
+/// turn goes through here (REPL/TUI/ACP/one-shot/worker), so the injected
+/// context cannot drift between surfaces. Disarm with
+/// [`disarm_turn_context`] when the turn ends.
+pub(crate) fn arm_turn_context(
+    state: &SessionShared,
+    runtime: &mut AgentRuntime,
+    request: &str,
+    has_user_input: bool,
+) {
+    let missions_root = crate::storage::sessions_dir().join("missions");
+    let missions = runtime::MissionLedger::load(&missions_root).list();
+    let merged = build_turn_context(state, &missions, has_user_input, request);
+    runtime.set_turn_context(merged);
+    // D1.2 mid-turn half: arm the token guard with the single active
+    // mission's remaining budget (uncapped when there is none).
+    runtime.set_turn_token_budget(turn_token_budget(&missions));
+}
+
+/// Clear the per-turn projection after a turn (§26 P1: set, never persisted).
+pub(crate) fn disarm_turn_context(runtime: &mut AgentRuntime) {
+    runtime.set_turn_context(None);
+    runtime.set_turn_token_budget(None);
+}
+
 /// Optional per-turn reminders (§27 P3), capped to [`MAX_OPTIONAL_REMINDERS`]
 /// after priority ordering. Each entry is gated by its own predicate and
 /// cooldown ledger; the cap is the last line of defense, so even three
@@ -575,14 +602,21 @@ fn task_ledger_section(state: &SessionShared) -> Option<String> {
         })
 }
 
-/// Build, print, and queue one brief turn digest (§26 P2.7). Shared by the
-/// REPL and TUI hosts so the two surfaces cannot drift. `None` when the mode
-/// is `off` or the turn produced no summary (a failure before any response).
-pub(crate) fn emit_turn_summary(
+/// Build, push, and render one brief turn digest (§26 P2.7). Shared by every
+/// host so the record ledger cannot drift between surfaces: the record is
+/// always pushed into the session state, and the rendered text is returned
+/// for the host to display however its surface demands. `None` when the mode
+/// is `off`, the turn produced no summary (a failure before any response),
+/// or the digest folds to nothing.
+///
+/// The rendering is returned rather than printed so non-terminal hosts (ACP)
+/// can push the record while keeping their stdout contract (JSON-RPC purity)
+/// intact.
+pub(crate) fn record_turn_summary(
     state: &SessionShared,
     request: &str,
     turn_summary: Option<&runtime::TurnSummary>,
-) {
+) -> Option<String> {
     let mode = provider::config::load_merged_settings(
         &crate::slash::cwd_dir(),
         &crate::storage::home_dir(),
@@ -590,21 +624,31 @@ pub(crate) fn emit_turn_summary(
     .summary
     .mode();
     if mode == provider::TurnSummaryMode::Off {
-        return;
+        return None;
     }
-    let Some(turn_summary) = turn_summary else {
-        return;
-    };
+    let turn_summary = turn_summary?;
     let tasks = crate::storage::lock_state(state)
         .todo
         .export_state()
         .unwrap_or_default();
     let record = runtime::build_brief_record(request, turn_summary, &tasks, runtime::epoch_ms());
-    println!("{}", runtime::render_brief(&record));
+    let rendered = runtime::render_brief(&record);
     runtime::push_record(
         &mut crate::storage::lock_state(state).turn_summaries,
         record,
     );
+    (!rendered.is_empty()).then_some(rendered)
+}
+
+/// REPL/TUI wrapper: push the digest record and print the rendered line.
+pub(crate) fn emit_turn_summary(
+    state: &SessionShared,
+    request: &str,
+    turn_summary: Option<&runtime::TurnSummary>,
+) {
+    if let Some(rendered) = record_turn_summary(state, request, turn_summary) {
+        println!("{rendered}");
+    }
 }
 
 /// Recent-work section (§26 P2.8): a restored session's summaries are injected
@@ -668,24 +712,19 @@ pub(crate) async fn run_turn_interactive(
     let mut stdout = io::stdout();
     turn.spinner.tick("Thinking", &turn.theme, &mut stdout)?;
 
-    // D1.3 mission reminder: project the on-disk ledger into this turn's
-    // system prompt. The section is a per-turn projection — set, never
-    // persisted — so a mission edited mid-turn is picked up next turn.
+    // D1.3 mission reminder: projected onto this turn by
+    // [`arm_turn_context`] (§26 P1, one assembly for every host). The
+    // missions_root stays loaded here for the attribution pass below.
     let missions_root = crate::storage::sessions_dir().join("missions");
-    let missions = MissionLedger::load(&missions_root).list();
     // §26 P0: an autopilot nudge is an explicit continuation (same request,
     // goal_continue still applies); any other non-empty input makes missions
     // background context for this turn.
     let nudge_mission_id = continue_nudge_mission_id(input_text);
     let has_user_input = !input_text.trim().is_empty() && nudge_mission_id.is_none();
     // §26 P1: the per-turn projection (mission reminder, mode contract, task
-    // ledger, workspace drift) is assembled in one place and shared with the
-    // TUI host, so the two surfaces cannot drift.
-    let merged = build_turn_context(state, &missions, has_user_input, input_text);
-    runtime.set_turn_context(merged);
-    // D1.2 mid-turn half: arm the token guard with the single active
-    // mission's remaining budget (uncapped when there is none).
-    runtime.set_turn_token_budget(turn_token_budget(&missions));
+    // ledger, workspace drift) is assembled in one place and shared with every
+    // host, so no two surfaces can drift.
+    arm_turn_context(state, runtime, input_text, has_user_input);
     let mut notify = |event: &AgentEvent| turn.render(event);
     let result = runtime
         .run_turn_with_blocks(
@@ -695,8 +734,7 @@ pub(crate) async fn run_turn_interactive(
             &cancel,
         )
         .await;
-    runtime.set_turn_context(None);
-    runtime.set_turn_token_budget(None);
+    disarm_turn_context(runtime);
 
     // Auto-account the finished turn against the single active mission
     // (§11.3). Success only: a failed turn is not productive work, so it must

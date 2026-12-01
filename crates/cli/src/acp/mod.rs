@@ -15,16 +15,17 @@ pub(crate) mod map;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
     self as v1, AgentCapabilities, CancelNotification, ContentBlock as AcpContentBlock,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionMode,
-    SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest,
-    SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SessionId, SessionMode, SessionModeState, SessionNotification,
+    SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent,
+    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, ConnectTo, Responder, Stdio, V1};
@@ -63,8 +64,11 @@ enum HfCommand {
         reply: oneshot::Sender<Result<String, String>>,
     },
     /// Run one turn; the stream flows through the shared outbound channel.
+    /// `blocks` is the full prompt mapped onto hf turn blocks (text, images,
+    /// resource context); `text` is the joined text for turn-context matching.
     Prompt {
         session_id: String,
+        blocks: Vec<runtime::ContentBlock>,
         text: String,
         reply: oneshot::Sender<Result<StopReason, String>>,
     },
@@ -130,8 +134,11 @@ async fn run_acp_over(
     let prompt_tx = hf_tx.clone();
     let cancel_tx = hf_tx.clone();
     let mode_tx = hf_tx.clone();
+    // Set by the close callback below: the client ended the session, which
+    // is a normal exit, not a failure.
+    let client_closed = Arc::new(AtomicBool::new(false));
 
-    Agent
+    let builder = Agent
         .v1()
         .name("heartflow")
         .on_receive_request(
@@ -145,7 +152,17 @@ async fn run_acp_over(
                             "heartflow",
                             env!("CARGO_PKG_VERSION"),
                         ))
-                        .agent_capabilities(AgentCapabilities::new().load_session(true)),
+                        .agent_capabilities(
+                            // Images and embedded text resources ride the
+                            // prompt: `map::prompt_blocks` maps both onto hf
+                            // turn blocks (audio and binary blobs are skipped,
+                            // so neither capability is advertised for them).
+                            AgentCapabilities::new()
+                                .load_session(true)
+                                .prompt_capabilities(
+                                    PromptCapabilities::new().image(true).embedded_context(true),
+                                ),
+                        ),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -219,6 +236,7 @@ async fn run_acp_over(
                 let (reply, reply_rx) = oneshot::channel();
                 let _ = prompt_tx.send(HfCommand::Prompt {
                     session_id: session_id.to_string(),
+                    blocks: map::prompt_blocks(&request.prompt),
                     text: map::prompt_text(&request.prompt),
                     reply,
                 });
@@ -279,14 +297,35 @@ async fn run_acp_over(
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .with_spawned(move |connection: ConnectionTo<Client>| forward_outbound(connection, out_rx))
-        .connect_to(transport)
-        .await?;
+        // ACP leaves the EOF policy to the agent (SDK docs: "applications
+        // choose their cancellation policy"). Without a close callback the
+        // connection keeps serving a stdin that will never speak again and
+        // hf lingers forever as an orphan. A client closing stdin is the
+        // normal end of an ACP session, so the error here is the shutdown
+        // lever, not a failure: the outcome is joined and mapped below.
+        .on_close({
+            let client_closed = Arc::clone(&client_closed);
+            async move |_connection: ConnectionTo<Client>| {
+                client_closed.store(true, Ordering::SeqCst);
+                Err(agent_client_protocol::Error::internal_error()
+                    .data("the client closed the transport; hf is shutting down"))
+            }
+        })
+        .with_spawned(move |connection: ConnectionTo<Client>| forward_outbound(connection, out_rx));
 
-    // The hf thread ends when the channels drop; joining keeps the process
-    // from exiting mid-save.
+    // The original sender must not outlive the builder: it would keep the
+    // hf thread's `recv` alive after the connection is gone, and the join
+    // below would never finish.
+    drop(hf_tx);
+
+    let outcome = builder.connect_to(transport).await;
+    // Join before reporting: the hf thread must finish any in-flight turn
+    // and save its session even when the transport ended under it.
     let _ = hf_handle.join();
-    Ok(false)
+    if client_closed.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    outcome.map(|_| false).map_err(Into::into)
 }
 
 /// Forward hf-side events to the client: streaming updates go out as
@@ -372,10 +411,18 @@ async fn forward_outbound(
     Ok(())
 }
 
-/// The hf thread's event loop: owns every session's non-`Send` runtime,
-/// answers commands, and drives turns one at a time. A second prompt while
-/// one runs is refused rather than queued, so the client sees the conflict
-/// instead of a silent wait.
+/// The hf thread's event loop: owns every session's non-`Send` runtime and
+/// drives turns on a [`tokio::task::LocalSet`] — a prompt runs as a spawned
+/// local task (non-`Send` futures stay on this thread), so the loop keeps
+/// serving commands while a turn is in flight. That is what makes
+/// `session/cancel` actually work: cancelling mid-turn is the normal case,
+/// not the exception.
+///
+/// hf serves **one turn at a time**: the process cwd is global state the
+/// runtime's tools read per call, so two sessions turning concurrently would
+/// run tools in each other's workspace. A second prompt — same session or
+/// not — is refused with a clear error rather than queued, so the client
+/// sees the conflict instead of a silent wait.
 fn run_hf_side(
     mut rx: mpsc::UnboundedReceiver<HfCommand>,
     out: mpsc::UnboundedSender<Outbound>,
@@ -390,18 +437,53 @@ fn run_hf_side(
     };
     // A failing block_on is not reachable from this loop: every command
     // result travels through its own reply channel.
-    runtime.block_on(async move {
-        let mut sessions: HashMap<String, AcpSession> = HashMap::new();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async move {
+        let sessions: Arc<Mutex<HashMap<String, AcpSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        // The turn in flight, if any: the session itself is checked out of
+        // the map for the duration (the task owns it, non-`Send`), so the
+        // slot keeps the id and cancel token reachable for `session/cancel`
+        // and the one-turn-at-a-time guards. The handle reaps finished turns.
+        let mut in_flight: Option<(String, CancellationToken, tokio::task::JoinHandle<()>)> =
+            None;
         while let Some(command) = rx.recv().await {
+            // Reap a finished turn so its slot frees without a wakeup.
+            if in_flight
+                .as_ref()
+                .is_some_and(|(_, _, handle)| handle.is_finished())
+            {
+                in_flight = None;
+            }
             match command {
                 HfCommand::NewSession { cwd, reply } => {
-                    let _ = reply.send(new_session(&mut sessions, selection.clone(), cwd));
+                    if in_flight.is_some() {
+                        let _ = reply.send(Err(turn_in_flight_message()));
+                        continue;
+                    }
+                    // Entering the request cwd is process-global; no turn is
+                    // running, so the window is unobserved.
+                    let mut guard = lock_sessions(&sessions);
+                    let _ = reply.send(new_session(&mut guard, selection.clone(), cwd));
                 }
                 HfCommand::LoadSession { id, cwd, reply } => {
-                    let _ = reply.send(load_session(&mut sessions, selection.clone(), &id, cwd));
+                    if in_flight.is_some() {
+                        let _ = reply.send(Err(turn_in_flight_message()));
+                        continue;
+                    }
+                    let mut guard = lock_sessions(&sessions);
+                    let _ = reply.send(load_session(&mut guard, selection.clone(), &id, cwd));
                 }
                 HfCommand::Cancel { session_id } => {
-                    if let Some(session) = sessions.get(&session_id) {
+                    // Cancel must be servable while a turn runs — that is the
+                    // whole point. The running session is checked out of the
+                    // map, so its token lives in the in-flight slot.
+                    if let Some((id, cancel, _)) = &in_flight {
+                        if *id == session_id {
+                            cancel.cancel();
+                            continue;
+                        }
+                    }
+                    if let Some(session) = lock_sessions(&sessions).get(&session_id) {
                         session.cancel.cancel();
                     }
                 }
@@ -410,18 +492,72 @@ fn run_hf_side(
                     mode,
                     reply,
                 } => {
-                    let _ = reply.send(set_mode(&mut sessions, &session_id, &mode));
+                    if in_flight
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == session_id)
+                    {
+                        let _ = reply.send(Err(format!(
+                            "cannot switch the mode of session {session_id} while a turn is running"
+                        )));
+                        continue;
+                    }
+                    let mut guard = lock_sessions(&sessions);
+                    let _ = reply.send(set_mode(&mut guard, &session_id, &mode));
                 }
                 HfCommand::Prompt {
                     session_id,
+                    blocks,
                     text,
                     reply,
                 } => {
-                    let _ = reply.send(run_prompt(&mut sessions, &out, &session_id, text).await);
+                    if in_flight.is_some() {
+                        let _ = reply.send(Err(turn_in_flight_message()));
+                        continue;
+                    }
+                    let session = lock_sessions(&sessions).remove(&session_id);
+                    let Some(mut session) = session else {
+                        let _ = reply.send(Err(format!("unknown session {session_id}")));
+                        continue;
+                    };
+                    let sessions = Arc::clone(&sessions);
+                    let out = out.clone();
+                    let cancel = session.cancel.clone();
+                    let task_session_id = session_id.clone();
+                    let handle = tokio::task::spawn_local(async move {
+                        let result =
+                            run_prompt_session(&mut session, &out, &task_session_id, blocks, &text)
+                                .await;
+                        let _ = reply.send(result);
+                        // The session goes back on the shelf whether the turn
+                        // succeeded or failed; its transcript was saved inside.
+                        lock_sessions(&sessions).insert(task_session_id, session);
+                    });
+                    in_flight = Some((session_id, cancel, handle));
                 }
             }
         }
-    });
+        // stdin EOF: the connection is gone, but an in-flight turn still
+        // holds its session checked out. Let it run to completion so the
+        // transcript saves before the process exits.
+        if let Some((_, _, handle)) = in_flight.take() {
+            let _ = handle.await;
+        }
+    }));
+}
+
+fn lock_sessions(
+    sessions: &Arc<Mutex<HashMap<String, AcpSession>>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, AcpSession>> {
+    sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The one-turn-at-a-time refusal a queued command gets while a turn runs.
+fn turn_in_flight_message() -> String {
+    "a turn is in flight; hf serves one turn at a time, so this request must wait \
+     — retry when it finishes"
+        .to_string()
 }
 
 /// Build a fresh session runtime rooted at the requested cwd. hf's prompt
@@ -508,19 +644,30 @@ fn set_mode(
     Ok(())
 }
 
-/// Run one prompt turn: stream updates through the outbound channel, then
-/// report the terminal stop reason. The reply carries only the outcome —
-/// the streaming already happened.
-async fn run_prompt(
-    sessions: &mut HashMap<String, AcpSession>,
+/// Run one prompt turn for a session checked out of the map: assemble the
+/// same per-turn context the REPL hosts inject (§26/§27), stream updates
+/// through the outbound channel, then report the terminal stop reason. The
+/// reply carries only the outcome — the streaming already happened.
+///
+/// Turn context is a per-turn projection set on the runtime and cleared
+/// right after, never persisted; the mission budget arms the same way.
+async fn run_prompt_session(
+    session: &mut AcpSession,
     out: &mpsc::UnboundedSender<Outbound>,
     session_id: &str,
-    text: String,
+    blocks: Vec<runtime::ContentBlock>,
+    text: &str,
 ) -> Result<StopReason, String> {
-    let Some(session) = sessions.get_mut(session_id) else {
-        return Err(format!("unknown session {session_id}"));
-    };
     let session_id_owned = SessionId::new(session_id.to_string());
+    // The ACP client's prompt is always real user input (there is no
+    // autopilot nudge surface here), so `has_user_input` follows the text.
+    // Same per-turn assembly as every other host (§26/§27).
+    crate::turn::arm_turn_context(
+        &session.state,
+        &mut session.runtime,
+        text,
+        !text.trim().is_empty(),
+    );
     let truncated = Arc::new(Mutex::new(false));
     let last_tool = Arc::new(Mutex::new((String::new(), ToolKind::Other)));
     let mut prompter = AcpPrompter {
@@ -555,13 +702,9 @@ async fn run_prompt(
     };
     let result = session
         .runtime
-        .run_turn_with_blocks(
-            vec![runtime::ContentBlock::Text { text }],
-            Some(&mut prompter),
-            &mut notify,
-            &session.cancel,
-        )
+        .run_turn_with_blocks(blocks, Some(&mut prompter), &mut notify, &session.cancel)
         .await;
+    crate::turn::disarm_turn_context(&mut session.runtime);
     // Persist before reporting the outcome: the session on disk must not lag
     // behind what the client already saw streamed.
     let _ = storage::save_session_async(&session.state, session.runtime.session()).await;
@@ -569,6 +712,12 @@ async fn run_prompt(
         // The spec requires `cancelled` even when cancellation surfaced as an
         // underlying error.
         return Ok(StopReason::Cancelled);
+    }
+    // §26 P2.7: push the turn digest record without printing it — ACP stdout
+    // is JSON-RPC only. Restored sessions replay the ledger once via the
+    // pending flag the turn-context builder consumes.
+    if let Ok(summary) = &result {
+        crate::turn::record_turn_summary(&session.state, text, Some(summary));
     }
     result.map_or_else(
         |error| Err(error.to_string()),
@@ -586,36 +735,44 @@ async fn run_prompt(
 }
 
 /// Transcript replay after `session/load`: user and assistant text blocks as
-/// chunk updates, in transcript order.
+/// chunk updates, in transcript order. Every text block rides — a message
+/// with several prose blocks (e.g. interleaved with tool calls) must not
+/// lose its later ones.
 fn replay_updates(session_id: &str) -> Vec<SessionUpdate> {
     // Reads the snapshot directly: the hf thread owns the restored runtime,
     // but the client needs the transcript before its next prompt.
     let path = storage::sessions_dir().join(format!("{session_id}.json"));
-    let Ok(session_file) = crate::Session::load_from_path(&path) else {
-        return Vec::new();
-    };
+    match crate::Session::load_from_path(&path) {
+        Ok(session_file) => replay_updates_from(&session_file),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The pure projection behind [`replay_updates`], split out so the
+/// block-per-message contract is testable without touching the sessions dir.
+fn replay_updates_from(session_file: &crate::Session) -> Vec<SessionUpdate> {
     session_file
         .messages
         .iter()
-        .filter_map(|message| {
-            let chunk = |text: &str| {
-                Some(render_chunk_update(
-                    matches!(message.role, runtime::MessageRole::User),
-                    text,
-                ))
-            };
-            match message.role {
-                runtime::MessageRole::User | runtime::MessageRole::Assistant => message
-                    .blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        runtime::ContentBlock::Text { text } if !text.is_empty() => chunk(text),
-                        _ => None,
-                    })
-                    .next(),
-                _ => None,
+        .filter_map(|message| match message.role {
+            runtime::MessageRole::User | runtime::MessageRole::Assistant => {
+                let user = matches!(message.role, runtime::MessageRole::User);
+                Some(
+                    message
+                        .blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            runtime::ContentBlock::Text { text } if !text.is_empty() => {
+                                Some(render_chunk_update(user, text))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                )
             }
+            _ => None,
         })
+        .flatten()
         .collect()
 }
 
@@ -793,6 +950,8 @@ pub(crate) async fn run_prompt_jsonl(
     let mut seq: u64 = 0;
     let mut text = String::new();
     let mut truncated = false;
+    // One-shot host, same per-turn assembly as every other surface (§26/§27).
+    crate::turn::arm_turn_context(state, &mut runtime, instruction, true);
     {
         let mut notify = |event: &runtime::AgentEvent| {
             if let runtime::AgentEvent::TextDelta(delta) = event {
@@ -820,6 +979,7 @@ pub(crate) async fn run_prompt_jsonl(
             )
             .await;
         let _ = storage::save_session_async(state, runtime.session()).await;
+        crate::turn::disarm_turn_context(&mut runtime);
         match result {
             Ok(summary) => {
                 seq += 1;
@@ -1014,6 +1174,66 @@ mod tests {
         // The snapshot may not exist yet (created, never turned); the
         // well-formed id is the wire-level contract here.
         assert!(!session_id.is_empty());
+        // The advertised prompt capabilities must match what
+        // `map::prompt_blocks` actually handles (images, embedded text
+        // resources) — advertising more would invite dropped content.
+        let capabilities = &hello["result"]["agentCapabilities"]["promptCapabilities"];
+        assert_eq!(capabilities["image"], true, "{hello}");
+        assert_eq!(capabilities["embeddedContext"], true, "{hello}");
+    }
+
+    /// Transcript replay keeps every text block of a message: a multi-block
+    /// answer (prose interrupted by tool calls) must not lose its tail.
+    #[test]
+    fn replay_keeps_every_text_block_of_a_message() {
+        use runtime::{ContentBlock, ConversationMessage, MessageRole};
+
+        let mut session_file = crate::Session::new();
+        session_file.messages.push(ConversationMessage {
+            role: MessageRole::User,
+            blocks: vec![ContentBlock::Text {
+                text: "first ask".to_string(),
+            }],
+            usage: None,
+            pinned: false,
+            protected: false,
+        });
+        session_file.messages.push(ConversationMessage {
+            role: MessageRole::Assistant,
+            blocks: vec![
+                ContentBlock::Text {
+                    text: "part one".to_string(),
+                },
+                ContentBlock::ToolUse {
+                    id: "t1".to_string(),
+                    name: "bash".to_string(),
+                    input: "{}".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "part two".to_string(),
+                },
+            ],
+            usage: None,
+            pinned: false,
+            protected: false,
+        });
+        let updates = super::replay_updates_from(&session_file);
+        let texts: Vec<&str> = updates
+            .iter()
+            .map(|update| match update {
+                super::SessionUpdate::UserMessageChunk(chunk)
+                | super::SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
+                    super::AcpContentBlock::Text(text) => text.text.as_str(),
+                    _ => "",
+                },
+                _ => "",
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["first ask", "part one", "part two"],
+            "every text block replays, tool blocks do not: {texts:?}"
+        );
     }
 
     #[test]

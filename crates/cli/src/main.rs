@@ -379,7 +379,7 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 &default_permission_mode(false),
             )?;
             if quiet || json {
-                let (text, usage) = run_turn_capture(&mut runtime, &prompt).await?;
+                let (text, usage) = run_turn_capture(&state, &mut runtime, &prompt).await?;
                 let saved = save_session_async(&state, runtime.session()).await.ok();
                 if json {
                     println!("{}", turn_json(&text, usage.as_ref(), saved.as_deref()));
@@ -1488,7 +1488,7 @@ impl runtime::JobRunner for WorkerRunner {
             };
             let mut worker = build_runtime(&state, Session::new(), selection, false, mode)
                 .map_err(|error| format!("worker runtime build failed: {error}"))?;
-            let (text, _usage) = run_turn_capture(&mut worker, prompt)
+            let (text, _usage) = run_turn_capture(&state, &mut worker, prompt)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(text)
@@ -2009,8 +2009,15 @@ mod mode_segment_tests {
             .expect("loop")
             .contains("full permissions"));
         assert_eq!(mode_prompt_segment("workspace-write"), None);
-        assert_eq!(mode_prompt_segment("full"), None);
-        assert_eq!(mode_prompt_segment("read-only"), None);
+        // ACP modes (§20) carry their own contracts: read-only forbids writes,
+        // full warns about destructive steps. workspace-write, the default,
+        // stays contract-free.
+        assert!(mode_prompt_segment("read-only")
+            .expect("read-only")
+            .contains("refused by the permission layer"));
+        assert!(mode_prompt_segment("full")
+            .expect("full")
+            .contains("unrestricted permissions"));
         assert_eq!(mode_prompt_segment(""), None);
     }
 }
@@ -2025,6 +2032,14 @@ pub(crate) fn mode_prompt_segment(mode: &str) -> Option<&'static str> {
         ),
         "loop" => Some(
             "You are in loop mode: you hold full permissions and drive autonomously. Work toward the mission in large verified steps, consult the task ledger, persist durable findings to memory, avoid repeating known pitfalls, and keep going until the mission completes or you are genuinely blocked - then say exactly what is blocked and why.",
+        ),
+        // ACP session modes ride the same contract mechanism (§20): the
+        // client picks the mode, this segment tells the model what it means.
+        "read-only" => Some(
+            "You are in read-only mode: read and research freely (web search included), but every action that writes, executes, or modifies is refused by the permission layer - plan and advise, do not edit.",
+        ),
+        "full" => Some(
+            "You are in full-access mode: you hold unrestricted permissions for writes and command execution. Verify before destructive actions, and prefer a reversible step over an irreversible one.",
         ),
         _ => None,
     }
@@ -2145,19 +2160,25 @@ pub(crate) fn expand_attachments(text: &str) -> Vec<ContentBlock> {
 }
 
 /// Drive one turn silently and return the final assistant text plus its usage.
-/// Used by `--quiet`/`--json` so scripts receive only the answer.
+/// Used by `--quiet`/`--json` and §1 workers so scripts receive only the
+/// answer. The per-turn context projection (§26/§27) rides like on any other
+/// host: armed before the turn, cleared after.
 async fn run_turn_capture(
+    state: &SessionShared,
     runtime: &mut AgentRuntime,
     input: &str,
 ) -> Result<(String, Option<TokenUsage>), Box<dyn std::error::Error>> {
     let cancel = CancellationToken::new();
     let mut sink = |_event: &AgentEvent| {};
+    crate::turn::arm_turn_context(state, runtime, input, true);
     if let Err(error) = runtime
         .run_turn_with_blocks(expand_attachments(input), None, &mut sink, &cancel)
         .await
     {
+        crate::turn::disarm_turn_context(runtime);
         return Err(error.to_string().into());
     }
+    crate::turn::disarm_turn_context(runtime);
     let session = runtime.session();
     let last_assistant = session
         .messages

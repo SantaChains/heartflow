@@ -173,9 +173,9 @@ pub(crate) fn tool_category(name: &str) -> ToolCategory {
     }
 }
 
-/// The text blocks of a prompt request, joined: ACP prompts may carry images
-/// and resource links; hf's text turn takes text only, and v1 advertises
-/// text-only prompt capabilities so clients do not send the rest.
+/// The text blocks of a prompt request, joined — the request text used for
+/// turn-context matching (§27 T3) and the turn digest. ACP prompts may also
+/// carry images and resources; [`prompt_blocks`] maps those onto turn blocks.
 pub(crate) fn prompt_text(blocks: &[acp::ContentBlock]) -> String {
     blocks
         .iter()
@@ -185,6 +185,53 @@ pub(crate) fn prompt_text(blocks: &[acp::ContentBlock]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Map a prompt request's content blocks onto hf turn blocks (§20 P1 follow-up,
+/// codex-acp `build_prompt_items` as the reference shape). Text rides as-is;
+/// images map 1:1 onto hf's inline image attachments; resource links and
+/// embedded text resources fold to text the model can read (a link mention,
+/// a `<context ref>` block) instead of being silently dropped. Audio and
+/// embedded binary resources have no hf representation and are skipped —
+/// the advertised prompt capabilities say image + embeddedContext so clients
+/// do not send the rest.
+pub(crate) fn prompt_blocks(blocks: &[acp::ContentBlock]) -> Vec<runtime::ContentBlock> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            acp::ContentBlock::Text(content) => Some(runtime::ContentBlock::Text {
+                text: content.text.clone(),
+            }),
+            acp::ContentBlock::Image(image) => Some(runtime::ContentBlock::Image {
+                media_type: image.mime_type.clone(),
+                data: image.data.clone(),
+            }),
+            acp::ContentBlock::ResourceLink(link) => {
+                let mention = match &link.title {
+                    Some(title) => format!("[{title}]({})", link.uri),
+                    None => format!("[{}]({})", link.name, link.uri),
+                };
+                Some(runtime::ContentBlock::Text { text: mention })
+            }
+            acp::ContentBlock::Resource(resource) => match &resource.resource {
+                acp::EmbeddedResourceResource::TextResourceContents(text) => {
+                    Some(runtime::ContentBlock::Text {
+                        text: format!(
+                            "<context ref=\"{}\">\n{}\n</context>",
+                            text.uri, text.text
+                        ),
+                    })
+                }
+                // Binary blobs cannot ride as text (the model would see
+                // base64 noise), and unknown resource payloads are skipped
+                // rather than guessed at — same policy as audio.
+                _ => None,
+            },
+            // The enum is non-exhaustive by design; unknown blocks are
+            // skipped rather than guessed at.
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -295,6 +342,48 @@ mod tests {
         ];
         assert_eq!(prompt_text(&blocks), "first\nsecond");
         assert_eq!(prompt_text(&[]), "");
+    }
+
+    #[test]
+    fn prompt_blocks_map_images_and_resources_onto_turn_blocks() {
+        let blocks = vec![
+            acp::ContentBlock::Text(acp::TextContent::new("look at this")),
+            acp::ContentBlock::Image(acp::ImageContent::new("zzz", "image/png")),
+            acp::ContentBlock::ResourceLink(
+                acp::ResourceLink::new("spec.md", "file:///w/spec.md").title("The spec"),
+            ),
+            acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                acp::EmbeddedResourceResource::TextResourceContents(acp::TextResourceContents::new(
+                    "embedded body",
+                    "file:///w/notes.md",
+                )),
+            )),
+            acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                acp::EmbeddedResourceResource::BlobResourceContents(
+                    acp::BlobResourceContents::new("aGk=", "file:///w/a.bin"),
+                ),
+            )),
+        ];
+        let mapped = super::prompt_blocks(&blocks);
+        assert_eq!(mapped.len(), 4, "the binary blob is skipped");
+        assert!(matches!(&mapped[0], runtime::ContentBlock::Text { text } if text == "look at this"));
+        assert!(
+            matches!(&mapped[1], runtime::ContentBlock::Image { media_type, data }
+                if media_type == "image/png" && data == "zzz"),
+            "images map 1:1 onto hf's inline attachments"
+        );
+        assert!(
+            matches!(&mapped[2], runtime::ContentBlock::Text { text }
+                if text == "[The spec](file:///w/spec.md)"),
+            "resource links fold to a readable mention with the title"
+        );
+        assert!(
+            matches!(&mapped[3], runtime::ContentBlock::Text { text }
+                if text.contains("<context ref=\"file:///w/notes.md\">")
+                    && text.contains("embedded body")),
+            "embedded text resources arrive as a context block"
+        );
+        assert_eq!(super::prompt_blocks(&[]), Vec::new());
     }
 
     #[test]
