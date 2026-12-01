@@ -242,9 +242,12 @@ do_publish() {
   # proxy/runtime 无内部依赖排最前;api/mcp 依赖 proxy、provider 依赖 proxy/api/runtime,必须排在其后:
   # 先发依赖,否则 cargo publish 解析不到对应版本
   # (registry 里没有的路径依赖会被判 no matching package,连发第一个包就挂)
+  # 拓扑序按真实内部依赖:store 依赖 runtime、tools 依赖 store(§33 P1 记忆审计接入后新增)、
+  # provider 依赖 api——store 必须先于 tools 落 registry,否则 tools 的 publish 在
+  # "failed to select a version for heartflow-store ^x.y.0" 上重试耗尽(实测 v1.8.0 挂法)。
   # 末位 heartflow 为二进制:若其依赖闭包含 git/path 依赖(如 tui-textarea),
   # publish_retry 经 crate_publishable 预检自动 skip,不计入失败、不拖挂 job。
-  for crate in heartflow-proxy heartflow-runtime heartflow-api heartflow-provider heartflow-mcp heartflow-tools heartflow-store heartflow-commands heartflow; do
+  for crate in heartflow-proxy heartflow-runtime heartflow-api heartflow-commands heartflow-mcp heartflow-provider heartflow-store heartflow-tools heartflow; do
     note "publishing ${crate} to crates.io"
     publish_retry "$crate"
   done
