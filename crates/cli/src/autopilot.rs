@@ -82,6 +82,20 @@ pub(crate) fn budget_stop(ledger: &MissionLedger, mission_id: u64) -> bool {
         .is_some_and(|mission| mission.budget_exhausted)
 }
 
+/// A2 second layer (roadmap §15, 2026-12-01 session follow-up): the wall
+/// watchdog already stops the driver at exhaustion; this is the missing half —
+/// surfacing how much wall budget remains *before* it runs out. Returns the
+/// remaining ms when a wall cap exists and is at or below a quarter spent,
+/// so the TUI loop can show the human a one-time low-budget note while
+/// nudging. Integer arithmetic throughout (no u64→f64 precision lint).
+#[must_use]
+pub(crate) fn wall_budget_low(ledger: &MissionLedger, mission_id: u64) -> Option<u64> {
+    let mission = ledger.get(mission_id)?;
+    let cap = mission.budget.wall_ms?;
+    let remaining = cap.saturating_sub(mission.wall_ms());
+    (remaining.saturating_mul(4) <= cap).then_some(remaining)
+}
+
 /// The continuation nudge for an auto-continue turn. The per-turn mission
 /// reminder already carries the `goal_continue` contract in the system prompt;
 /// this user message names the concrete next step so the model does not stop.
@@ -205,7 +219,9 @@ pub(crate) async fn run_loop_autopilot(
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_stop, continue_nudge, single_active_mission_id};
+    use super::{
+        budget_stop, continue_nudge, single_active_mission_id, wall_budget_low,
+    };
     use runtime::{CompletionCriterion, MissionBudget, MissionLedger, MissionStatus};
 
     #[test]
@@ -301,5 +317,43 @@ mod tests {
         assert_eq!(transport_backoff(9).as_secs(), 480);
         assert!(transport_backoff(0) < transport_backoff(1));
         assert!(transport_backoff(1) < transport_backoff(2));
+    }
+
+    #[test]
+    fn wall_budget_low_only_when_a_cap_exists_and_is_nearly_spent() {
+        let ledger = MissionLedger::new();
+        // No wall cap at all: nothing to warn about.
+        let uncapped = ledger.create(
+            "open-ended work",
+            vec![CompletionCriterion::FreeText {
+                check: "claimed".to_string(),
+            }],
+            MissionBudget::default(),
+        );
+        assert_eq!(wall_budget_low(&ledger, uncapped.id), None);
+
+        // A fresh capped mission just created: created_ms == updated_ms, so
+        // the whole cap remains and the quarter threshold does not trip.
+        let capped = ledger.create(
+            "capped work",
+            vec![CompletionCriterion::FreeText {
+                check: "claimed".to_string(),
+            }],
+            MissionBudget {
+                tokens: None,
+                turns: None,
+                wall_ms: Some(100_000), // 100s cap.
+            },
+        );
+        let mission = ledger.get(capped.id).expect("mission exists");
+        assert_eq!(mission.wall_ms(), 0);
+        assert_eq!(
+            wall_budget_low(&ledger, capped.id),
+            None,
+            "0ms of a 100s cap used is not low"
+        );
+
+        // Unknown mission: no warning.
+        assert_eq!(wall_budget_low(&ledger, 999), None);
     }
 }

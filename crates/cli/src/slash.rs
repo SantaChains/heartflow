@@ -1183,15 +1183,21 @@ async fn handle_mission_command(
             for m in &all {
                 let turns = m.budget.turns.map_or(String::from("-"), |v| v.to_string());
                 let toks = m.budget.tokens.map_or(String::from("-"), |v| v.to_string());
+                let wall = m
+                    .budget
+                    .wall_ms
+                    .map_or(String::from("-"), |v| format_wall_ms(v));
                 println!(
-                    "  m{} [{}] {} - {}/{} turns, {}/{} tokens",
+                    "  m{} [{}] {} - {}/{} turns, {}/{} tokens, {}/{} wall",
                     m.id,
                     m.status.label(),
                     truncate_chars(&m.objective, 90),
                     m.used.turns,
                     turns,
                     m.used.tokens,
-                    toks
+                    toks,
+                    format_wall_ms(m.wall_ms()),
+                    wall,
                 );
                 if m.budget_exhausted {
                     println!("        budget exhausted (reminders paused, mission stays open)");
@@ -1225,9 +1231,26 @@ async fn handle_mission_command(
                 );
             }
             println!(
-                "  usage: {} turns / {} tokens / {} ms wall",
-                m.used.turns, m.used.tokens, m.wall_ms()
+                "  usage: {} turns / {} tokens / {} wall - budgets: {} turns / {} tokens / {} wall",
+                m.used.turns,
+                m.used.tokens,
+                format_wall_ms(m.wall_ms()),
+                m.budget.turns.map_or("-".to_string(), |v| v.to_string()),
+                m.budget.tokens.map_or("-".to_string(), |v| v.to_string()),
+                m.budget
+                    .wall_ms
+                    .map_or("-".to_string(), |v| format_wall_ms(v)),
             );
+            // A2 second layer (roadmap §15): the wall watchdog exists; this
+            // is the missing half — showing the human how much of it remains.
+            if let Some(cap) = m.budget.wall_ms {
+                let remaining = cap.saturating_sub(m.wall_ms());
+                println!(
+                    "  wall remaining: {} of {}",
+                    format_wall_ms(remaining),
+                    format_wall_ms(cap)
+                );
+            }
             let receipts = m.receipts.iter().rev().take(5).collect::<Vec<_>>();
             if !receipts.is_empty() {
                 println!("  recent receipts:");
@@ -1761,6 +1784,20 @@ fn open_session_path(
 
 /// Append a durable note to `~/.heartflow/MEMORY.md` as a single `- ` bullet,
 /// skipping exact duplicates so the file stays token-cheap. Returns `true` when
+/// Human-readable wall-clock for mission budget display (roadmap §15 A2
+/// second layer): sub-second stays in ms, then s / m / h at natural units.
+pub(crate) fn format_wall_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else if ms < 3_600_000 {
+        format!("{:.0}m", ms as f64 / 60_000.0)
+    } else {
+        format!("{:.1}h", ms as f64 / 3_600_000.0)
+    }
+}
+
 /// a new line was written, `false` when it was already present.
 pub(crate) fn remember_note(home: &Path, text: &str) -> io::Result<bool> {
     let text = text.trim();

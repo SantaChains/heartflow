@@ -865,17 +865,31 @@ impl ReplEditor {
     /// Ctrl+C clears the line rather than exiting. Non-TTY stdin (pipes, tests)
     /// falls back to plain line reads so scripted input keeps working. `ctx`
     /// supplies this turn's argument-completion universe (models/modes/sessions).
-    pub fn read_line(&mut self, ctx: &CompletionContext) -> io::Result<Option<String>> {
+    ///
+    /// `idle` is the A3 REPL hook (roadmap §15): called on every mascot idle
+    /// tick while the user sits in the editor, so the caller can drain due
+    /// schedules/jobs without waiting for a keypress. It must not print — the
+    /// inline viewport is live; collect notices and surface them after return.
+    pub fn read_line(
+        &mut self,
+        ctx: &CompletionContext,
+        idle: &mut dyn FnMut(),
+    ) -> io::Result<Option<String>> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            idle();
             return read_line_fallback();
         }
-        match self.read_line_tui(ctx)? {
+        match self.read_line_tui(ctx, idle)? {
             Exit::Submit(text) => Ok(Some(text)),
             Exit::Quit => Ok(None),
         }
     }
 
-    fn read_line_tui(&mut self, ctx: &CompletionContext) -> io::Result<Exit> {
+    fn read_line_tui(
+        &mut self,
+        ctx: &CompletionContext,
+        idle: &mut dyn FnMut(),
+    ) -> io::Result<Exit> {
         // Prompt-start boundary: lets the terminal's shell integration place a
         // jump target at every REPL prompt.
         osc133("A");
@@ -932,6 +946,7 @@ impl ReplEditor {
             &mut fuzzy,
             &mut exit,
             ctx,
+            idle,
         );
 
         // Teardown: erase the viewport, restore cooked mode, then hand the
@@ -975,6 +990,7 @@ impl ReplEditor {
         fuzzy: &mut Option<FuzzySearch>,
         exit: &mut Exit,
         ctx: &CompletionContext,
+        idle: &mut dyn FnMut(),
     ) -> io::Result<()> {
         // KI-003 paste-burst tracker: `last_key_at` stamps the previous key;
         // `burst_len` counts the current sub-10ms run (see the heuristic at
@@ -1041,6 +1057,11 @@ impl ReplEditor {
             // When `reduced_motion` is on, skip the heartbeat loop and block
             // directly on input: no animation, no per-tick redraw cost.
             if !self.reduced_motion && !event::poll(MASCOT_TICK)? {
+                // A3 REPL idle hook: the same tick that animates the mascot
+                // now also reaches the schedule/job drain, so due automation
+                // fires while the user is still composing a line — REPL parity
+                // with the TUI's KI-005 tick arm. `idle` must not print.
+                idle();
                 let before = self.mascot.badge();
                 self.mascot.advance(MASCOT_TICK.as_secs_f64());
                 if self.mascot.badge() == before {

@@ -238,6 +238,9 @@ where
     // C项 TUI autopilot state: per-mission auto-continue counts (cap below),
     // so an unsatisfiable mission cannot spin the queue forever.
     let mut loop_nudges: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    // A2 second layer: each mission gets ONE low-wall-budget note per drive
+    // loop; the id set keeps the note from repeating every nudge.
+    let mut loop_wall_warned: std::collections::HashSet<u64> = std::collections::HashSet::new();
     // S2 (roadmap §16) for the TUI autopilot: a transport-class failure in a
     // loop-mode section schedules the same nudge again after a backoff
     // instead of silently stopping the loop. One pending backoff at a time;
@@ -587,6 +590,28 @@ where
                                             "· loop: mission m{mission_id} budget exhausted - stopping (raise it with /mission or finish the criteria manually)"
                                         )));
                                     } else {
+                                        // A2 second layer: surface the
+                                        // remaining wall budget once, when it
+                                        // drops under a quarter of the cap —
+                                        // exhaustion is the next stop after.
+                                        if !loop_wall_warned.contains(&mission_id) {
+                                            if let Some(remaining) =
+                                                wall_budget_low(&ledger, mission_id)
+                                            {
+                                                loop_wall_warned.insert(mission_id);
+                                                if let Some(mission) =
+                                                    ledger.get(mission_id)
+                                                {
+                                                    app.push_line(muted_line(format!(
+                                                        "· loop: mission m{mission_id} wall budget low - {} of {} left",
+                                                        format_wall_ms(remaining),
+                                                        format_wall_ms(
+                                                            mission.budget.wall_ms.unwrap_or(0)
+                                                        ),
+                                                    )));
+                                                }
+                                            }
+                                        }
                                         let nudges =
                                             loop_nudges.entry(mission_id).or_insert(0);
                                         if *nudges < MAX_TUI_AUTOPILOT_NUDGES {

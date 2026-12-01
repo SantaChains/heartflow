@@ -85,8 +85,10 @@ use runtime::{
 };
 
 use crate::autopilot::{
-    budget_stop, continue_nudge, single_active_mission_id, transport_backoff, MAX_TRANSPORT_RETRIES,
+    budget_stop, continue_nudge, single_active_mission_id, transport_backoff, wall_budget_low,
+    MAX_TRANSPORT_RETRIES,
 };
+use crate::slash::format_wall_ms;
 use crate::config::ConfigWatcher;
 use crate::core::{
     guide_context, guide_draft, DeliveryMode, GuideContext, HeartModel, QueueSource,

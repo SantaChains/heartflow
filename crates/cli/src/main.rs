@@ -1292,7 +1292,78 @@ async fn run_repl(
                 .web_access
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
-        let Some(line) = editor.read_line(&ctx)? else {
+        // A3 REPL idle drain (roadmap §15; REPL parity with the TUI's KI-005
+        // tick arm): the mascot idle tick inside the editor now reaches the
+        // schedule/job bookkeeping, so due automation fires while the user is
+        // still composing. REPL-loop-top parity in one closure: job messages
+        // first (quiet discipline intact), then link reconcile, then the due
+        // handout. The closure must not print — the inline viewport is live —
+        // so notices collect in `idle_notices` and surface right after the
+        // read returns (turn boundary), before anything else touches stdout.
+        let mut idle_notices: Vec<String> = Vec::new();
+        let line = {
+            let mut idle = || {
+                for message in jobs.poll() {
+                    match message.kind {
+                        runtime::MessageKind::Result | runtime::MessageKind::NeedDecision => {
+                            if message.kind == runtime::MessageKind::Result
+                                && schedule_links
+                                    .get(&message.job_id)
+                                    .is_some_and(|(_, _, quiet)| *quiet)
+                            {
+                                idle_notices.push(format!(
+                                    "job #{} finished quietly (scheduled run); /jobs log {} to read it",
+                                    message.job_id, message.job_id
+                                ));
+                                continue;
+                            }
+                            let text = format!(
+                                "[subagent job #{} {}]\n{}",
+                                message.job_id,
+                                if message.kind == runtime::MessageKind::Result {
+                                    "result"
+                                } else {
+                                    "needs decision"
+                                },
+                                message.text
+                            );
+                            match model.queue_mut().send(&text, core::QueueSource::Subagent) {
+                                Some(id) => idle_notices.push(format!(
+                                    "job #{} finished; queued as queue entry #{id}",
+                                    message.job_id
+                                )),
+                                None => idle_notices.push(format!(
+                                    "job #{} finished but the queue is full; /jobs log {} to read the result",
+                                    message.job_id, message.job_id
+                                )),
+                            }
+                        }
+                        runtime::MessageKind::Progress => {}
+                    }
+                }
+                reconcile_schedule_links(&schedules, &jobs, &mut schedule_links);
+                let mut spawn_idle_job = |name: &str, prompt: &str| {
+                    let runner = WorkerRunner {
+                        state: state.clone(),
+                        selection: selection.clone(),
+                        runtime_handle: runtime_handle.clone(),
+                        write: false,
+                    };
+                    jobs.spawn(name, prompt, Box::new(runner))
+                };
+                idle_notices.extend(drain_due_schedules(
+                    &schedules,
+                    &mut schedule_links,
+                    &mut spawn_idle_job,
+                    runtime::DueReason::Timer,
+                ));
+            };
+            editor.read_line(&ctx, &mut idle)?
+        };
+        for notice in idle_notices {
+            println!("{notice}");
+        }
+        let Some(line) = line else {
             exit_with_resume_hint(state, &runtime).await;
             break;
         };
