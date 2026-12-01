@@ -924,6 +924,50 @@ mod tests {
         assert!(next.contains("Task ledger"), "{next}");
     }
 
+    /// §26 P2.8: restored-session summaries inject exactly once, gated by the
+    /// pending flag. Live turns keep the flag down, so a transcript that
+    /// already holds these facts never pays for them twice; an armed flag with
+    /// an empty ledger still clears (a restored session that never recorded).
+    #[test]
+    fn recent_work_injects_once_from_the_pending_flag_then_goes_silent() {
+        let state: crate::storage::SessionShared = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::storage::SessionState::default(),
+        ));
+        // Records without the pending flag are silent.
+        crate::storage::lock_state(&state).turn_summaries = vec![runtime::TurnSummaryRecord {
+            at: 1,
+            goal: "fix the parser bug".to_string(),
+            changed: vec!["src/parser.rs".to_string()],
+            commands: vec!["cargo test (ok)".to_string()],
+            open: Vec::new(),
+            next: "all green".to_string(),
+        }];
+        assert_eq!(super::recent_work_section(&state), None);
+
+        // Arming the flag (the session-restore path) rides the turn context
+        // exactly once; the next turn never repeats it.
+        crate::storage::lock_state(&state).turn_summaries_inject_pending = true;
+        let context = build_turn_context(&state, &[], true, "").expect("recent work rides");
+        assert!(context.contains("fix the parser bug"), "{context}");
+        let next = build_turn_context(&state, &[], true, "");
+        assert!(
+            !next.as_deref().is_some_and(|text| text.contains("fix the parser bug")),
+            "recent work must not re-inject: {next:?}"
+        );
+
+        // Armed flag with an empty ledger: clears silently, injects nothing.
+        {
+            let mut guard = crate::storage::lock_state(&state);
+            guard.turn_summaries_inject_pending = true;
+            guard.turn_summaries.clear();
+        }
+        assert_eq!(super::recent_work_section(&state), None);
+        assert!(
+            !crate::storage::lock_state(&state).turn_summaries_inject_pending,
+            "the pending flag must clear even when nothing renders"
+        );
+    }
+
     #[test]
     fn deferred_tools_reminder_fires_once_then_stays_silent() {
         let state: crate::storage::SessionShared = std::sync::Arc::new(std::sync::Mutex::new(
