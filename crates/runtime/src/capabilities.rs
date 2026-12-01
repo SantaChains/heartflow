@@ -71,7 +71,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability {
         name: "Memory writes",
         owner: CapabilityOwner::Shared,
-        enforced_by: "model proposes (memory_append/memory_replace into persona|human|project sections, §33 P0), permission-gate user-approves, /remember stays operator-owned; turn summaries are system-written and never touch MEMORY.md",
+        enforced_by: "model proposes (memory_append/memory_replace/memory_delete into persona|human|project sections, §33 P0/P1 four-op set), permission-gate user-approves, applied mutations audit into heartflow.db memory_history; /remember stays operator-owned; turn summaries are system-written and never touch MEMORY.md",
     },
     Capability {
         name: "Secure coding (injection, escaping)",

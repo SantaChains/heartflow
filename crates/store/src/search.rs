@@ -117,9 +117,148 @@ pub fn search(
     Ok(hits)
 }
 
+/// One candidate for the §33 P1 memory adjudication flow: a similar existing
+/// memory entry the caller should merge into (`UPDATE`) instead of duplicating.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryCandidate {
+    /// Index into the caller's `entries` slice (rowid of the temp table).
+    pub index: usize,
+    /// FTS5 `rank` (bm25, lower is better); 0.0 on the LIKE fallback path.
+    pub rank: f64,
+}
+
+/// Rank the caller's in-memory memory entries by similarity to `query` —
+/// the mem0 vector top-s replacement, built on FTS5 `trigram` so CJK and
+/// partial-word matches work without any embedding model. The query's words
+/// (trigram-length or longer) are OR'd together, so an entry sharing any
+/// keyword is a candidate; bm25 ranks the survivors.
+///
+/// The entries are the caller's freshly parsed MEMORY.md bullets, so the
+/// markdown file stays the single source of truth and the transient index can
+/// never go stale (manual `/remember` or external edits are always seen).
+/// An infallible `Vec`: any internal failure degrades to "no candidates",
+/// which only loses a hint, never a write.
+#[must_use]
+pub fn memory_candidates(entries: &[String], query: &str, top_k: usize) -> Vec<MemoryCandidate> {
+    let query = query.trim();
+    if entries.is_empty() || query.is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    // Short queries (common 1-2 char Chinese words) cannot trigram-match;
+    // a plain case-insensitive substring scan keeps them useful.
+    if query.chars().count() < TRIGRAM_MIN {
+        let needle = query.to_lowercase();
+        return entries
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.to_lowercase().contains(&needle))
+            .take(top_k)
+            .map(|(index, _)| MemoryCandidate { index, rank: 0.0 })
+            .collect();
+    }
+    let Ok(conn) = Connection::open_in_memory() else {
+        return Vec::new();
+    };
+    if conn
+        .execute(
+            "CREATE VIRTUAL TABLE candidates USING fts5(text, tokenize='trigram');",
+            [],
+        )
+        .is_err()
+    {
+        return Vec::new();
+    }
+    {
+        let Ok(mut stmt) = conn.prepare("INSERT INTO candidates(rowid, text) VALUES (?1, ?2);")
+        else {
+            return Vec::new();
+        };
+        for (index, text) in entries.iter().enumerate() {
+            if stmt.execute(params![index as i64, text]).is_err() {
+                return Vec::new();
+            }
+        }
+    }
+    // A whole-sentence trigram phrase demands a contiguous substring, which
+    // recalls nothing; OR-ing the query's words recalls entries sharing any
+    // keyword (mem0 top-s intent). Tokens under the trigram minimum cannot
+    // match and are dropped.
+    let query_sql = query
+        .split_whitespace()
+        .filter(|token| token.chars().count() >= TRIGRAM_MIN)
+        .map(fts_match_phrase)
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    if query_sql.is_empty() {
+        let needle = query.to_lowercase();
+        return entries
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.to_lowercase().contains(&needle))
+            .take(top_k)
+            .map(|(index, _)| MemoryCandidate { index, rank: 0.0 })
+            .collect();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT rowid, rank FROM candidates WHERE candidates MATCH ?1 ORDER BY rank LIMIT ?2;",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map(params![query_sql, top_k as i64], |row| {
+        Ok(MemoryCandidate {
+            index: usize::try_from(row.get::<_, i64>(0).unwrap_or_default()).unwrap_or_default(),
+            rank: row.get(1).unwrap_or_default(),
+        })
+    });
+    rows.map_or_else(
+        |_| Vec::new(),
+        |mapped| mapped.collect::<Result<Vec<_>, _>>().unwrap_or_default(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{choose_method, fts_match_phrase, like_escape, SearchMethod, TRIGRAM_MIN};
+    use super::{
+        choose_method, fts_match_phrase, like_escape, memory_candidates, MemoryCandidate,
+        SearchMethod, TRIGRAM_MIN,
+    };
+
+    #[test]
+    fn candidates_rank_similar_entries_first() {
+        let entries: Vec<String> = [
+            "prefer uv over pip for python deps",
+            "rust toolchain follows latest stable",
+            "python deps pinned in requirements.txt",
+            "uses cargo make as build tool",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let hits = memory_candidates(&entries, "python dependencies", 2);
+        assert_eq!(hits.len(), 2, "top_k caps the list");
+        assert_ne!(hits[0].index, hits[1].index);
+        // bm25 rank: lower is better.
+        assert!(hits[0].rank <= hits[1].rank);
+    }
+
+    #[test]
+    fn short_queries_fall_back_to_substring_scan() {
+        let entries: Vec<String> = vec!["用 uv 管理 Python 依赖".to_string(), "cargo make 构建".to_string()];
+        let hits = memory_candidates(&entries, "依赖", 3);
+        assert_eq!(
+            hits,
+            vec![MemoryCandidate { index: 0, rank: 0.0 }],
+            "2 code points < trigram min => LIKE-style scan"
+        );
+    }
+
+    #[test]
+    fn empty_inputs_yield_no_candidates() {
+        let one = vec!["x".to_string()];
+        assert!(memory_candidates(&[], "query", 3).is_empty());
+        assert!(memory_candidates(&one, "  ", 3).is_empty());
+        assert!(memory_candidates(&one, "query", 0).is_empty());
+    }
 
     #[test]
     fn dispatches_by_code_point_length() {

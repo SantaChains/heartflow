@@ -20,8 +20,8 @@ pub use image::{
     GenerateImageReport, ImageConfig,
 };
 pub use memory::{
-    memory_tool_specs, run_memory_append, run_memory_replace, MemoryAppendInput,
-    MemoryReplaceInput,
+    memory_tool_specs, run_memory_append, run_memory_delete, run_memory_replace,
+    MemoryAppendInput, MemoryDeleteInput, MemoryReplaceInput,
 };
 pub use todo::{task_id, todo_tool_spec, TodoItem, TodoLedger, TodoStatus};
 pub use web::{
@@ -396,6 +396,7 @@ pub fn execute_tool(name: &str, input: &Value) -> Result<String, String> {
         "web_search" => from_value::<WebSearchInput>(input).and_then(run_web_search),
         "memory_append" => from_value::<MemoryAppendInput>(input).and_then(run_memory_append),
         "memory_replace" => from_value::<MemoryReplaceInput>(input).and_then(run_memory_replace),
+        "memory_delete" => from_value::<MemoryDeleteInput>(input).and_then(run_memory_delete),
         "generate_image" => from_value::<GenerateImageInput>(input).and_then(run_generate_image),
         _ => Err(format!("unsupported tool: {name}")),
     }

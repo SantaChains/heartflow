@@ -20,14 +20,17 @@ use rusqlite::{params, Connection, OpenFlags, Transaction};
 
 pub use error::StoreError;
 pub use model::{
-    flatten_search_text, role_from_str, role_str, SearchHit, SearchMethod, SessionMeta,
-    SessionSummary, UsageTotals,
+    flatten_search_text, role_from_str, role_str, MemoryChangeRecord, SearchHit, SearchMethod,
+    SessionMeta, SessionSummary, UsageTotals,
 };
-pub use search::{choose_method, fts_match_phrase, like_escape, TRIGRAM_MIN};
+pub use search::{
+    choose_method, fts_match_phrase, like_escape, memory_candidates, MemoryCandidate, TRIGRAM_MIN,
+};
 
 /// Schema version tracked via `PRAGMA user_version` (no meta table needed).
 /// Version 2 adds the `pinned` column so compaction pins survive resume.
-const SCHEMA_VERSION: i64 = 3;
+/// Version 4 adds the §33 P1 `memory_history` audit trail.
+const SCHEMA_VERSION: i64 = 4;
 
 /// One row from the aggregate token-usage query (all `SUM`s are nullable).
 type UsageRow = (
@@ -390,6 +393,63 @@ impl Store {
         })
     }
 
+    /// Append one approved memory change to the §33 P1 audit trail.
+    ///
+    /// # Errors
+    /// Fails when the connection lock is poisoned or the insert cannot be
+    /// prepared or stepped.
+    pub fn record_memory_change(&self, record: &MemoryChangeRecord) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO memory_history
+                 (memory_id, scope, label, old_memory, new_memory,
+                  event, is_deleted, actor_id, role, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+            params![
+                record.memory_id,
+                record.scope,
+                record.label,
+                record.old_memory,
+                record.new_memory,
+                record.event,
+                i64::from(record.is_deleted),
+                record.actor_id,
+                record.role,
+                record.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Audit-trail rows for memory changes, newest first.
+    ///
+    /// # Errors
+    /// Fails when the connection lock is poisoned or the query cannot be
+    /// prepared or stepped.
+    pub fn memory_history(&self, limit: i64) -> Result<Vec<MemoryChangeRecord>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT memory_id, scope, label, old_memory, new_memory,
+                    event, is_deleted, actor_id, role, created_at
+               FROM memory_history ORDER BY id DESC LIMIT ?1;",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok(MemoryChangeRecord {
+                memory_id: row.get(0)?,
+                scope: row.get(1)?,
+                label: row.get(2)?,
+                old_memory: row.get(3)?,
+                new_memory: row.get(4)?,
+                event: row.get(5)?,
+                is_deleted: row.get::<_, i64>(6)? != 0,
+                actor_id: row.get(7)?,
+                role: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
     /// Delete a session; its messages cascade and its FTS rows are removed first.
     /// Returns whether a row was deleted.
     ///
@@ -627,6 +687,19 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
          CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
              search_text,
              tokenize='trigram'
+         );
+         CREATE TABLE IF NOT EXISTS memory_history (
+             id INTEGER PRIMARY KEY,
+             memory_id TEXT NOT NULL,
+             scope TEXT NOT NULL,
+             label TEXT NOT NULL,
+             old_memory TEXT,
+             new_memory TEXT,
+             event TEXT NOT NULL,
+             is_deleted INTEGER NOT NULL DEFAULT 0,
+             actor_id TEXT,
+             role TEXT,
+             created_at INTEGER NOT NULL
          );",
     )?;
     // `UNIQUE(session_row, seq)` already materialises an index whose leftmost
@@ -760,6 +833,35 @@ mod tests {
     fn missing_session_loads_as_none() {
         let store = Store::open_in_memory().expect("open");
         assert!(store.load_session("nope").expect("load").is_none());
+    }
+
+    #[test]
+    fn memory_audit_round_trips_newest_first() {
+        let store = Store::open_in_memory().expect("open");
+        let record = |event: &str, created_at: i64| MemoryChangeRecord {
+            memory_id: format!("m{event}"),
+            scope: "user".to_string(),
+            label: "project".to_string(),
+            old_memory: (event == "UPDATE" || event == "DELETE").then(|| "old".to_string()),
+            new_memory: (event == "ADD" || event == "UPDATE").then(|| "new".to_string()),
+            event: event.to_string(),
+            is_deleted: event == "DELETE",
+            actor_id: "agent".to_string(),
+            role: "assistant".to_string(),
+            created_at,
+        };
+        for (event, at) in [("ADD", 10), ("UPDATE", 20), ("DELETE", 30)] {
+            store
+                .record_memory_change(&record(event, at))
+                .expect("record");
+        }
+        let history = store.memory_history(10).expect("history");
+        assert_eq!(history.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(), ["DELETE", "UPDATE", "ADD"]);
+        assert_eq!(history[0].memory_id, "mDELETE");
+        assert!(history[0].is_deleted && history[0].old_memory.as_deref() == Some("old"));
+        assert_eq!(history[1].new_memory.as_deref(), Some("new"));
+        assert!(history.iter().all(|r| r.actor_id == "agent" && r.role == "assistant"));
+        assert_eq!(store.memory_history(2).expect("limit").len(), 2);
     }
 
     #[test]

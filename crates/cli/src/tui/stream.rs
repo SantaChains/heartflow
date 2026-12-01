@@ -17,11 +17,14 @@ pub(super) struct LoopChannels {
 /// injected (`name`, `prompt` → job id) so tests stub it and never build a
 /// real API client; production spawns the same read-only [`crate::WorkerRunner`]
 /// the REPL does. `tick` is overridable for tests (production 30s).
+/// Injected job spawner passed to [`ScheduleDrain`]: `(name, prompt)` → job id.
+type SpawnJob = Box<dyn FnMut(&str, &str) -> Result<u64, runtime::SpawnError>>;
+
 pub(crate) struct ScheduleDrain {
     pub(crate) schedules: runtime::ScheduleStore,
     pub(crate) jobs: runtime::JobRegistry,
     pub(crate) links: std::collections::HashMap<u64, (u64, u64, bool)>,
-    pub(crate) spawn_job: Box<dyn FnMut(&str, &str) -> Result<u64, runtime::SpawnError>>,
+    pub(crate) spawn_job: SpawnJob,
     pub(crate) tick: Duration,
 }
 

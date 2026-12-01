@@ -28,6 +28,34 @@ pub struct SessionSummary {
     pub preview: String,
 }
 
+/// One row of the §33 P1 memory-change audit trail (mem0 `history` storage
+/// schema, same fields plus hf's `scope`/`label`): every approved MEMORY.md
+/// mutation lands here so it can be replayed later (§33 P2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryChangeRecord {
+    /// Stable id of the affected memory entry (fnv1a64 of the entry text).
+    pub memory_id: String,
+    /// Which MEMORY.md was touched: `user` or `project`.
+    pub scope: String,
+    /// Section label: `persona`, `human`, or `project`.
+    pub label: String,
+    /// Previous entry text (`None` for ADD events).
+    pub old_memory: Option<String>,
+    /// New entry text (`None` for DELETE events).
+    pub new_memory: Option<String>,
+    /// One of `ADD`, `UPDATE`, `DELETE`.
+    pub event: String,
+    /// mem0 `is_deleted` flag: true when the entry was removed.
+    pub is_deleted: bool,
+    /// Who proposed the change — the agent, never the operator (`/remember`
+    /// writes do not go through this trail; they are operator-owned).
+    pub actor_id: String,
+    /// mem0 `role`: the conversation side that proposed the change.
+    pub role: String,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
 /// A single match returned by `Store::search`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {

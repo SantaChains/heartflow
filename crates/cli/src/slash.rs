@@ -1186,7 +1186,7 @@ async fn handle_mission_command(
                 let wall = m
                     .budget
                     .wall_ms
-                    .map_or(String::from("-"), |v| format_wall_ms(v));
+                    .map_or_else(|| String::from("-"), format_wall_ms);
                 println!(
                     "  m{} [{}] {} - {}/{} turns, {}/{} tokens, {}/{} wall",
                     m.id,
@@ -1239,7 +1239,7 @@ async fn handle_mission_command(
                 m.budget.tokens.map_or("-".to_string(), |v| v.to_string()),
                 m.budget
                     .wall_ms
-                    .map_or("-".to_string(), |v| format_wall_ms(v)),
+                    .map_or_else(|| "-".to_string(), format_wall_ms),
             );
             // A2 second layer (roadmap §15): the wall watchdog exists; this
             // is the missing half — showing the human how much of it remains.
