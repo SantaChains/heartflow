@@ -751,3 +751,52 @@ P2 是质量与扩展。正文 SimHash 近重，跨 host 合并转载；现成 `
 真机冒烟（本机，经 Windows 系统代理，`cargo test -p heartflow-tools --lib live_search -- --ignored --nocapture`）：默认 ddg+bing 查 rust programming language 用时 1.75s，前 5 条全是双引擎共识命中，`doc.rust-lang.org/book` 在 ddg 第 4、bing 第 2，并成一条且 URL 取 bing 写法、摘要取更长的 ddg 版本；同一对引擎查中文 1.82s，两引擎结果集不重叠，按名次并列交替排列；只配 bing 1.51s，只配 ddg 1.78s；`searxng:https://searx.be` 报 connection failed、`search.inetol.net` 报未返回 JSON，bing 结果不受影响；只配一个不可用引擎时整体报错并点名原因；`HEARTFLOW_SEARCH_ENGINES=google` 回落默认并在 note 点名。
 
 边界与未验证项。curl 直连本机不通 DDG，但 heartflow 的代理解析读 WinINET 系统代理，所以 ddg 在工具内可用；「完全无代理时只剩 bing」这一场景没有实测到，只有设计上的覆盖。SearXNG 的成功路径没有真实实例可测：本机可达的公共实例都不返回 JSON，请求构造与解析改用回环一次性 HTTP 服务做端到端验证（`searxng_asks_for_general_results_as_json`）。Bing 的 `count` 参数对无 cookie 客户端不生效，每页仍是 10 条，故 `max_results` 超过 10 时主要靠多引擎并集。每主机限速、退避与 Retry-After、robots.txt、磁盘缓存、站点适配器、SimHash 与有界 crawl 均未做，仍是 P1 与 P2；闸门的并发 1 与 120ms 只覆盖搜索引擎，不覆盖 `web_fetch`。未复制任何外部项目代码，ISO 639-1 码表是标准数据。
+
+## 29. jcode 能力与稳定性借鉴（2026-12-01 批次，调研定案，未落地）
+
+**来源**：`archive/jcode` 浅克隆（`1jehuang/jcode`，MIT © 2025 Jeremy Huang，~90 crate）。hf 的 panic 棘轮脚本本就衍生自 jcode（见 acknowledgements）。以下全部条目均有源码实证，只记录不执行。
+
+### 29.1 命令风险分级两级瀑布（最值得借鉴）
+
+jcode `crates/jcode-command-risk`（2833 行，起源 issue #604：模型执行 `rm -rf ~` 用户家目录被删）。设计要点（`lib.rs` 模块注释自述）：
+
+- **按爆炸半径分类，不按命令名 denylist**：denylist 挡不住 `find -delete`/`shred`/`truncate`/`dd`/`>file`。问「会毁掉什么、能否撤销」。
+- **四档**：Safe（立即跑）/ Low（破坏但有界：工作目录内、git 可恢复、临时目录下，跑但记录）/ Confirm（目标无法静态判定，强制反思回合）/ Catastrophic（毁家目录/root/凭据，**任何 justification 都不解锁**，`is_absolute_deny`）。
+- **wrapper 展开**（`lib.rs:157`）：`sudo/doas/env/nice/timeout/xargs/eval` 等十五个包装命令逐一解包，否则 `sudo rm -rf ~` 的破坏动词永远不可见；每个 wrapper 的取值 flag 单独建模（`sudo -u` 吃后词、`sudo -n` 不吃）。
+- **偏向 recall**：歧义即升级——误报代价一次反思回合，漏报代价一个家目录。`sh/bash/zsh -c` 视为不透明而非假定安全。
+- **绝对拒绝不依赖解析**（`paths.rs:153` `is_catastrophic_target`）：home/root/凭据路径清单是小的、按路径的绝对 deny，静态解析再聪明也可能被骗过，所以这一层不信任任何解析。
+- **Stage 2 反思门不用第二个模型**（`gate.rs` 模块注释）：拒绝一次并回结构化 prompt，强制**生成**模型补上它跳过的思考——重试必须携带指名「用户实际请求」的 justification，盲目重试同一调用必败。LLM judge 贵、慢、且会被产生该命令的同一推理绕过。
+
+**hf 对应现状**：权限门只有 Prompt/Allow 分支（`authorize`，Allow 永不查 gate），无爆炸半径分级、无绝对拒绝路径清单、无反思回合。借鉴落点：runtime 侧确定性 pre-exec 分级器（零网络零模型，Safe 路径零开销），与现有权限门互补——**Allow 模式下 Catastrophic 仍拒**（当前 Allow 无条件放行正是「某模式没约束住某操作」的已知语义）。落点候选 `crates/runtime/src/command_risk.rs`。
+
+### 29.2 重试输出回滚（hf 已确认缺口）
+
+jcode `crates/jcode-provider-core/src/attempt_tracker.rs`：重试循环重放请求前，按 attempt 记录「是否已有 replay-visible 事件流出」（文本 delta、tool_use、thinking 等 14 类算可见；TokenUsage/ConnectionType 等覆盖型状态事件不算），若可见则先发 `StreamEvent::RetryRollback` 让**消费者丢弃部分输出**再收重放，防止 UI 重复。同时保留 no-retry-after-output 护栏：工具在流中执行（有副作用）的路径不重试。
+
+**hf 对应现状（真缺口）**：`conversation.rs:1336` 的 ST-2 step-level transport 重试只保证 **transcript 安全**（S7 落盘仅在重试预算耗尽后，重试路径无内容入 transcript），但用户**已经看到**失败 attempt 流出的 delta（S7 注释自证「the user already watched these deltas stream in」）——重试后同一段文本会在 UI 再流一遍。修法候选：`AgentEvent::RetryRollback` 事件 + 两个 host 的清屏/回退语义，或流式输出缓冲至 stop（代价大，不建议）。另：hf 线性 backoff 无 jitter，jcode 用 ±20% 抖动防多会话 lockstep——hf 单进程多会话风险低，备查。
+
+### 29.3 压缩数值工程（部分已覆盖，一项待核对）
+
+jcode `jcode-compaction-core`（`lib.rs` 常量区注释完整记录事故教训）：
+
+- 三档阈值：0.80 触发 / 0.95 同步硬压缩（防 API 调用失败）/ 手动最低 0.10。
+- **IMAGE_TOKEN_COST=1600 平摊**：按 base64 原长 ÷4 计 token 会把估算推到远超 provider 实报（图像按分辨率计费，~1-2k token），引发「压缩后估算反升」的连环压缩；同理 OPENAI_COMPACTION_TOKEN_COST=8000（不透明密文负载）。
+- `effective_context_tokens_from_usage`：Anthropic split cache accounting（input+cache_read+cache_creation），OpenAI 含蓄式；宁可用 provider 实报也不用 len/4 估算。
+- `safe_compaction_cutoff`：kept suffix 向后扩直到每个 tool_result 有配对 tool_use；找不到配对**宁可不压缩**（返回 0）。
+- 413 payload 恢复：PAYLOAD_IMAGE_CHAR_BUDGET=12MB（Anthropic ~32MB body 上限的保守预算），应急截 base64 图像。
+
+**hf 对应现状**：walkback 配对已有（`compact.rs:667`，比 jcode 多修一层 repair_tool_pairing）；TokenCalibration 用 provider 实报校准已覆盖 split accounting 目的；0.95 同步硬压缩档与 413 payload 恢复 hf 无对应。**待核对项**：hf 图像块 token 计费方式（若按序列化长度估算则有连环压缩同款风险）。
+
+### 29.4 429 语义分类与 provider failover（低优先）
+
+jcode `failover.rs`：区分 definitive exhaustion（配额/计费耗尽，应 failover 或停）与 ambiguous rate limit（429 普通限速，应退避重试）；`retry_after.rs` 解析 Retry-After；`fallback_pick.rs` 多 provider 择路。hf 现状：`structured_error_kind(429)`→Transport、`retry_after` 字段已存在（`adapter.rs`），缺耗尽/限速区分与 failover 择路——hf provider 单选，记录备查。
+
+### 29.5 不借鉴项
+
+- **selfdev**（agent 改自身源码热重载）：源码 grep guard/rollback/snapshot 零命中，无生产护栏，第三方评测同判——不借鉴。
+- **swarm 冲突检测层**（agent A 编辑 agent B 读过的文件→通知 B）：与 §17 竞态编辑保护三层设计重叠，不新增条目。
+- **memory 语义图**（每 turn embed + cosine 相似召回，免显式 recall 工具）：与 C 组「长期记忆」候选重合，待 §26 P3 摘要指针落地后再评估。
+
+### 与「Claude Code 十分之一核心、九成防错」论的关系
+
+Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析，无一手源码可证——诚实声明。但其模式与 jcode command-risk 模块注释高度同构：harness 的价值不在功能广度，在「把模型输出当作不可信输入」的防御纵深（分级→反思→绝对拒绝三层、重试不重复输出、估算不撒谎）。对 hf 的可落地对应物即 29.1/29.2/29.3 三条；hf 已有的对应物：panic 棘轮、权限不变量测试、压缩护栏与 walkback、工具结果截断。
