@@ -1,4 +1,4 @@
-# heartflow
+# heartflow <img src="image/README/hiraeth-logo.svg" align="right" alt="Hiraeth" width="24%"/>
 
 Rust 实现的终端 AI agent，二进制命令 hf。在 REPL 中通过流式输出与模型协作，可执行 shell、读写文件、检索代码、挂载 MCP 工具，并以任务循环自迭代完成多步工作。
 
