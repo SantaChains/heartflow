@@ -981,6 +981,12 @@ impl ReplEditor {
         // the read site below).
         let mut last_key_at: Option<std::time::Instant> = None;
         let mut burst_len = 0usize;
+        // pwsh-style history browsing: Up/Down walk the history wholesale
+        // once browsing started (from a blank box or an empty draft); any
+        // other key exits the mode so a recalled entry never swallows a
+        // freshly typed draft. Prefix history search (non-empty draft) is
+        // separate state (`prefix_search`) and does not touch this flag.
+        let mut history_browsing = false;
         loop {
             let text = textarea.lines().join("\n");
             let hint = build_hint(
@@ -1094,12 +1100,18 @@ impl ReplEditor {
                 continue;
             }
             *fuzzy = None;
+            // Any key other than the arrows exits pwsh-style history browsing:
+            // the recalled entry must never swallow a freshly typed draft.
+            if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                *history_browsing = false;
+            }
             if self.handle_key(
                 key,
                 textarea,
                 completions,
                 completion_idx,
                 prefix_search,
+                history_browsing,
                 status,
                 exit,
             ) {
@@ -1304,6 +1316,7 @@ impl ReplEditor {
         completions: &mut Vec<CompletionItem>,
         completion_idx: &mut Option<usize>,
         prefix_search: &mut Option<(String, usize)>,
+        history_browsing: &mut bool,
         status: &mut Option<String>,
         exit: &mut Exit,
     ) -> bool {
@@ -1452,28 +1465,83 @@ impl ReplEditor {
                 KeyCode::Up => {
                     if !completions.is_empty() {
                         cycle_completion(completions, completion_idx, true);
+                        *prefix_search = None;
                     } else if textarea.cursor().0 == 0 {
-                        if let Some(entry) = self.history.prev() {
-                            *textarea = textarea_from(entry);
+                        let line = textarea.lines().first().cloned().unwrap_or_default();
+                        if line.is_empty() || *history_browsing {
+                            // Blank box, or history browsing already started:
+                            // walk the history wholesale (pwsh Next/Previous
+                            // history). Repeating Up keeps cycling entries.
+                            if let Some(entry) = self.history.prev() {
+                                *textarea = textarea_from(entry);
+                                *history_browsing = true;
+                            }
+                            *prefix_search = None;
+                        } else {
+                            // pwsh-style prefix history search: the typed text
+                            // stays in the box untouched, the best match offers
+                            // a ghost suffix (rendered from `prefix_search`),
+                            // and repeating Up cycles to older matches. This is
+                            // what Ctrl+] does, bound to the arrow key so the
+                            // arrow never wholesale-replaces a drafted line.
+                            let idx = match *prefix_search {
+                                Some((ref prefix, i)) if *prefix == line => {
+                                    self.history.search_prefix_backward(&line, i)
+                                }
+                                _ => self
+                                    .history
+                                    .search_prefix_backward(&line, self.history.len()),
+                            };
+                            if let Some(i) = idx {
+                                *prefix_search = Some((line.clone(), i));
+                            }
                         }
                     } else {
                         textarea.input(tui_input(key));
+                        *prefix_search = None;
                     }
-                    *prefix_search = None;
                     false
                 }
                 KeyCode::Down => {
                     if !completions.is_empty() {
                         cycle_completion(completions, completion_idx, false);
-                    } else if textarea.cursor().0 + 1 >= textarea.lines().len() {
+                        *prefix_search = None;
+                    } else if let Some((ref prefix, idx)) = *prefix_search {
+                        // Cycling a live prefix search: walk toward newer
+                        // matches; passing the newest drops the search, so the
+                        // ghost disappears and the typed text is what remains.
+                        // Esc already clears the state explicitly.
+                        let line = textarea.lines().first().cloned().unwrap_or_default();
+                        if line.starts_with(prefix.as_str()) {
+                            match self.history.search_prefix_forward(prefix, idx) {
+                                Some(i) => *prefix_search = Some((prefix.clone(), i)),
+                                None => *prefix_search = None,
+                            }
+                        } else {
+                            // The draft diverged from the search prefix (the
+                            // typing path clears this too, but stay defensive).
+                            *prefix_search = None;
+                        }
+                    } else if textarea.cursor().0 + 1 >= textarea.lines().len()
+                        && (*history_browsing || textarea.lines().iter().all(str::is_empty))
+                    {
+                        // Browsing history (or standing on an empty box): Down
+                        // walks toward newer entries; past the newest lands on
+                        // the blank draft.
                         *textarea = match self.history.next() {
                             Some(entry) => textarea_from(entry),
                             None => blank_textarea(),
                         };
+                        if textarea.lines().iter().all(str::is_empty) {
+                            *history_browsing = false;
+                        }
                     } else {
+                        // A freshly typed draft: Down moves the caret like a
+                        // normal editor — wholesale history replacement would
+                        // silently discard the draft.
                         textarea.input(tui_input(key));
+                        *prefix_search = None;
                     }
-                    *prefix_search = None;
                     false
                 }
                 KeyCode::Right | KeyCode::End => {
@@ -2240,8 +2308,102 @@ mod tests {
     use super::{
         col_char_to_byte, complete, decode_history, display_col, echo_lines, encode_history_line,
         menu_accept_on_enter, menu_window, move_word, suggest_command, textarea_from,
-        CompletionContext, CompletionItem, History,
+        blank_textarea, CompletionContext, CompletionItem, Exit, History, ReplEditor,
     };
+    use crossterm::event::KeyCode;
+
+    /// pwsh-style prefix history search on the arrow keys: with a drafted line,
+    /// Up arms a prefix search (ghost suffix, text untouched) instead of
+    /// wholesale-replacing the draft with a history entry; Up cycles older
+    /// matches, Down walks back to newer ones and past the newest drops the
+    /// search; Esc cancels. An empty box keeps the plain history walk.
+    #[test]
+    fn up_down_prefix_search_keeps_the_draft() {
+        let dir = std::env::temp_dir().join(format!(
+            "hf-editor-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("history.txt");
+        // File order is oldest first; the newest entry is searched first.
+        std::fs::write(
+            &path,
+            "check the parser first\ncheck the renderer next\n",
+        )
+        .expect("seed history");
+
+        let mut editor = ReplEditor::new(&path);
+        let key = |code: crossterm::event::KeyCode| {
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::empty())
+        };
+        let mut textarea = blank_textarea();
+        let mut completions: Vec<CompletionItem> = Vec::new();
+        let mut completion_idx: Option<usize> = None;
+        let mut prefix_search: Option<(String, usize)> = None;
+        let mut status: Option<String> = None;
+        let mut exit = Exit::Quit;
+        let mut drive = |editor: &mut ReplEditor,
+                         code,
+                         textarea: &mut _,
+                         prefix_search: &mut Option<(String, usize)>| {
+            editor.handle_key(
+                key(code),
+                textarea,
+                &mut completions,
+                &mut completion_idx,
+                prefix_search,
+                &mut status,
+                &mut exit,
+            )
+        };
+
+        // A drafted line + Up: text stays, the search arms on the newest match.
+        textarea.insert_str("check the");
+        drive(&mut editor, KeyCode::Up, &mut textarea, &mut prefix_search);
+        assert_eq!(textarea.lines().join("\n"), "check the", "draft preserved");
+        let (prefix, idx) = prefix_search.as_ref().expect("search armed");
+        assert_eq!(prefix, "check the");
+        assert_eq!(
+            editor.history.entry_at(*idx),
+            Some("check the renderer next"),
+            "newest match first"
+        );
+
+        // Up again: cycle to the older match. Down: walk back to the newest.
+        drive(&mut editor, KeyCode::Up, &mut textarea, &mut prefix_search);
+        let (_, idx) = prefix_search.as_ref().expect("still armed");
+        assert_eq!(editor.history.entry_at(*idx), Some("check the parser first"));
+        drive(&mut editor, KeyCode::Down, &mut textarea, &mut prefix_search);
+        let (_, idx) = prefix_search.as_ref().expect("back to newest");
+        assert_eq!(editor.history.entry_at(*idx), Some("check the renderer next"));
+
+        // Down past the newest: the search drops; the draft is what remains.
+        drive(&mut editor, KeyCode::Down, &mut textarea, &mut prefix_search);
+        assert!(prefix_search.is_none(), "past newest clears the search");
+        assert_eq!(textarea.lines().join("\n"), "check the", "draft intact");
+
+        // Esc cancels an armed search explicitly.
+        drive(&mut editor, KeyCode::Up, &mut textarea, &mut prefix_search);
+        assert!(prefix_search.is_some());
+        drive(&mut editor, KeyCode::Esc, &mut textarea, &mut prefix_search);
+        assert!(prefix_search.is_none(), "esc cancels");
+        assert_eq!(textarea.lines().join("\n"), "check the", "esc keeps draft");
+
+        // An empty box keeps the plain history walk: Up recalls the newest
+        // entry wholesale, Down returns to the blank draft.
+        let mut textarea = blank_textarea();
+        let mut prefix_search = None;
+        drive(&mut editor, KeyCode::Up, &mut textarea, &mut prefix_search);
+        assert!(prefix_search.is_none(), "empty box never arms the search");
+        assert_eq!(textarea.lines().join("\n"), "check the renderer next");
+        drive(&mut editor, KeyCode::Down, &mut textarea, &mut prefix_search);
+        assert_eq!(textarea.lines().join("\n"), "", "down returns to blank");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn display_col_counts_wide_glyphs_as_two_cells() {
