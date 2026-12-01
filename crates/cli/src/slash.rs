@@ -1503,11 +1503,26 @@ fn handle_schedule_command(
             }
         }
         "run-due" => {
-            let launched = drain_due_schedules(
-                schedules, jobs, links, state, selection, runtime_handle, runtime::DueReason::RunDue,
+            let mut spawn_schedule_job = |name: &str, prompt: &str| {
+                let runner = crate::WorkerRunner {
+                    state: state.clone(),
+                    selection: selection.clone(),
+                    runtime_handle: runtime_handle.clone(),
+                    write: false,
+                };
+                jobs.spawn(name, prompt, Box::new(runner))
+            };
+            let notices = drain_due_schedules(
+                schedules,
+                links,
+                &mut spawn_schedule_job,
+                runtime::DueReason::RunDue,
             );
-            if launched == 0 {
+            if notices.is_empty() {
                 println!("nothing due right now (`/schedule` marks due items).");
+            }
+            for notice in notices {
+                println!("{notice}");
             }
         }
         "show" => {

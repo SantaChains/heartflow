@@ -382,10 +382,15 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
     let mut link_depth = 0usize;
     let mut list_depth = 0usize;
     let mut quote_active = false;
+    // Inside a heading's text runs: the heading role bolds and colors the
+    // title itself, not just the `#`-marker (KI-006 upgrade). Links still win
+    // so a heading link keeps its OSC-8 target styling.
+    let mut heading_depth = 0usize;
     for node in nodes {
         match node {
             Node::HeadingStart { level } => {
                 out.push('\n');
+                heading_depth += 1;
                 let prefix = match level {
                     1 => "# ",
                     2 => "## ",
@@ -394,7 +399,11 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
                 };
                 let _ = write!(out, "{}", prefix.bold().with(theme.heading()));
             }
-            Node::HeadingEnd | Node::ParagraphEnd => out.push_str("\n\n"),
+            Node::HeadingEnd => {
+                heading_depth = heading_depth.saturating_sub(1);
+                out.push_str("\n\n");
+            }
+            Node::ParagraphEnd => out.push_str("\n\n"),
             Node::ParagraphStart => {}
             Node::QuoteStart => {
                 quote_active = true;
@@ -413,7 +422,15 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
                 out.push_str(glyphs::BULLET);
             }
             Node::Text { text, style } => {
-                write_styled(&mut out, text, *style, link_depth > 0, quote_active, theme);
+                write_styled(
+                    &mut out,
+                    text,
+                    *style,
+                    link_depth > 0,
+                    heading_depth > 0,
+                    quote_active,
+                    theme,
+                );
             }
             Node::InlineCode { text } => {
                 let _ = write!(out, "{}", format!("`{text}`").with(theme.inline_code()));
@@ -702,8 +719,9 @@ fn code_line_spans(line: &str, language: &str, theme: &AppTheme) -> Vec<Span<'st
 }
 
 /// Append one text run to the ANSI buffer with its resolved styling. Priority
-/// mirrors the historical renderer: an active link wins, then strong, then
-/// emphasis, then the (sticky) quote color, then plain.
+/// mirrors the historical renderer: an active link wins, then the heading role
+/// (KI-006: title text shares the marker's bold heading style), then strong,
+/// then emphasis, then the (sticky) quote color, then plain.
 ///
 /// Writes straight into `out` rather than returning a `String`: the common case
 /// is a plain run that needs no styling at all, and a returned `String` meant
@@ -714,11 +732,14 @@ fn write_styled(
     text: &str,
     style: TextStyle,
     in_link: bool,
+    in_heading: bool,
     quote_active: bool,
     theme: &ColorTheme,
 ) {
     if in_link {
         let _ = write!(out, "{}", text.underlined().with(theme.link()));
+    } else if in_heading {
+        let _ = write!(out, "{}", text.bold().with(theme.heading()));
     } else if style.strong {
         let _ = write!(out, "{}", text.bold().with(theme.strong()));
     } else if style.emphasis {
@@ -738,9 +759,9 @@ fn write_styled(
 /// break, inline styles become [`Span`]s, and a fenced block becomes unstyled
 /// rows (no syntax highlighting, matching [`project_ansi`]).
 ///
-/// Heading *text* stays plain with only the `#`-marker colored, mirroring
-/// [`project_ansi`] exactly, so a future "prettier heading" change is made once
-/// in the IR and lands on both backends together. Run once per flushed assistant
+/// Heading *text* shares the `#`-marker's bold heading role (KI-006 upgrade:
+/// the title itself is visually distinct, both backends land together). Run
+/// once per flushed assistant
 /// segment (never per frame): the transcript stores the owned `Line<'static>`
 /// and each redraw re-borrows it, keeping the hot frame path allocation-free.
 #[must_use]
@@ -762,6 +783,8 @@ struct RtProjector {
     link_depth: usize,
     list_depth: usize,
     quote_active: bool,
+    /// Inside a heading's text runs (KI-006): bold heading role on the title.
+    heading_depth: usize,
 }
 
 impl RtProjector {
@@ -773,6 +796,7 @@ impl RtProjector {
             link_depth: 0,
             list_depth: 0,
             quote_active: false,
+            heading_depth: 0,
         }
     }
 
@@ -831,6 +855,7 @@ impl RtProjector {
         match node {
             Node::HeadingStart { level } => {
                 self.newline();
+                self.heading_depth += 1;
                 let prefix = match level {
                     1 => "# ",
                     2 => "## ",
@@ -839,7 +864,12 @@ impl RtProjector {
                 };
                 self.span(prefix, self.heading_style().add_modifier(Modifier::BOLD));
             }
-            Node::HeadingEnd | Node::ParagraphEnd => {
+            Node::HeadingEnd => {
+                self.heading_depth = self.heading_depth.saturating_sub(1);
+                self.newline();
+                self.newline();
+            }
+            Node::ParagraphEnd => {
                 self.newline();
                 self.newline();
             }
@@ -859,7 +889,13 @@ impl RtProjector {
                 self.span(format!("{indent}{}", glyphs::BULLET), RtStyle::default());
             }
             Node::Text { text, style } => {
-                let resolved = self.text_style(*style);
+                // Heading text takes the heading role (bold), mirroring
+                // `project_ansi`; an active link still wins.
+                let resolved = if self.heading_depth > 0 && self.link_depth == 0 {
+                    self.heading_style().add_modifier(Modifier::BOLD)
+                } else {
+                    self.text_style(*style)
+                };
                 self.span(text.clone(), resolved);
             }
             Node::InlineCode { text } => {
@@ -1171,6 +1207,7 @@ mod tests {
         ColorTheme, Node, TextStyle, TokenKind, HR_WIDTH,
     };
     use crate::theme::glyphs;
+    use crossterm::style::Stylize as _;
     use ratatui::style::Modifier;
     use ratatui::text::Line;
     use unicode_width::UnicodeWidthStr as _;
@@ -1605,6 +1642,68 @@ mod tests {
             .spans
             .first()
             .is_some_and(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+    }
+
+    /// KI-006: heading text itself takes the bold heading role, not just the
+    /// `#`-marker — the title is visually distinct at a glance. Both backends
+    /// land together (the ratatui twin asserts the same on `Title`).
+    #[test]
+    fn heading_text_carries_the_heading_role() {
+        let nodes = parse("## Real Title");
+        let ansi = project_ansi(&nodes, &ColorTheme::default());
+        // The styled title text is a separate escape span from the marker.
+        assert!(ansi.contains("Real Title"), "{ansi}");
+        // Marker and text share the same bold+heading sequence prefix.
+        let theme = ColorTheme::default();
+        let marker = format!("{}", "## ".bold().with(theme.heading()));
+        let title = format!("{}", "Real Title".bold().with(theme.heading()));
+        assert!(ansi.contains(&marker), "{ansi}");
+        assert!(ansi.contains(&title), "{ansi}");
+
+        // ratatui mirror: the title span carries BOLD too.
+        let lines = project_ratatui(&nodes, &AppTheme::default());
+        let title_line = &lines[1];
+        assert!(
+            title_line.spans.iter().any(|span| {
+                span.content.contains("Real Title")
+                    && span.style.add_modifier.contains(Modifier::BOLD)
+            }),
+            "heading text must be bold: {:?}",
+            title_line.spans
+        );
+    }
+
+    /// KI-006 seam equivalence: rendering a document block-by-block (the
+    /// streaming path's settled chunks, each ending on the blank line that
+    /// split it) produces the same visible text as rendering the whole
+    /// document once. The pre-fix renderer trimmed each chunk, gluing the
+    /// next block onto the last line ("### 标题 3普通段落"). Comparison is on
+    /// ANSI-stripped text so pure-color state (sticky quote) cannot mask or
+    /// fake a layout seam.
+    #[test]
+    fn chunkwise_streaming_matches_whole_document_text() {
+        let doc = "### 标题\n\n普通段落，含**粗体**。\n\n## 无序列表\n\n- 一级\n- 二级\n\n\
+                   Another paragraph after the list.\n\n1. first\n2. second\n\nTail line.\n";
+        let theme = ColorTheme::default();
+        let plain = |markdown: &str| strip_ansi(&project_ansi(&parse(markdown), &theme));
+        let whole = plain(doc);
+
+        // Split exactly the way `settle_ready` does: every chunk keeps its
+        // trailing blank line.
+        let mut chunked = String::new();
+        let mut rest = doc;
+        while let Some(cut) = rest.find("\n\n") {
+            let (chunk, remainder) = rest.split_at(cut + 2);
+            chunked.push_str(&plain(chunk));
+            rest = remainder;
+        }
+        chunked.push_str(&plain(rest));
+
+        assert_eq!(
+            chunked.trim(),
+            whole.trim(),
+            "block-wise streaming must be text-equivalent to one-shot rendering"
+        );
     }
 
     /// A plain paragraph projects to a single row (no markdown noise), so the

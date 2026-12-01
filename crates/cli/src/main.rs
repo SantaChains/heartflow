@@ -986,6 +986,42 @@ impl ReplPlanState {
     }
 }
 
+/// Assemble the job registry from the env knobs (§1 pi-jobs), shared by the
+/// REPL loop and the TUI's schedule drain (KI-005) so both surfaces enforce
+/// the same slot, backlog and wall-clock discipline. Returns the registry and
+/// the count of stale records repaired at startup.
+pub(crate) fn job_registry_from_env() -> (runtime::JobRegistry, usize) {
+    let slots = env::var("HEARTFLOW_JOB_SLOTS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(runtime::DEFAULT_JOB_SLOTS);
+    let job_max_pending = env::var("HEARTFLOW_JOB_MAX_PENDING")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(runtime::DEFAULT_MAX_PENDING);
+    // Wall-clock cap on a running worker: a hung job must reach a terminal
+    // state, not hold a slot forever. `0` disables; the default (30 min)
+    // matches the research-batch launch-time cap discipline.
+    let job_wall_timeout = env::var("HEARTFLOW_JOB_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(Some(runtime::DEFAULT_JOB_WALL_TIMEOUT), |secs| {
+            if secs == 0 {
+                None
+            } else {
+                Some(std::time::Duration::from_secs(secs))
+            }
+        });
+    runtime::set_jobs_root(Some(sessions_dir().join("jobs")));
+    let stale_repaired = runtime::reconcile_stale_records();
+    (
+        runtime::JobRegistry::with_wall_timeout(slots, job_max_pending, job_wall_timeout),
+        stale_repaired,
+    )
+}
+
 async fn run_repl(
     state: &SessionShared,
     selection: ProviderSelection,
@@ -1035,6 +1071,9 @@ async fn run_repl(
         // data or a save path. It owns the cloned selection/mode/mcp, so it
         // borrows nothing from this scope.
         let mode = tui_mode;
+        // The section factory consumes the selection; the schedule drain needs
+        // its own clone (worker jobs resolve the same provider).
+        let drain_selection = selection.clone();
         let make_section =
             move || -> Result<(SessionShared, AgentRuntime), Box<dyn std::error::Error>> {
                 let section_state = new_session_state();
@@ -1048,7 +1087,44 @@ async fn run_repl(
                 )?;
                 Ok((section_state, section_runtime))
             };
-        tui::run_shell(state, runtime, make_section, chrome).await?;
+        // KI-005: the TUI session drains due schedules on a periodic tick,
+        // same store on disk as the REPL (`/schedule add` anywhere fires
+        // here). Workers run read-only, exactly like the REPL's timer path.
+        runtime::set_schedules_root(Some(sessions_dir().join("schedules")));
+        let schedules = runtime::ScheduleStore::load(&sessions_dir().join("schedules"));
+        if schedules.corrupted_on_load() {
+            eprintln!("heartflow: schedules.json unreadable; starting from an empty store");
+        }
+        let (jobs, stale_repaired) = job_registry_from_env();
+        if stale_repaired > 0 {
+            eprintln!("heartflow: jobs: {stale_repaired} stale record(s) marked stopped");
+        }
+        let schedule_drain = Some(tui::ScheduleDrain {
+            schedules,
+            // Cloned before the move: the spawn closure and the drain's own
+            // poll/reconcile share the same Arc'd registry inner.
+            jobs: jobs.clone(),
+            links: std::collections::HashMap::new(),
+            // Worker jobs are read-only scouts against the first section's
+            // state handle (REPL parity); the registry clone shares the same
+            // Arc'd inner, so spawn and poll/reconcile see one ledger.
+            spawn_job: Box::new({
+                let state = state.clone();
+                let selection = drain_selection;
+                let runtime_handle = tokio::runtime::Handle::current();
+                move |name: &str, prompt: &str| {
+                    let runner = WorkerRunner {
+                        state: state.clone(),
+                        selection: selection.clone(),
+                        runtime_handle: runtime_handle.clone(),
+                        write: false,
+                    };
+                    jobs.spawn(name, prompt, Box::new(runner))
+                }
+            }),
+            tick: tui::SCHEDULE_TICK,
+        });
+        tui::run_shell(state, runtime, make_section, chrome, schedule_drain).await?;
         return Ok(false);
     }
     let mut selection = selection;
@@ -1094,33 +1170,7 @@ async fn run_repl(
     // roadmap defaults; job records persist under sessions/jobs and any
     // record still marked queued/running from a dead process is reconciled
     // to Stopped on startup (a dead process is not live work).
-    let job_slots = env::var("HEARTFLOW_JOB_SLOTS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(runtime::DEFAULT_JOB_SLOTS);
-    let job_max_pending = env::var("HEARTFLOW_JOB_MAX_PENDING")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(runtime::DEFAULT_MAX_PENDING);
-    // Wall-clock cap on a running worker: a hung job must reach a terminal
-    // state, not hold a slot forever. `0` disables; the default (30 min)
-    // matches the research-batch launch-time cap discipline.
-    let job_wall_timeout = env::var("HEARTFLOW_JOB_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .map_or(Some(runtime::DEFAULT_JOB_WALL_TIMEOUT), |secs| {
-            if secs == 0 {
-                None
-            } else {
-                Some(std::time::Duration::from_secs(secs))
-            }
-        });
-    runtime::set_jobs_root(Some(sessions_dir().join("jobs")));
-    let stale_repaired = runtime::reconcile_stale_records();
-    let jobs =
-        runtime::JobRegistry::with_wall_timeout(job_slots, job_max_pending, job_wall_timeout);
+    let (jobs, stale_repaired) = job_registry_from_env();
     let runtime_handle = tokio::runtime::Handle::current();
     if stale_repaired > 0 {
         println!("jobs: {stale_repaired} stale record(s) from a previous process marked stopped");
@@ -1204,15 +1254,23 @@ async fn run_repl(
         // Schedule bookkeeping: close history for terminal schedule-launched
         // jobs, then hand out anything due (external-launcher form, no daemon).
         reconcile_schedule_links(&schedules, &jobs, &mut schedule_links);
-        drain_due_schedules(
+        let mut spawn_schedule_job = |name: &str, prompt: &str| {
+            let runner = WorkerRunner {
+                state: state.clone(),
+                selection: selection.clone(),
+                runtime_handle: runtime_handle.clone(),
+                write: false,
+            };
+            jobs.spawn(name, prompt, Box::new(runner))
+        };
+        for notice in drain_due_schedules(
             &schedules,
-            &jobs,
             &mut schedule_links,
-            state,
-            &mut selection,
-            &runtime_handle,
+            &mut spawn_schedule_job,
             runtime::DueReason::Timer,
-        );
+        ) {
+            println!("{notice}");
+        }
         deliver_queued_injection(
             state,
             &mut runtime,
@@ -1461,11 +1519,11 @@ async fn deliver_queued_injection(
 /// they cannot touch files while the operator works); `--write` opts into
 /// `workspace-write`. `full` is never granted to a background worker: an
 /// unattended agent with unrestricted writes is a hazard, not a feature.
-struct WorkerRunner {
-    state: SessionShared,
-    selection: ProviderSelection,
-    runtime_handle: tokio::runtime::Handle,
-    write: bool,
+pub(crate) struct WorkerRunner {
+    pub(crate) state: SessionShared,
+    pub(crate) selection: ProviderSelection,
+    pub(crate) runtime_handle: tokio::runtime::Handle,
+    pub(crate) write: bool,
 }
 
 impl runtime::JobRunner for WorkerRunner {
@@ -1497,56 +1555,52 @@ impl runtime::JobRunner for WorkerRunner {
 }
 
 /// Hand due schedules to the job system (the external-launcher form): each
-/// due schedule becomes a read-only worker job, exactly like `/jobs spawn`
-/// without `--write`. Scheduled work never runs with write access — a prompt
-/// that needs writes should be started deliberately, not by a timer.
-fn drain_due_schedules(
+/// due schedule becomes a worker job, exactly like `/jobs spawn`. Scheduled
+/// work never runs with write access — a prompt that needs writes should be
+/// started deliberately, not by a timer.
+///
+/// The spawner is injected (`name`, `prompt` → job id) so the REPL and the
+/// TUI (KI-005 tick arm) share one drain while each owns its runner context;
+/// tests inject a stub and never build a real API client. Returns the human
+/// notices — the caller decides where they surface (REPL: stdout; TUI:
+/// section transcript).
+pub(crate) fn drain_due_schedules(
     schedules: &runtime::ScheduleStore,
-    jobs: &runtime::JobRegistry,
     links: &mut std::collections::HashMap<u64, (u64, u64, bool)>,
-    state: &SessionShared,
-    selection: &mut ProviderSelection,
-    runtime_handle: &tokio::runtime::Handle,
+    spawn: &mut dyn FnMut(&str, &str) -> Result<u64, runtime::SpawnError>,
     reason: runtime::DueReason,
-) -> usize {
+) -> Vec<String> {
     let now = runtime::epoch_ms();
     let due = schedules.run_due(now, reason);
-    let mut launched = 0;
+    let mut notices = Vec::new();
     for schedule in due {
-        let runner = WorkerRunner {
-            state: state.clone(),
-            selection: selection.clone(),
-            runtime_handle: runtime_handle.clone(),
-            write: false,
-        };
-        match jobs.spawn(&schedule.name, &schedule.prompt, Box::new(runner)) {
+        match spawn(&schedule.name, &schedule.prompt) {
             Ok(job_id) => {
                 schedules.record_launched(schedule.id, now, reason);
                 links.insert(job_id, (schedule.id, now, schedule.quiet));
-                launched += 1;
-                println!(
+                notices.push(format!(
                     "schedule `{}` (#{}{}) fired as job #{job_id}",
                     schedule.name,
                     schedule.id,
                     if schedule.quiet { ", quiet" } else { "" }
-                );
+                ));
             }
             Err(runtime::SpawnError::Saturated) => {
                 schedules.record_spawn_refused(schedule.id, "job backlog full");
-                println!(
+                notices.push(format!(
                     "schedule `{}` due but the job backlog is full; it retries after its period",
                     schedule.name
-                );
+                ));
             }
         }
     }
-    launched
+    notices
 }
 
 /// Close schedule history for schedule-launched jobs that reached a terminal
 /// state — "结果文件落盘 ≠ 退出证明" applies here too: the ledger records
 /// the job's actual terminal status, not the runner's optimism.
-fn reconcile_schedule_links(
+pub(crate) fn reconcile_schedule_links(
     schedules: &runtime::ScheduleStore,
     jobs: &runtime::JobRegistry,
     links: &mut std::collections::HashMap<u64, (u64, u64, bool)>,

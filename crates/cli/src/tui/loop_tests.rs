@@ -36,6 +36,10 @@ struct FrameSnapshot {
     transcript_len: usize,
     requests: usize,
     status_note: String,
+    /// Visible text of the last transcript row when it is a plain line
+    /// (`Item::Line`), else empty — the window the schedule-tick test
+    /// asserts its muted notice through.
+    transcript_tail: String,
 }
 
 /// One scripted provider turn.
@@ -202,6 +206,20 @@ where
     F: FnOnce(TestControls) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    run_loop_configured(scripts, None, orchestrate).await
+}
+
+/// [`run_loop_test`] with an optional schedule drain installed, so the
+/// KI-005 tick arm can be exercised against a real [`ScheduleStore`].
+async fn run_loop_configured<F, Fut>(
+    scripts: Vec<ScriptEntry>,
+    schedule_drain: Option<ScheduleDrain>,
+    orchestrate: F,
+) -> LoopReport
+where
+    F: FnOnce(TestControls) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let frames = Arc::new(Mutex::new(Vec::new()));
     let saves = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -263,6 +281,20 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .len(),
                 status_note: shell.section().rendered_status_note().into_owned(),
+                transcript_tail: shell
+                    .section()
+                    .transcript
+                    .last()
+                    .and_then(|item| match item {
+                        Item::Line(line) => Some(
+                            line.spans
+                                .iter()
+                                .map(|span| span.content.to_string())
+                                .collect::<String>(),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
             });
         Ok(())
     };
@@ -303,6 +335,7 @@ where
             },
             draw,
             recording_saver,
+            schedule_drain,
         )
         .await;
         // The shell drops with this task; snapshot its queue ledgers on
@@ -945,4 +978,68 @@ async fn a_new_section_spawns_while_idle_and_runs_its_own_turn() {
             .any(|text| text.contains("in section two")),
         "the new section ran its own turn"
     );
+}
+
+/// KI-005: an idle TUI must drain due schedules on its periodic tick — a
+/// `/schedule add` from any session fires here without a REPL companion.
+/// The spawned worker is a stub (no API client is ever built); the assertions
+/// cover the whole wiring: tick arm fires → store drained → the runner
+/// receives name+prompt → the notice lands in the active section's
+/// transcript as a muted line.
+#[tokio::test]
+async fn schedule_tick_fires_due_schedules_into_the_transcript() {
+    let tag = std::process::id();
+    let root = std::env::temp_dir().join(format!("hf-tui-sched-{tag}"));
+    std::fs::create_dir_all(&root).ok();
+    let schedules = runtime::ScheduleStore::load(&root);
+    // `at_ms: 1` is far in the past by drain time, so the fixture must opt
+    // into catch-up: `CatchUp::None` would consume the missed occurrence as
+    // `SkippedCatchUp` and the tick arm would (correctly) fire nothing.
+    let added = schedules.add(
+        "tui-tick",
+        "check the renderer next",
+        runtime::ScheduleTrigger::Once { at_ms: 1 },
+        runtime::CatchUp::Latest,
+        false,
+    );
+    assert!(added.is_ok(), "fixture schedule must add cleanly: {added:?}");
+
+    let spawned: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawn_log = Arc::clone(&spawned);
+    let drain = ScheduleDrain {
+        schedules,
+        jobs: runtime::JobRegistry::new(1, 8),
+        links: std::collections::HashMap::new(),
+        spawn_job: Box::new(move |name: &str, prompt: &str| {
+            spawn_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((name.to_string(), prompt.to_string()));
+            Ok(1)
+        }),
+        tick: Duration::from_millis(20),
+    };
+
+    let spawn_check = Arc::clone(&spawned);
+    let report = run_loop_configured(Vec::new(), Some(drain), move |controls| async move {
+        controls
+            .wait_for(|frame| frame.transcript_tail.contains("schedule `tui-tick`"))
+            .await;
+        let spawns =
+            spawn_check.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert_eq!(
+            spawns,
+            vec![(String::from("tui-tick"), String::from("check the renderer next"))],
+            "the tick must hand the due schedule to the injected spawner"
+        );
+        // Idle: one interrupt quits.
+        controls.interrupt();
+    })
+    .await;
+    assert!(
+        report.loop_ok,
+        "the loop did not exit cleanly; frames: {:?}",
+        report.frames
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

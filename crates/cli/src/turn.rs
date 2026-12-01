@@ -141,7 +141,10 @@ impl TurnRenderer {
                 // reflow. The live tail stays unprinted until it settles or
                 // the message stops.
                 if let Some(settled) = self.stream.push_delta(delta.as_ref()) {
-                    print!("{}", self.renderer.render_markdown(&settled));
+                    // KI-006: settled chunks keep their trailing separator —
+                    // trimming it here glued the next block onto the last line
+                    // ("### 标题 3普通段落"). Tails still render trimmed.
+                    print!("{}", self.renderer.render_markdown_settled(&settled));
                     out.flush().ok();
                 }
             }

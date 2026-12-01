@@ -107,6 +107,7 @@ use fold::*;
 #[allow(clippy::wildcard_imports)]
 use render::*;
 pub(crate) use render::{Chrome, Shell};
+pub(crate) use stream::{ScheduleDrain, SCHEDULE_TICK};
 #[allow(clippy::wildcard_imports)]
 use stream::*;
 
@@ -1248,6 +1249,7 @@ pub(crate) async fn run_shell<F>(
     runtime: AgentRuntime,
     make_section: F,
     chrome: Chrome,
+    schedule_drain: Option<ScheduleDrain>,
 ) -> io::Result<()>
 where
     F: FnMut() -> Result<(SessionShared, AgentRuntime), Box<dyn std::error::Error>>,
@@ -1286,6 +1288,7 @@ where
         &mut watcher,
         &cwd,
         &home,
+        schedule_drain,
     )
     .await;
     // Always restore, even if the loop errored, then surface the error.

@@ -528,4 +528,31 @@ mod invariant_tests {
 
         std::fs::remove_dir_all(&workspace).expect("cleanup");
     }
+
+    /// KI-007 regression lock: `spec` and `loop` survive mode normalization
+    /// with their documented policies, not the `workspace-write` fallback the
+    /// pre-fix whitelist silently produced.
+    #[test]
+    fn spec_and_loop_modes_keep_their_documented_policies() {
+        let workspace = std::path::Path::new("/work/project");
+        let spec = permission_policy_for_mode_in("spec", &[], workspace);
+        // Spec: research freely, the only mutation is the spec document via
+        // the Prompt gate, everything else denies.
+        assert_eq!(spec.mode_for("read_file"), PermissionMode::Allow);
+        assert_eq!(spec.mode_for("web_search"), PermissionMode::Allow);
+        assert_eq!(spec.mode_for("write_file"), PermissionMode::Prompt);
+        assert_eq!(spec.mode_for("apply_patch"), PermissionMode::Prompt);
+        assert_eq!(spec.mode_for("bash"), PermissionMode::Deny);
+
+        // Loop: the full-permission autonomous drive (catastrophic commands
+        // are still tiered out — locked by the authorize-level test above).
+        let loop_mode = permission_policy_for_mode_in("loop", &[], workspace);
+        assert_eq!(loop_mode.mode_for("bash"), PermissionMode::Allow);
+        assert_eq!(loop_mode.mode_for("web_fetch"), PermissionMode::Allow);
+
+        // ACP never defaults to full either.
+        let acp = permission_policy_for_mode_in("acp", &[], workspace);
+        assert_eq!(acp.mode_for("read_file"), PermissionMode::Allow);
+        assert_eq!(acp.mode_for("bash"), PermissionMode::Prompt);
+    }
 }

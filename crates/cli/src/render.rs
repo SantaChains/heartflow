@@ -251,6 +251,18 @@ impl TerminalRenderer {
             .trim_end()
             .to_string()
     }
+
+    /// Render a settled streaming block (KI-006): the identical projection, but
+    /// the trailing block separator survives. A settled chunk ends on a blank
+    /// line by construction, so the next streamed chunk starts on a fresh line
+    /// instead of gluing onto this one ("### 标题 3普通段落" class of seam);
+    /// whole-document rendering and `MessageStop` tails keep the trimmed
+    /// [`Self::render_markdown`].
+    #[must_use]
+    pub fn render_markdown_settled(&self, markdown: &str) -> String {
+        let nodes = markdown::parse(markdown);
+        markdown::project_ansi(&nodes, &self.color_theme)
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,25 @@ pub(super) struct LoopChannels {
     pub(super) choice_rx: mpsc::UnboundedReceiver<PermissionChoice>,
 }
 
+/// KI-005: the schedule machinery a TUI session drains on a periodic tick.
+/// The REPL drains at every loop-top; the TUI blocks in `select!`, so the
+/// same drain runs behind a fixed-cadence timer arm instead. `spawn_job` is
+/// injected (`name`, `prompt` → job id) so tests stub it and never build a
+/// real API client; production spawns the same read-only [`crate::WorkerRunner`]
+/// the REPL does. `tick` is overridable for tests (production 30s).
+pub(crate) struct ScheduleDrain {
+    pub(crate) schedules: runtime::ScheduleStore,
+    pub(crate) jobs: runtime::JobRegistry,
+    pub(crate) links: std::collections::HashMap<u64, (u64, u64, bool)>,
+    pub(crate) spawn_job: Box<dyn FnMut(&str, &str) -> Result<u64, runtime::SpawnError>>,
+    pub(crate) tick: Duration,
+}
+
+/// Production tick cadence (KI-005 fix direction: ~30s). A due schedule
+/// fires within one tick of its deadline; scheduled automation is not
+/// latency-critical, so this stays coarse on purpose.
+pub(crate) const SCHEDULE_TICK: Duration = Duration::from_secs(30);
+
 /// What a finished turn hands back: the runtime and prompter it owned while
 /// running, so the loop can use them for the next turn, plus the outcome.
 struct TurnResult<C, T>
@@ -75,6 +94,7 @@ pub(super) async fn event_loop<F>(
     watcher: &mut ConfigWatcher,
     cwd: &std::path::Path,
     home: &std::path::Path,
+    schedule_drain: Option<ScheduleDrain>,
 ) -> io::Result<()>
 where
     F: FnMut() -> Result<(SessionShared, AgentRuntime), Box<dyn std::error::Error>>,
@@ -118,6 +138,7 @@ where
         },
         draw,
         DiskSaver,
+        schedule_drain,
     )
     .await;
 
@@ -172,6 +193,7 @@ pub(super) async fn drive_loop<C, T, F, D, S>(
     mut channels: LoopChannels,
     mut draw: D,
     mut save: S,
+    mut schedule_drain: Option<ScheduleDrain>,
 ) -> io::Result<()>
 where
     C: ApiClient + 'static,
@@ -228,6 +250,13 @@ where
     // (an explicit continuation) carries one; ordinary input is never billed
     // against a mission. Consumed at settle so the next turn starts clean.
     let mut turn_mission_id: Option<u64> = None;
+    // KI-005: fixed-cadence schedule tick. The deadline is loop-held and
+    // re-armed after every fire, so key traffic never delays a due schedule
+    // (a per-iteration sleep would reset on every keystroke).
+    let mut tick_due = tokio::time::Instant::now()
+        + schedule_drain
+            .as_ref()
+            .map_or(SCHEDULE_TICK, |drain| drain.tick);
 
     while !shell.section().quit {
         // ---- Phase R: render ----
@@ -935,6 +964,82 @@ where
                             }
                         }
                     }
+                }
+                dirty = true;
+            }
+            // KI-005: the schedule tick. An idle TUI blocked on this select
+            // never asked the store whether anything was due, so scheduled
+            // automation never fired in TUI sessions. Drains with REPL-parity
+            // ordering — job messages first (supervisor wake discipline: a
+            // quiet schedule's success must not interrupt; results and
+            // decision needs queue as the next turn), then link reconcile,
+            // then the due-handout. Notices surface in the active section's
+            // transcript; results queue into section 0 (the drain's worker
+            // state owner) for the rotation to deliver.
+            _ = tokio::time::sleep_until(tick_due) => {
+                tick_due = tokio::time::Instant::now()
+                    + schedule_drain
+                        .as_ref()
+                        .map_or(SCHEDULE_TICK, |drain| drain.tick);
+                let Some(drain) = schedule_drain.as_mut() else {
+                    continue;
+                };
+                // Job-message poll (REPL loop-top parity, quiet discipline
+                // included). Poll runs before reconcile so a terminal job's
+                // link — and its quiet flag — is still reachable here.
+                for message in drain.jobs.poll() {
+                    match message.kind {
+                        runtime::MessageKind::Result | runtime::MessageKind::NeedDecision => {
+                            if message.kind == runtime::MessageKind::Result
+                                && drain
+                                    .links
+                                    .get(&message.job_id)
+                                    .is_some_and(|(_, _, quiet)| *quiet)
+                            {
+                                shell.section_mut().status_note = format!(
+                                    "job #{} finished quietly (scheduled run); result kept in the job log",
+                                    message.job_id
+                                );
+                                continue;
+                            }
+                            let text = format!(
+                                "[subagent job #{} {}]\n{}",
+                                message.job_id,
+                                if message.kind == runtime::MessageKind::Result {
+                                    "result"
+                                } else {
+                                    "needs decision"
+                                },
+                                message.text
+                            );
+                            let note = match shell.section_index_mut(0).model.queue_mut().send(
+                                &text,
+                                crate::core::QueueSource::Subagent,
+                            ) {
+                                Some(id) => format!(
+                                    "job #{} finished; queued as queue entry #{id}",
+                                    message.job_id
+                                ),
+                                None => format!(
+                                    "job #{} finished but section queue is full; result kept in the job log",
+                                    message.job_id
+                                ),
+                            };
+                            shell.section_mut().push_line(muted_line(note));
+                        }
+                        runtime::MessageKind::Progress => {}
+                    }
+                }
+                crate::reconcile_schedule_links(&drain.schedules, &drain.jobs, &mut drain.links);
+                let notices = crate::drain_due_schedules(
+                    &drain.schedules,
+                    &mut drain.links,
+                    &mut drain.spawn_job,
+                    runtime::DueReason::Timer,
+                );
+                let app = shell.section_mut();
+                for notice in notices {
+                    app.push_line(muted_line(notice));
                 }
                 dirty = true;
             }
