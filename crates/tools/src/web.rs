@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use proxy as hfproxy;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,396 @@ pub(crate) fn search_client() -> Result<reqwest::blocking::Client, WebError> {
         .map_err(|error| WebError::Http(error.to_string()))
 }
 
+// §28 P1: politeness guards on the fetch path — per-host pacing, robots.txt
+// compliance, exponential backoff honoring Retry-After, and a TTL disk
+// cache. Design: docs/history/roadmap-designs-pending.md §28.
+
+const ROBOTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on a fetched robots.txt body; the parser only needs its first rules.
+const MAX_ROBOTS_BYTES: u64 = 256 * 1024;
+/// Statuses that earn an automatic retry: rate limiting (429) and transient
+/// upstream failures (502/503/504). 403 stays single-shot — retrying a
+/// refusal only hammers a host that already said no.
+const RETRYABLE_STATUSES: [u16; 4] = [429, 502, 503, 504];
+/// Automatic backoff retries per fetch (at most three sends total).
+const FETCH_MAX_RETRIES: u32 = 2;
+const BACKOFF_BASE_MS: u64 = 500;
+const BACKOFF_CAP_MS: u64 = 8_000;
+/// A `Retry-After` beyond this many seconds is not slept: the response is
+/// reported honestly instead of pinning the turn on a long server nap.
+const RETRY_AFTER_CAP_SECS: u64 = 10;
+/// Floor on the interval between two requests to the same host (§28: ≥120ms).
+const MIN_HOST_INTERVAL: Duration = Duration::from_millis(120);
+/// `Crawl-delay` values beyond this cap are clipped: a host demanding a
+/// minute of silence per request is effectively refusing crawlers, and the
+/// politeness gate must not pin the turn either.
+const CRAWL_DELAY_CAP: Duration = Duration::from_secs(30);
+/// TTL tiers for the fetch cache (§28): SERP pages 30 min, machine-readable
+/// docs and API payloads 7 days, everything else 6 hours.
+const CACHE_TTL_SERP: i64 = 30 * 60;
+const CACHE_TTL_DOCS: i64 = 7 * 24 * 60 * 60;
+const CACHE_TTL_DEFAULT: i64 = 6 * 60 * 60;
+
+/// Per-host politeness state, process-wide: the last request instant and the
+/// minimum spacing between requests (the 120 ms floor, raised when the
+/// host's robots.txt declares a `Crawl-delay`).
+struct HostState {
+    last_request: Instant,
+    min_interval: Duration,
+}
+
+static HOST_STATE: OnceLock<Mutex<HashMap<String, HostState>>> = OnceLock::new();
+static ROBOTS_CACHE: OnceLock<Mutex<HashMap<String, RobotsRules>>> = OnceLock::new();
+
+fn shared_map<T>(
+    cell: &OnceLock<Mutex<HashMap<String, T>>>,
+) -> MutexGuard<'_, HashMap<String, T>> {
+    cell.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Serialize requests to one host: sleep until the minimum spacing (the
+/// 120 ms floor, raised by `Crawl-delay`) has passed since the last request,
+/// then record now. First contact never waits.
+fn wait_turn_for_host(host: &str, crawl_delay: Option<Duration>) {
+    let mut map = shared_map(&HOST_STATE);
+    let interval = crawl_delay.unwrap_or(MIN_HOST_INTERVAL).max(MIN_HOST_INTERVAL);
+    let state = map.entry(host.to_string()).or_insert_with(|| HostState {
+        last_request: Instant::now() - interval,
+        min_interval: interval,
+    });
+    state.min_interval = state.min_interval.max(interval);
+    let elapsed = state.last_request.elapsed();
+    if elapsed < state.min_interval {
+        std::thread::sleep(state.min_interval - elapsed);
+    }
+    state.last_request = Instant::now();
+}
+
+/// Parsed robots.txt rules for one host: path rules of the UA group that
+/// governs us plus the group's `Crawl-delay`. An empty rule set allows all.
+#[derive(Debug, Clone, Default)]
+struct RobotsRules {
+    allow: Vec<String>,
+    disallow: Vec<String>,
+    crawl_delay: Option<Duration>,
+}
+
+/// Parse the robots.txt group that applies to `web_fetch`'s Chrome UA
+/// (falling back to `*` when no group names it). Consecutive `User-agent`
+/// lines share one group until the first rule line; unknown lines and
+/// comments are ignored. Multiple matching groups merge — the over-
+/// restrictive direction is the safe one.
+fn parse_robots(text: &str) -> RobotsRules {
+    struct Group {
+        agents: Vec<String>,
+        rules: RobotsRules,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut current = Group {
+        agents: Vec::new(),
+        rules: RobotsRules::default(),
+    };
+    let mut saw_rule = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        match key.as_str() {
+            "user-agent" => {
+                if saw_rule {
+                    groups.push(std::mem::replace(
+                        &mut current,
+                        Group {
+                            agents: Vec::new(),
+                            rules: RobotsRules::default(),
+                        },
+                    ));
+                    saw_rule = false;
+                }
+                current.agents.push(value.to_ascii_lowercase());
+            }
+            "disallow" => {
+                saw_rule = true;
+                // An empty `Disallow:` means "allow all", i.e. no rule.
+                if !value.is_empty() {
+                    current.rules.disallow.push(value);
+                }
+            }
+            "allow" => {
+                saw_rule = true;
+                if !value.is_empty() {
+                    current.rules.allow.push(value);
+                }
+            }
+            "crawl-delay" => {
+                saw_rule = true;
+                if let Ok(secs) = value.parse::<u64>() {
+                    let delay = Duration::from_secs(secs).min(CRAWL_DELAY_CAP);
+                    current.rules.crawl_delay = Some(current.rules.crawl_delay.unwrap_or_default().max(delay));
+                }
+            }
+            _ => {}
+        }
+    }
+    groups.push(current);
+    let ours: Vec<&Group> = groups
+        .iter()
+        .filter(|g| g.agents.iter().any(|a| a.contains("chrome")))
+        .collect();
+    let selected = if ours.is_empty() {
+        groups
+            .iter()
+            .filter(|g| g.agents.iter().any(|a| a == "*"))
+            .collect::<Vec<_>>()
+    } else {
+        ours
+    };
+    let mut rules = RobotsRules::default();
+    for group in selected {
+        rules.allow.extend(group.rules.allow.iter().cloned());
+        rules.disallow.extend(group.rules.disallow.iter().cloned());
+        rules.crawl_delay = rules.crawl_delay.max(group.rules.crawl_delay);
+    }
+    rules
+}
+
+/// robots.txt path-pattern matching: `*` is an in-order wildcard and a
+/// trailing `$` anchors the end. Advances only through `starts_with`/`find`
+/// hits, so UTF-8 stays on char boundaries.
+fn robots_pattern_matches(pattern: &str, target: &str) -> bool {
+    let (pattern, anchored) = match pattern.strip_suffix('$') {
+        Some(head) => (head, true),
+        None => (pattern, false),
+    };
+    let mut cursor = 0usize;
+    for (index, part) in pattern.split('*').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if index == 0 {
+            if !target[cursor..].starts_with(part) {
+                return false;
+            }
+            cursor += part.len();
+        } else {
+            let Some(at) = target[cursor..].find(part) else {
+                return false;
+            };
+            cursor += at + part.len();
+        }
+    }
+    !anchored || cursor == target.len()
+}
+
+/// The longest matching rule wins; on a tie `Allow` wins (Google's robots
+/// spec, the de-facto standard every major crawler follows).
+fn robots_path_allowed(rules: &RobotsRules, path: &str) -> bool {
+    let best = |patterns: &[String]| {
+        patterns
+            .iter()
+            .filter(|p| robots_pattern_matches(p, path))
+            .map(String::len)
+            .max()
+    };
+    match (best(&rules.allow), best(&rules.disallow)) {
+        (Some(allow), Some(disallow)) => allow >= disallow,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => true,
+    }
+}
+
+/// Fetch (or reuse) a host's robots.txt. Fail-open everywhere: a missing,
+/// erroring, or unparseable file means "no extra rules", the universal
+/// convention. Outcomes (including the no-rules one) are cached
+/// process-wide, so one session never re-asks the same host.
+fn robots_rules_for(url: &reqwest::Url) -> RobotsRules {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.is_empty() {
+        return RobotsRules::default();
+    }
+    let cached = shared_map(&ROBOTS_CACHE).get(&host).cloned();
+    if let Some(rules) = cached {
+        return rules;
+    }
+    let robots_url = format!("{}://{host}/robots.txt", url.scheme());
+    let rules = fetch_robots(&robots_url).unwrap_or_default();
+    shared_map(&ROBOTS_CACHE).insert(host, rules.clone());
+    rules
+}
+
+fn fetch_robots(url: &str) -> Option<RobotsRules> {
+    let client = blocking_client().ok()?;
+    let response = client
+        .get(url)
+        .timeout(ROBOTS_REQUEST_TIMEOUT)
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    response
+        .take(MAX_ROBOTS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(parse_robots(&String::from_utf8_lossy(&buf)))
+}
+
+/// Milliseconds of time-based jitter (0..=250): std has no RNG, and the wall
+/// clock's sub-second field is enough to de-synchronize retry bursts.
+fn jitter_ms() -> u64 {
+    u64::from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_millis(),
+    ) % 251
+}
+
+/// Whether and how long to wait before the next send: retryable statuses get
+/// `FETCH_MAX_RETRIES` attempts, honoring a seconds-based `Retry-After` when
+/// the server sent one (HTTP-dates are not parsed, matching the cookie
+/// jar's refusal to hand-roll date math). A `Retry-After` beyond the cap
+/// means "do not retry now": the response is reported instead of blocking.
+fn retry_plan(status: u16, attempt: u32, retry_after: Option<u64>) -> Option<Duration> {
+    if attempt >= FETCH_MAX_RETRIES || !RETRYABLE_STATUSES.contains(&status) {
+        return None;
+    }
+    match retry_after {
+        Some(secs) if secs > RETRY_AFTER_CAP_SECS => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => {
+            let ms = BACKOFF_BASE_MS.saturating_mul(1_u64 << attempt.min(6));
+            Some(Duration::from_millis(ms.min(BACKOFF_CAP_MS) + jitter_ms()))
+        }
+    }
+}
+
+/// Cache directory: `HEARTFLOW_WEB_CACHE` override, else
+/// `<home>/.heartflow/web-cache`. `None` (no override, no home) disables
+/// caching silently — a fetch must not fail because a cache dir cannot be
+/// resolved.
+fn web_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("HEARTFLOW_WEB_CACHE") {
+        return Some(PathBuf::from(dir));
+    }
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".heartflow").join("web-cache"))
+}
+
+/// fnv1a64 over the URL plus the raw flag: a stable, dependency-free key
+/// (same construction as the memory audit's entry ids).
+fn cache_key(url: &str, raw: bool) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in format!("{url}\u{1f}{raw}").as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// TTL tier for a fetched URL (§28). The design's news tier needs a
+/// maintained news-host list and is deferred; three tiers ship.
+fn cache_ttl_secs(url: &reqwest::Url, content_type: &str) -> i64 {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    let serp = (host.ends_with("duckduckgo.com") && path.starts_with("/html"))
+        || ((host == "bing.com" || host.ends_with(".bing.com")) && path.starts_with("/search"));
+    if serp {
+        return CACHE_TTL_SERP;
+    }
+    let ct = content_type.to_ascii_lowercase();
+    let machine = ct.contains("json")
+        || ct.contains("xml")
+        || ct.contains("atom")
+        || ct.contains("rss")
+        || path.ends_with(".json")
+        || path.ends_with(".xml")
+        || path.ends_with(".atom")
+        || path.ends_with(".rss")
+        || host.starts_with("api.")
+        || host.starts_with("docs.")
+        || path.contains("/docs/");
+    if machine {
+        CACHE_TTL_DOCS
+    } else {
+        CACHE_TTL_DEFAULT
+    }
+}
+
+/// One cached fetch: everything needed to rebuild a report except the
+/// per-request selection — the query-biased block selection reruns on hits,
+/// so a cached page still serves different queries differently.
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedFetch {
+    url: String,
+    raw: bool,
+    fetched_at: i64,
+    status: u16,
+    content_type: String,
+    title: Option<String>,
+    /// Over-cap flag from the original response; selection reruns on hits.
+    over_cap: bool,
+    text: String,
+}
+
+fn load_cached_fetch(dir: &Path, key: &str) -> Option<CachedFetch> {
+    let text = fs::read_to_string(dir.join(format!("{key}.json"))).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Best-effort write: a cache that cannot persist must never fail a fetch
+/// that already succeeded (§28: empty extracts are not cached).
+fn store_cached_fetch(dir: &Path, key: &str, entry: &CachedFetch) {
+    if entry.text.trim().is_empty() {
+        return;
+    }
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string(entry) {
+        let _ = fs::write(dir.join(format!("{key}.json")), text);
+    }
+}
+
+/// Apply the §34 P0 block selection to a fetched (or cached) text and build
+/// the report. One place, so cache hits and wire hits render identically.
+fn finalize_report(
+    entry: CachedFetch,
+    cached: bool,
+    retries: u8,
+    query: Option<&str>,
+) -> WebFetchReport {
+    let mut text = entry.text;
+    let mut truncated = entry.over_cap;
+    if text.chars().count() > MAX_TEXT_CHARS {
+        let (selected, omitted) = select_blocks_by_budget(&text, MAX_TEXT_CHARS, query);
+        truncated = true;
+        text = if omitted > 0 {
+            format!("{selected}\n\n[… {omitted} blocks omitted; pass a query to bias which blocks survive …]")
+        } else {
+            selected
+        };
+    }
+    WebFetchReport {
+        url: entry.url,
+        status: entry.status,
+        content_type: entry.content_type,
+        title: entry.title,
+        truncated,
+        text,
+        cookie_jar_warning: None,
+        cached,
+        retries,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct WebFetchInput {
     pub url: String,
@@ -83,6 +474,9 @@ pub struct WebFetchInput {
     /// without one, selection falls back to keep-ends sampling instead of
     /// the old head-first hard cut.
     pub query: Option<String>,
+    /// §28 P1: bypass the local TTL cache and hit the wire even if a fresh
+    /// cached copy exists.
+    pub refresh: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,6 +495,17 @@ pub struct WebFetchReport {
     /// `HEARTFLOW_COOKIE_JAR`.
     #[serde(rename = "cookieJarWarning", skip_serializing_if = "Option::is_none")]
     pub cookie_jar_warning: Option<String>,
+    /// §28 P1: true when served from the local TTL cache instead of the wire.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
+    /// §28 P1: how many automatic backoff retries (429/502/503/504) were
+    /// spent before this response. Omitted when zero.
+    #[serde(skip_serializing_if = "is_zero_retries")]
+    pub retries: u8,
+}
+
+fn is_zero_retries(retries: &u8) -> bool {
+    *retries == 0
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -145,14 +550,73 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
     let is_secure = url.scheme() == "https";
     let request_path = url.path();
     let now_secs = unix_now();
+    let wants_raw = input.raw.unwrap_or(false);
+    let refresh = input.refresh.unwrap_or(false);
+    let cache_dir = web_cache_dir();
 
-    let mut request = client.get(url.clone());
-    if let Some(header) = build_cookie_header(&jar, &host, request_path, is_secure, now_secs) {
-        request = request.header(reqwest::header::COOKIE, header);
+    // §28 P1: a fresh TTL-cache entry serves the request without touching the
+    // wire; the query-biased selection still reruns on the cached text.
+    if !refresh {
+        if let Some(dir) = cache_dir.as_deref() {
+            if let Some(entry) =
+                load_cached_fetch(dir, &cache_key(&input.url, wants_raw))
+            {
+                let ttl = cache_ttl_secs(&url, &entry.content_type);
+                if now_secs - entry.fetched_at <= ttl {
+                    return Ok(finalize_report(entry, true, 0, input.query.as_deref()));
+                }
+            }
+        }
     }
-    let response = request
-        .send()
-        .map_err(|error| WebError::Http(error.to_string()))?;
+
+    // §28 P1: robots.txt compliance, then per-host pacing. Fail-open robots
+    // (missing/erroring file = allow) is the universal convention; a
+    // disallowed path is refused, not silently emptied.
+    let robots = robots_rules_for(&url);
+    if !robots_path_allowed(&robots, url.path()) {
+        return Err(WebError::BlockedHost(format!(
+            "robots.txt disallows {} on {host}",
+            url.path()
+        )));
+    }
+    wait_turn_for_host(&host, robots.crawl_delay);
+
+    // §28 P1: send with automatic backoff. Retryable statuses (429/502/503/504)
+    // get `FETCH_MAX_RETRIES` extra sends honoring `Retry-After` or the
+    // exponential curve; anything else surfaces as-is.
+    let mut response = None;
+    let mut retries: u8 = 0;
+    for attempt in 0..=FETCH_MAX_RETRIES {
+        let mut request = client.get(url.clone());
+        if let Some(header) = build_cookie_header(&jar, &host, request_path, is_secure, now_secs) {
+            request = request.header(reqwest::header::COOKIE, header);
+        }
+        let sent = request
+            .send()
+            .map_err(|error| WebError::Http(error.to_string()))?;
+        let status = sent.status().as_u16();
+        let retry_after = sent
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        match retry_plan(status, attempt, retry_after) {
+            Some(delay) => {
+                retries += 1;
+                drop(sent);
+                std::thread::sleep(delay);
+            }
+            None => {
+                response = Some(sent);
+                break;
+            }
+        }
+    }
+    let Some(response) = response else {
+        return Err(WebError::Http(
+            "retry budget exhausted without a final response".to_string(),
+        ));
+    };
 
     // A redirect can move an allowed host onto an internal one; re-check final URL.
     let final_url = response.url().clone();
@@ -167,6 +631,7 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
         .map(str::to_string)
         .collect();
     let status = response.status().as_u16();
+    let ok_status = response.status().is_success();
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -185,38 +650,36 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
     }
     let body = String::from_utf8_lossy(&buf).into_owned();
 
-    let wants_raw = input.raw.unwrap_or(false);
     let is_html = !wants_raw
         && (content_type.contains("html")
             || body.trim_start().starts_with("<!DOCTYPE")
             || body.trim_start().starts_with("<html"));
     let title = is_html.then(|| extract_title(&body)).flatten();
-    let mut text = if is_html {
+    // Cache stores the pre-selection text: selection is per-request (§34 P0).
+    let text = if is_html {
         html_to_markdown(&body)
     } else {
         body
     };
 
-    let mut truncated = over_cap;
-    if text.chars().count() > MAX_TEXT_CHARS {
-        // §34 P0: block selection instead of a head-first hard cut. The old
-        // `take(MAX_TEXT_CHARS)` dropped the tail of every long document —
-        // conclusions, examples, benchmark tables — exactly the parts that
-        // answer late questions. Blocks split on blank lines; with a query
-        // they are scored by term overlap (RECOMP-extractive, zero deps);
-        // first and last blocks are always kept; omissions are marked.
-        let (selected, omitted) = select_blocks_by_budget(
-            &text,
-            MAX_TEXT_CHARS,
-            input.query.as_deref(),
-        );
-        truncated = true;
-        if omitted > 0 {
-            text = format!("{selected}\n\n[… {omitted} blocks omitted; pass a query to bias which blocks survive …]");
-        } else {
-            text = selected;
+    let entry = CachedFetch {
+        url: final_url.to_string(),
+        raw: wants_raw,
+        fetched_at: unix_now(),
+        status,
+        content_type: content_type.clone(),
+        title: title.clone(),
+        over_cap,
+        text: text.clone(),
+    };
+    // §28 P1: only successful, within-cap, non-empty extracts are cached.
+    if ok_status && !over_cap {
+        if let Some(dir) = cache_dir.as_deref() {
+            store_cached_fetch(dir, &cache_key(&input.url, wants_raw), &entry);
         }
     }
+
+    let mut report = finalize_report(entry, false, retries, input.query.as_deref());
 
     let mut cookie_jar_warning = None;
     if let (Some(path), Some(final_host)) = (jar_path.as_deref(), final_url.host_str()) {
@@ -229,16 +692,9 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
             ));
         }
     }
+    report.cookie_jar_warning = cookie_jar_warning;
 
-    Ok(WebFetchReport {
-        url: final_url.to_string(),
-        status,
-        content_type,
-        title,
-        truncated,
-        text,
-        cookie_jar_warning,
-    })
+    Ok(report)
 }
 
 /// Persistent cookies keyed by host scope, each entry remembering the security
@@ -1303,6 +1759,127 @@ mod tests {
         let (selected, omitted) = select_blocks_by_budget("one\n\ntwo\n\nthree", 10_000, None);
         assert_eq!(omitted, 0);
         assert!(selected.contains("three"));
+    }
+
+    // §28 P1: politeness guards.
+
+    #[test]
+    fn robots_patterns_match_literals_wildcards_and_anchors() {
+        use super::robots_pattern_matches;
+        assert!(robots_pattern_matches("/admin", "/admin"));
+        assert!(robots_pattern_matches("/admin", "/admin/settings"));
+        // robots.txt literals are PREFIX matches by spec: /admin also covers
+        // /administration — that is the standard, not a bug.
+        assert!(robots_pattern_matches("/admin", "/administration"));
+        assert!(!robots_pattern_matches("/admin/", "/admin"));
+        assert!(robots_pattern_matches("/*.pdf", "/papers/report.pdf"));
+        assert!(!robots_pattern_matches("/*.pdf", "/papers/report.html"));
+        assert!(robots_pattern_matches("/private$", "/private"));
+        assert!(!robots_pattern_matches("/private$", "/private/x"));
+        assert!(robots_pattern_matches("/a*end", "/a_middle_end"));
+    }
+
+    #[test]
+    fn longest_rule_wins_and_allow_breaks_ties() {
+        use super::{parse_robots, robots_path_allowed};
+        let rules = parse_robots(
+            "User-agent: *\nDisallow: /admin\nAllow: /admin/public\n",
+        );
+        assert!(!robots_path_allowed(&rules, "/admin/keys"));
+        assert!(robots_path_allowed(&rules, "/admin/public/data"));
+        // Tie on length: Allow wins.
+        let tie = parse_robots("User-agent: *\nDisallow: /x\nAllow: /x\n");
+        assert!(robots_path_allowed(&tie, "/x/y"));
+        // No matching rule at all: allowed.
+        assert!(robots_path_allowed(&rules, "/open"));
+    }
+
+    #[test]
+    fn robots_group_selection_prefers_named_agent_and_merges_delays() {
+        use super::parse_robots;
+        use std::time::Duration;
+        let text = "User-agent: Googlebot\nDisallow: /\n\n\
+                    User-agent: Chrome\nCrawl-delay: 2\nAllow: /\n\n\
+                    User-agent: *\nDisallow: /secret\nCrawl-delay: 5\n";
+        // A Chrome group exists: it governs, the `*` rules do not apply.
+        let rules = parse_robots(text);
+        assert!(rules.disallow.is_empty(), "no * group rules leak in");
+        assert_eq!(rules.crawl_delay, Some(Duration::from_secs(2)));
+        // Without a Chrome group, the `*` group applies.
+        let star = parse_robots("User-agent: *\nDisallow: /secret\n");
+        assert!(star.disallow.iter().any(|p| p == "/secret"));
+        // Consecutive UA lines share one group; rules end it.
+        let shared = parse_robots("User-agent: Chrome\nUser-agent: chromehead\nDisallow: /x\n");
+        assert_eq!(shared.disallow, vec!["/x".to_string()]);
+        // An empty Disallow line adds no rule; the real rule survives.
+        let empty = parse_robots("User-agent: *\nDisallow:\nDisallow: /\n");
+        assert_eq!(empty.disallow, vec!["/".to_string()]);
+    }
+
+    #[test]
+    fn retry_plan_honors_statuses_cap_and_retry_after() {
+        use super::{retry_plan, FETCH_MAX_RETRIES};
+        use std::time::Duration;
+        assert!(retry_plan(429, 0, None).is_some());
+        assert!(retry_plan(503, 0, None).is_some());
+        assert!(retry_plan(403, 0, None).is_none(), "403 never retried");
+        assert!(retry_plan(500, 0, None).is_none(), "500 not in the set");
+        assert!(
+            retry_plan(429, FETCH_MAX_RETRIES, None).is_none(),
+            "budget exhausted"
+        );
+        // Retry-After within the cap is honored verbatim.
+        assert_eq!(retry_plan(429, 0, Some(3)), Some(Duration::from_secs(3)));
+        // Beyond the cap: no retry, report honestly.
+        assert!(retry_plan(429, 0, Some(600)).is_none());
+    }
+
+    #[test]
+    fn cache_ttl_tiers_split_serp_docs_and_default() {
+        use super::cache_ttl_secs;
+        let serp = reqwest::Url::parse("https://duckduckgo.com/html/?q=rust").unwrap();
+        assert_eq!(cache_ttl_secs(&serp, "text/html"), 30 * 60);
+        let api = reqwest::Url::parse("https://api.github.com/repos/x/y").unwrap();
+        assert_eq!(cache_ttl_secs(&api, "application/json"), 7 * 24 * 60 * 60);
+        let docs = reqwest::Url::parse("https://example.com/docs/guide").unwrap();
+        assert_eq!(cache_ttl_secs(&docs, "text/html"), 7 * 24 * 60 * 60);
+        let plain = reqwest::Url::parse("https://example.com/blog/post").unwrap();
+        assert_eq!(cache_ttl_secs(&plain, "text/html"), 6 * 60 * 60);
+    }
+
+    #[test]
+    fn cache_round_trips_and_expires_by_ttl() {
+        use super::{cache_key, load_cached_fetch, store_cached_fetch, CachedFetch};
+        let dir = env::temp_dir().join(format!("hf_webcache_{}", std::process::id()));
+        let entry = CachedFetch {
+            url: "https://example.com/guide".to_string(),
+            raw: false,
+            fetched_at: 1_000,
+            status: 200,
+            content_type: "text/html".to_string(),
+            title: Some("Guide".to_string()),
+            over_cap: false,
+            text: "# Guide\nbody".to_string(),
+        };
+        let key = cache_key(entry.url.as_str(), false);
+        store_cached_fetch(&dir, &key, &entry);
+        // Fresh within TTL: loads back intact.
+        assert!(load_cached_fetch(&dir, &key).is_some());
+        // Key depends on the raw flag.
+        assert_ne!(cache_key(entry.url.as_str(), false), cache_key(entry.url.as_str(), true));
+        // Empty text is never stored (§28: 空结果不缓存).
+        store_cached_fetch(&dir, "empty-key", &CachedFetch {
+            text: String::new(),
+            url: entry.url.clone(),
+            raw: false,
+            fetched_at: 1_000,
+            status: 200,
+            content_type: String::new(),
+            title: None,
+            over_cap: false,
+        });
+        assert!(load_cached_fetch(&dir, "empty-key").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

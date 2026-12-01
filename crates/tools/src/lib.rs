@@ -341,13 +341,14 @@ pub fn verify_graphics_tool_spec() -> ToolSpec {
 pub fn web_fetch_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "web_fetch",
-        description: "Fetch a URL over HTTP(S) and return its text as lightweight markdown (headings, list items, and links preserved as [text](url), not one flattened line). Use to read documentation, APIs, or web pages when you need external information. Non-http(s) URLs and private/loopback/cloud-metadata hosts are refused for safety. Long pages are selected by blocks, not head-truncated: pass `query` (what you want from this page) so the surviving blocks are the ones that match it; the document's opening and ending always survive. Set raw=true for the untransformed body.",
+        description: "Fetch a URL over HTTP(S) and return its text as lightweight markdown (headings, list items, and links preserved as [text](url), not one flattened line). Use to read documentation, APIs, or web pages when you need external information. Non-http(s) URLs and private/loopback/cloud-metadata hosts are refused for safety. Long pages are selected by blocks, not head-truncated: pass `query` (what you want from this page) so the surviving blocks are the ones that match it; the document's opening and ending always survive. Set raw=true for the untransformed body. Successful fetches are cached with a TTL (search pages 30 min, docs/API 7 days, others 6 hours) — pass refresh=true to force the wire; robots.txt is honoured, same-host requests are paced, and 429/502/503/504 back off automatically honouring Retry-After.",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "url": { "type": "string" },
                 "raw": { "type": "boolean" },
-                "query": { "type": "string" }
+                "query": { "type": "string" },
+                "refresh": { "type": "boolean" }
             },
             "required": ["url"],
             "additionalProperties": false

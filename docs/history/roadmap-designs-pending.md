@@ -759,6 +759,16 @@ P2 是质量与扩展。正文 SimHash 近重，跨 host 合并转载；现成 `
 
 三处比参考实现更保守，理由如下。第一，locale 合并：metasearch-rust 把前缀整个抹掉，`/en/docs` 与 `/ja/docs` 会并成一条，那是两份不同语言的文档；本实现只在带前缀与不带前缀之间、或同 locale 不同写法之间合并。第二，同引擎重复出现：metasearch-rust 每次出现都累加，a3s-search 只按最好名次计一次，这里取后者，重复仍占 SERP 位次但不投票。第三，展示 URL：参考实现一律保留首次出现者的原始拼写，本实现取名次最好的一次并去掉跟踪参数与 fragment，路径、locale 与 scheme 不动，因为那是服务器可能严格对待的部分。
 
+**P1 抓取护栏落地（2026-12-01，同日 commit）**：范围是设计里「抓取侧工程纪律」与验收指标中 web_fetch 侧的四件，全部在 `crates/tools/src/web.rs`，web_search 侧引擎闸门（P0 已有）不动，capability 注册表与站点适配器留 P2。
+
+- **退避**：`retry_plan` 把「什么该重试」与「怎么退避」拆开——429/502/503/504 为 retryable（403/500 不重试），`FETCH_MAX_RETRIES=2`（至多三次发送）；`Retry-After` 仅解析秒数（HTTP-date 不解析，同 cookie jar 的日期纪律），≤10s 尊重原值、>10s 不重试如实上报（比设计的 30s 上限更保守：工具调用内长时间 pin 死不可取）；无 Retry-After 走 500ms×2^n 指数退避 + 时间源亚秒抖动（std 无 RNG），cap 8s。
+- **robots.txt**：GET 前查 `<scheme>://<host>/robots.txt`（256KB 上限、独立 10s 超时），按 UA 组解析——`web_fetch` 用 Chrome UA，因此优先取含 "chrome" 的组（组不存在回退 `*`），连续 `User-agent:` 行共享组、首条规则行截止；Disallow/Allow `*` 通配 + 尾部 `$` 锚点匹配，最长规则胜出、平局 Allow 胜（Google robots spec）；`Crawl-delay` 截到 30s 上限并入每主机限速；缺失/4xx/网络失败一律 fail-open（业界通用约定），结果（含无规则态）进程内缓存，单会话不重复询问同一 host。被拒路径返回 `BlockedHost` 显式报错而非静默空文本。
+- **TTL 缓存**：`<home>/.heartflow/web-cache/`（`HEARTFLOW_WEB_CACHE` 可覆盖，home 缺失静默禁用），键为 fnv1a64(url+raw 旗标)；TTL 分档 SERP（ddg /html、bing /search）30 分钟、机器可读（json/xml/atom/rss content-type 或扩展名、`api.*`/`docs.*` host、`/docs/` 路径）7 天、其余 6 小时——设计的新闻档（1h）需要维护的 host 清单，延后记录；缓存存**预选择文本**（§34 P0 的 query 偏置选块在命中时重跑，同一缓存页服务不同 query 语义不冻结）；空提取与超 1MiB 不缓存；`refresh` 输入参数绕过缓存；命中报告带 `cached: true` 标记。缓存读写 best-effort，永不使已成功的 fetch 失败。
+- **每主机限速**：进程内 per-host 状态，最小间隔 120ms 与 `Crawl-delay` 取大，首次请求不等待；重试发送共享同一闸门。
+- 报告新增 `cached`（命中标记）与 `retries`（退避次数）两字段，零值省略序列化保持既有形状；spec 加 `refresh` 属性与护栏描述。
+
+六单测：robots 通配/锚点/前缀语义（`/admin` 按 spec 命中 `/administration`，这是标准不是缺陷）、最长规则与 Allow 平局、UA 组选择与连续 UA 行合并、retry_plan 状态集/预算上限/Retry-After 封顶、TTL 三档分型、缓存 round-trip 与空结果不落盘。tools 129 过（6 新增）、cli 384 回归过、clippy `-D clippy::all` 零告警。
+
 两处顺手修正了共享的 `html_to_text`：行内格式标签（strong、b、em 等 25 个）不再插空格，否则 Bing 中文标题里 `<strong>` 会把词切成「正则 表达式」；补了 ensp、emsp、hellip、mdash 等排版实体。两者同样作用于 `web_fetch` 的正文与标题。
 
 真机冒烟（本机，经 Windows 系统代理，`cargo test -p heartflow-tools --lib live_search -- --ignored --nocapture`）：默认 ddg+bing 查 rust programming language 用时 1.75s，前 5 条全是双引擎共识命中，`doc.rust-lang.org/book` 在 ddg 第 4、bing 第 2，并成一条且 URL 取 bing 写法、摘要取更长的 ddg 版本；同一对引擎查中文 1.82s，两引擎结果集不重叠，按名次并列交替排列；只配 bing 1.51s，只配 ddg 1.78s；`searxng:https://searx.be` 报 connection failed、`search.inetol.net` 报未返回 JSON，bing 结果不受影响；只配一个不可用引擎时整体报错并点名原因；`HEARTFLOW_SEARCH_ENGINES=google` 回落默认并在 note 点名。
