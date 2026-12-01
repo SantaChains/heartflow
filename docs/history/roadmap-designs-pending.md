@@ -967,3 +967,76 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 - **D32.3 Transcript 覆盖层标注面**：时间戳/模型标注是否进第一版——倾向第一版只做全展开，标注 P2。
 
 **来源（2026-12-01 核实）**：Claude Code interactive-mode（Ctrl+O transcript viewer 与 view modes 表，https://code.claude.com/docs/en/interactive-mode）、desktop（view modes 三档定义，https://code.claude.com/docs/en/desktop）、keybindings（transcript:toggleShowAll Ctrl+E，https://code.claude.com/docs/en/keybindings）；本仓 `fold.rs:9-31`、`tui/mod.rs:540-542/:1131-1166`、`settings.rs:32-38`、`keymap.rs:269-272`。诚实边界：codex/opencode/pi/gemini 四仓本轮只补到输出上限、目录树、workspace diff 插件与工具输出清理等外围证据，未定位到各家 thinking 折叠核心实现，§32 业界参考以 Claude Code 官方文档为主。
+
+## 33. memory / rule / role / agent 四件套盘点与记忆生命周期（2026-12-01 批次，六源调研定案，未落地）
+
+**需求回溯**：用户问「memory/rule/role/agent 四件套还有什么作用与意义可辅助 agent 设计、还缺什么；可克隆的顶级工具/插件设计有哪些可融合」。rule/agent 两件已有定案（§27 分层注入 / §30 spawn 面），本节裁决 memory 的缺口与 role 的承载面。研究克隆：`archive/mem0`（Apache-2.0）、`archive/letta-archive`（Apache-2.0，letta-ai/letta 现役源码已迁 `letta-ai/letta-code`，经典 Python 实现在其 `archive` 分支，按 README L36 核实）。
+
+**四件套现状与价值判断（一手核实）**：
+
+| 件 | 现状 | 判定 |
+|---|---|---|
+| rule | AGENTS.md + `.agent/rules` ≤32 个 + §27 P1 章节索引（实测 -84%） | 已对齐业界，无新动作。agents.md 开放标准：无必选字段纯 markdown；morphllm 对 2.5k 仓库的六段推荐（overview / build&test 精确命令 / code style 只写偏离默认项 / testing / security / commit）hf 已覆盖 |
+| agent | subagent spawn 面已定案（§30 六源深读） | 无新动作 |
+| role | 无 persona 概念 | 缺口最小：并入 memory block 的 persona 区（letta 同构），不单独造 role 系统 |
+| memory | MEMORY.md 两层 3KB/层（`prompt.rs:625-632`）、`/remember` 仅用户级（`capabilities.rs:74`「model proposes, /remember user-approves」）、FTS5 trigram 会话检索（`store/src/lib.rs:627`） | **唯一大缺口**：无自动提取、无更新冲突裁决、无变更审计、无 persona 承载面 |
+
+**mem0 借鉴（archive/mem0 源码实证）**：
+1. 双相流水线：extraction（消息对 → 事实）+ update（四操作裁决）——`mem0/memory/main.py:760-773`（add 入口）、`:1206-1220`（ADD 事件返回）。
+2. 四操作 LLM 裁决：ADD / UPDATE / DELETE / NONE，决策规则全在提示词模板 `mem0/configs/prompts.py:176-221`；UPDATE 按「信息量更富者胜」合并（arXiv 2504.19413 伪码 FindRelatedMemory + InformationContent 比较）。
+3. 变更审计表：SQLite history（memory_id / old_memory / new_memory / event / is_deleted / actor_id / role + 时间戳）——`mem0/memory/storage.py:102-126` 建表、`:150-191` add_history、`:227-255` get_history 按时间排序可回放。
+4. MemoryItem schema：id / memory / hash / metadata / score / created_at / updated_at——`mem0/configs/base.py:16-27`（hash 字段即内容去重键，与 §27 hash 去重同向）。
+5. 不借鉴：graph memory（Neo4j/Memgraph/Kuzu/Apache AGE 四后端，`mem0/AGENTS.md:54`）与向量检索——无向量库裁决不变。另注意 mem0 官方博客自述现行算法已退到「单遍 ADD-only 提取」保时间线：四操作是可选增强而非默认，hf P1 同理（先 ADD + 冲突提示，UPDATE/DELETE 用户批准后开）。
+
+**letta 借鉴（archive/letta-archive 源码实证）**：
+1. memory blocks：core memory = Block 集合按 label 分区（`letta/schemas/memory.py:68` Memory 模型、`:85-102` 文件块重复 label 去重）、XML 注入（`:151-154` label 作 XML tag + chars_current）——「模型永远可见、无需检索」的常驻工作记忆。
+2. 每 block 有 chars_limit（`:165`/`:192`/`:852`「The character limit for each block」）——预算在结构上，不在提示词里。
+3. 自编辑工具五件：core_memory_append / core_memory_replace / memory_replace / memory_insert / memory_rethink——`letta/services/tool_executor/core_tool_executor.py:319/:328/:346/:683/:743`。不变量：模型只能改分配给它的 block、limit 溢出报错——与 hf「model proposes, user approves」同构，可升级为「persona/human 区模型直接改、project 区走批准」。
+4. 三层记忆：core（常驻 block）+ recall（会话检索）+ archival（向量 passage）——archival 依赖 embedding（`letta/services/passage_manager.py:148` pgvector padding）不借鉴；recall ≈ hf FTS5 已有。
+5. persona/human 双 block 是 MemGPT 原始设计（letta blog「Memory Blocks」）：persona 存角色/口吻/行为契约，human 存用户偏好——直接映射为 hf 的 role 承载面。
+
+**设计定案**：
+1. **MEMORY.md → 分区 block 化**：`persona`（角色/口吻/输出契约）、`human`（用户偏好/环境）、`project`（项目约定）三区，每区 chars_limit（复用现有 3KB/层预算为默认），注入格式沿用 §27 章节索引（区标题即章节、命中加载）——role 从此有承载面；两文件向后兼容（无区标题整篇归 project）。
+2. **自编辑两工具**：`memory_append` / `memory_replace`（letta core_memory_* 同形，作用于分区 label），P0 仍走「模型提议 + 用户批准」不变量（`capabilities.rs:74` 不破坏）；自动落盘仅限 turn summary 类（§26 已有，永不触碰 MEMORY.md 的既有纪律不变）。
+3. **四操作裁决（P1）**：回合结束模型可提议记忆变更（ADD/UPDATE/DELETE/NOOP 四枚举 + 理由），系统用 FTS5 在现有记忆条目上找相似候选（替代 mem0 的向量 top-s），UPDATE 按「更富者胜」合并；用户批准后落盘，变更写 history 审计表（mem0 storage.py 同构字段），可回放可回滚。
+4. **与 §26/§27 边界**：§26 管会话内（任务账本/当前请求保护/摘要闭环），§27 管注入管线（分层/去重/预算/manifest），本节管「记忆内容的生产-更新-审计生命周期」——block 化产出物是 §27 ContextSource 的一个来源，四操作 diff 走 §27 manifest 记账；三层不打架。
+
+**对既有候选的改判**：C 组「长期记忆（向量/embedding 检索）」改判为「FTS5 关键词候选 + LLM 四操作裁决」先行（零新依赖）；若 C-2 Ollama embeddings 实验成功且 FTS5 候选质量不足，再重评 embedding 候选生成（仍不引向量库，条目量级下线性扫描余弦即可）。
+
+**分相**：P0 block 化 + memory_append/replace 两工具 + 注入格式 → P1 四操作裁决 + history 审计表 → P2 条目化 top-K 注入 + 变更回放 → P3 真机陪测（persona 区模型自改 + project 区批准流的实机验收）。
+
+**明确不做**：向量库/图数据库（Neo4j/Kuzu）；后台定时自动提取（先回合内提议）；多用户/多 agent_id 维度（mem0 的 user_id/run_id 面，hf 单用户单机）；P2 之前不做跨会话自动注入 top-K（先手测质量）；letta 的 sandbox/tool_sandbox 面与 git-backed memory（`memory.py:76` git_enabled）。
+
+**来源（2026-12-01 核实）**：mem0 论文 arXiv 2504.19413（双相与四操作伪码）、mem0 官方博客（现行单遍 ADD-only 与四层记忆管理）；letta docs memory blocks（docs.letta.com/guides/core-concepts/memory/memory-blocks，XML 注入与 self-editing）、letta blog「Memory Blocks」（MemGPT 起源）；agents.md 开放标准、morphllm AGENTS.md Spec 2026（六段推荐 / 2.5k 仓库分析）、agentsstandard.com 分层（user→project→subdir，佐证 §27 既有分层）；本仓 `prompt.rs:625-632`、`capabilities.rs:74`、`store/src/lib.rs:627`。
+
+## 34. content 清洗与压缩：网页正文提取与 token 级压缩选型（2026-12-01 批次，六源调研定案，未落地）
+
+**需求回溯**：用户点名「业界顶尖 content 清洗压缩技术：可克隆项目、业界设计、学术研读的实现」。接 §28 搜索工具（URL 归一去重 / 多引擎 RRF / 冷却闸门已落地），本节管「搜索结果与 fetch 回包进上下文之前的清洗与压缩」。研究克隆：`archive/trafilatura`（Apache-2.0）、`archive/reader`（Apache-2.0）、`archive/LLMLingua`（MIT）、`archive/RECOMP`（MIT，princeton-nlp/RECOMP 已 404，现址 carriex/recomp © 2023 Fangyuan Xu）。
+
+**hf 现状（一手核实）**：
+- `html_to_markdown` 是**无 DOM 的线性扫描器**（`crates/tools/src/web.rs:758`；docstring 自述「Not a full DOM parser: unrecognised markup degrades to its text content」`:755`）；SKIP 12 标签硬剔除（`:764-767`：script/style/head/noscript/template/svg + readability 六件 nav/header/footer/aside/form/iframe）——boilerplate 粗剔除已对齐业界常见做法，但**无正文判定**：不判主内容块，nav 之外的噪音（推广段落、页内重复列表、评论区）全保留。
+- `MAX_TEXT_CHARS = 20_000` 硬截断（`web.rs:16`、`:196-197`）——**从头部砍**，无相关性选择：长文档后部（结论、代码示例、基准表）直接丢失，与 §27「信息位置比在不在场更重要」的 Context Rot 结论相悖。
+
+**清洗面（trafilatura / reader 源码实证）**：
+1. trafilatura 主链（基准评测 F 0.909 / precision 0.914 / recall 0.904，官方 evaluation 文档；README L59「rule-based extractor with built-in readability/justText fallbacks」）：RAW_TREE_PRUNE_XPATH 预修剪（`trafilatura/xpaths.py:188`）→ REMOVE_COMMENTS_XPATH 页脚/评论（`:161`）→ 提取级联（`trafilatura/core.py:167-209`）→ **fallback 择优**（`core.py:213-263`：正文过短先 baseline 再 justext/recall retry，按长度比例拒绝噪声）。
+2. 正文判定判据（可直译 Rust）：link density（`trafilatura/utils.py:173` 注释「link text > this fraction of total text = link farm」；`trafilatura/readability_lxml.py:155-156` node>80 字符且 density<0.25 收录、`:293-294` density>0.5 / 0.2 按权重拒绝）；`trafilatura/main_extractor.py:672-687` 按元素类型（div 带 backtracking / list / p / head / quote）分档删密度块——比 hf 的全 SKIP 更细：同一标签在正文区保留、在骨架区删除。
+3. 元数据：JSON-LD 解析（`trafilatura/metadata.py:186-207` title/author/date/lang 归一化）——hf 只取 `<title>`（`web.rs:188` extract_title）。
+4. reader（r.jina.ai 服务本体）：markify DOM→Markdown 规则表（`src/services/markify.ts:36-102` 跳 script/meta/style/link）+ 引用链接尾注列表（`:151-182`）+ markdown 规范化（`src/utils/markdown.ts:1-39` 链接/图片/空行/缩进）——服务形态不克隆，hf 已有的 `[text](url)` 保留策略与 markify 同向。
+
+**压缩面（LLMLingua / RECOMP 源码实证 + 2026 学术谱系）**：
+1. LLMLingua（微软）：ppl 驱动 token 过滤（`llmlingua/prompt_compressor.py:198-243` get_ppl，condition_mode before/after = LongLLMLingua 问题条件打分 `:253-298`）；token 预算表达式分配（`apply_context_budget` `:38-66`）；LLMLingua-2 = BERT 系 token 分类丢弃式（默认模型 `microsoft/llmlingua-2-xlm-roberta-large-meetingbank`，`:94`；数据蒸馏思路：主 LLM 生成 token 级保留标签训小分类器）。
+2. RECOMP：抽取式 = 检索编码器句级打分（`run_extractive_compressor.py:31-63` Contriever/DPR top-k）+ BM25 变体（`:9-15`）；摘要式 = LLM 蒸馏压缩提示词。
+3. 学术谱系（2026 核实）：From Long Context to Selective Memory 综述（arXiv 2610.21165，记忆中心压缩谱系）；CompLLM（arXiv 2509.19228，压缩表示可复用、LLMLingua-2 句独立压缩是其线性复杂度同类）；gist tokens（arXiv 2304.08467）/ ICAE（arXiv 2307.06945）/ LCLM（0.6B encoder 端到端 latent 压缩）——**全部需要训练或本地小模型推理，均不做**。
+4. 横评选型判据（edenai 2026）：LongLLMLingua 适合 RAG（10x 压缩保 71.8% 准确率 vs 无压缩 72.3%）、LLMLingua-2 通用 8x/150ms、RECOMP extractive 最快 80ms——hf 无本地小模型，取思想不取模型。
+
+**设计定案**：
+1. **P0 截断改选择**：20K 头部砍 → 空行/标题边界切块 + 块级相关性打分（RECOMP 抽取式降级：与查询的词频交集/FTS5，零新依赖）+ 预算内选块拼装，首尾块保底——长文档后部的高价值块不再丢失；纯函数可测，不动 DOM。
+2. **P1 正文判定升级**：引 scraper/html5ever 建真 DOM，`html_to_markdown` 迁移——link density 双档（0.5/0.2 + node 长度 80）按元素类型分档删除（trafilatura main_extractor 判据直译）；metadata（JSON-LD title/author/date/lang）进 WebFetchReport。
+3. **P2 fallback 择优**：主算法产出 < 最小长度阈值时降级（raw 树文本 → 纯文本抽取），按长度比例拒绝噪声；fetch 报告标 `cleaned: <method>` 可观测。
+4. **压缩只做两件**：预算分配算法（LLMLingua apply_context_budget 的结构化预算思想）移植进 §27 分层管线；LLM 摘要复用 compaction 七相（RECOMP 摘要式同思想）。问题条件打分思想用于 §28 搜索结果与查询的相关性排序（LongLLMLingua 问题感知的降级：词频/命中位次）。
+
+**明确不做**：LLMLingua/RECOMP 模型依赖（本地小模型推理、编码器 checkpoint、训练标签蒸馏）；embedding/向量检索（§27 裁决一致）；gist/ICAE/LCLM/CompLLM（需训练或改模型）；reader 服务化（r.jina.ai 形态，hf 只要库内清洗）；headless JS 渲染（需要时用户可配外部 reader/proxy URL，`apply_proxy` 已有挂点）。
+
+**分相**：P0 块级选择替代硬截断 → P1 DOM + link density + metadata → P2 fallback 择优 + 清洗标注 → 真机 A/B（同页清洗前后 token 数与信息保全对比）。
+
+**来源（2026-12-01 核实）**：trafilatura 官方 evaluation 文档（990 文档基准表）；edenai「Prompt Compression Comparison: LLMLingua vs RECOMP」横评；arXiv 2610.21165 / 2509.19228 / 2304.08467 / 2307.06945；brightdata「LLM-Ready Markdown Fetch Tools 2026」（reader 免费额度 20 RPM 佐证服务形态）；本仓 `web.rs:16/:196-197/:755-767`。

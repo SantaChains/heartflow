@@ -6,7 +6,7 @@
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。同日第三批新增 §31（会话中实时调参面与键位设计：调参命令/键位现状盘点、codex/opencode/pi/gemini/Claude Code 五家键位实证、终端安全键位分析、KI-007 修复与新调参键 CycleEffort/CycleModelRecent 设计；见 designs-pending §31）。同日第四批新增 §32（界面折叠与输出详略设计：Claude Code Ctrl+O view modes 三档语义核实、hf fold 基建现状、详略档位=渲染层投影架构、折叠计数与 diff stat 行、键位撞车 Ctrl+O 两案裁决；见 designs-pending §32）。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。同日第三批新增 §31（会话中实时调参面与键位设计：调参命令/键位现状盘点、codex/opencode/pi/gemini/Claude Code 五家键位实证、终端安全键位分析、KI-007 修复与新调参键 CycleEffort/CycleModelRecent 设计；见 designs-pending §31）。同日第四批新增 §32（界面折叠与输出详略设计：Claude Code Ctrl+O view modes 三档语义核实、hf fold 基建现状、详略档位=渲染层投影架构、折叠计数与 diff stat 行、键位撞车 Ctrl+O 两案裁决；见 designs-pending §32）。同日第五批新增 §33（memory / rule / role / agent 四件套盘点与记忆生命周期：mem0 四操作裁决 + letta memory blocks 源码实证，role 并入 persona 区，与 §26/§27 三层边界裁决，C 组长期记忆候选改判；源自 `archive/{mem0,letta-archive}` 浅克隆）与 §34（content 清洗与压缩：trafilatura 正文判定判据直译 + reader 清洗规则 + LLMLingua/RECOMP 压缩选型思想 + 20K 硬截断改块级选择；源自 `archive/{trafilatura,reader,LLMLingua,RECOMP}`）——六仓许可证均核实（LLMLingua/RECOMP MIT，mem0/letta/trafilatura/reader Apache-2.0），见 designs-pending §33/§34。
 
 > **状态总览（2026-11-30）**：
 > | 工作流 | 状态 | 下一动作 |
@@ -36,6 +36,8 @@
 > | §30 分对话 / 侧聊（btw）与 subagent spawn 面 | 调研定案（六源深读 + hf 接入面盘点） | 设计裁决 D30.1–D30.6 后实施（分支原语/侧聊面板/subagent 工具，见 designs-pending §30） |
 > | §31 会话中实时调参面与键位 | 盘点定案（调参命令面已全覆盖，键位基建业界先进） | P0 修 KI-007 → P1 CycleEffort/CycleModelRecent 键位（D31.1 待拍板）→ P2 状态常驻 |
 > | §32 界面折叠与输出详略 | 调研定案（Claude Code view modes 语义 + hf fold 基建现状） | D32.1–D32.3 裁决后实施（详略三档渲染投影 / transcript 覆盖层 / 折叠计数 / diff stat 行） |
+> | §33 记忆生命周期（block 化 / 四操作 / 审计） | 调研定案（mem0 双相流水线 + letta memory blocks 源码实证，role 并入 persona 区） | P0 block 化 + memory_append/replace → P1 FTS5 候选 + 四操作裁决 + history 审计；C 组长期记忆候选已改判 |
+> | §34 content 清洗与压缩（正文判定 / 块级选择） | 调研定案（trafilatura 判据直译 + LLMLingua/RECOMP 选型思想，压缩只取思想不取模型） | P0 硬截断改块级选择 → P1 DOM + link density + metadata → P2 fallback 择优 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |
@@ -72,7 +74,7 @@
 ### 原有小项（保留）
 
 - **Browser use / computer use**：驱动浏览器与 Windows 桌面操作（点击、输入、截屏、表单填充）的原生工具。
-- **长期记忆**：基于向量/embedding 检索的跨会话持久记忆，区别于当前的 FTS5 全文检索。
+- **长期记忆**：基于向量/embedding 检索的跨会话持久记忆，区别于当前的 FTS5 全文检索（2026-12-01 §33 改判：先走「FTS5 关键词候选 + LLM 四操作裁决」，embedding 候选生成待 C-2 Ollama embeddings 实验结果再评，仍不引向量库）。
 - **DeepSeek 服务端原生联网搜索**：Responses 方言已可用（`protocol = "openai-responses"`），尚未接的是 DeepSeek 服务端内置的 web search。
 - **`hf logs` 子命令**：当前日志仅按 `HEARTFLOW_LOG` 走 stderr、不落盘；要支持一条命令直出历史日志需先引入文件 sink（`tracing-appender`）+ 存储目录 + 轮转策略。
 - **全局开关 `--no-confirm` / `--color`**：非交互危险命令的确认策略已在 `--help` 的 INTERACTION CONTRACT 文档化；显式开关会改变安全/渲染语义，按需再评估。
