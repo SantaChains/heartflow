@@ -36,8 +36,8 @@
 > | §30 分对话 / 侧聊（btw）与 subagent spawn 面 | 调研定案（六源深读 + hf 接入面盘点） | 设计裁决 D30.1–D30.6 后实施（分支原语/侧聊面板/subagent 工具，见 designs-pending §30） |
 > | §31 会话中实时调参面与键位 | 盘点定案（调参命令面已全覆盖，键位基建业界先进） | P0 修 KI-007 → P1 CycleEffort/CycleModelRecent 键位（D31.1 待拍板）→ P2 状态常驻 |
 > | §32 界面折叠与输出详略 | 调研定案（Claude Code view modes 语义 + hf fold 基建现状） | D32.1–D32.3 裁决后实施（详略三档渲染投影 / transcript 覆盖层 / 折叠计数 / diff stat 行） |
-> | §33 记忆生命周期（block 化 / 四操作 / 审计） | 调研定案（mem0 双相流水线 + letta memory blocks 源码实证，role 并入 persona 区） | P0 block 化 + memory_append/replace → P1 FTS5 候选 + 四操作裁决 + history 审计；C 组长期记忆候选已改判 |
-> | §34 content 清洗与压缩（正文判定 / 块级选择） | 调研定案（trafilatura 判据直译 + LLMLingua/RECOMP 选型思想，压缩只取思想不取模型） | P0 硬截断改块级选择 → P1 DOM + link density + metadata → P2 fallback 择优 |
+> | §33 记忆生命周期（block 化 / 四操作 / 审计） | P0 落地（2026-12-01：MEMORY.md 三区 persona/human/project 解析 + memory_append/replace 两工具注册为 Prompt-gated writers；六单测，向后兼容无标题文件归 project 区） | P1 FTS5 候选 + 四操作裁决 + history 审计；C 组长期记忆候选已改判 |
+> | §34 content 清洗与压缩（正文判定 / 块级选择） | P0 落地（2026-12-01：web_fetch 硬截断改块级选择——首尾块保底 + query 词频交集偏置 / 无 query 均匀步进，省略处打标；三单测） | P1 DOM + link density + metadata → P2 fallback 择优 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |

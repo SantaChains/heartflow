@@ -152,6 +152,10 @@ pub(crate) fn permission_policy_for_mode_in(
             .with_tool_mode("edit_file", PermissionMode::Prompt)
             .with_tool_mode("apply_patch", PermissionMode::Prompt)
             .with_tool_mode("bash", PermissionMode::Prompt)
+            // §33 P0: memory writes are real mutations of durable state — the
+            // model proposes, the operator approves, same invariant as /remember.
+            .with_tool_mode("memory_append", PermissionMode::Prompt)
+            .with_tool_mode("memory_replace", PermissionMode::Prompt)
             // Network egress leaves the sandbox; ask like a dangerous command does.
             .with_tool_mode("web_fetch", PermissionMode::Prompt)
             .with_tool_mode("web_search", PermissionMode::Prompt)

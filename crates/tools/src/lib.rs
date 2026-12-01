@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 mod graphics;
 mod image;
+mod memory;
 mod search;
 mod todo;
 mod web;
@@ -17,6 +18,10 @@ pub use graphics::{verify_graphics, GraphicsReport};
 pub use image::{
     attachment_media_type, generate_image, read_image_attachment, GenerateImageInput,
     GenerateImageReport, ImageConfig,
+};
+pub use memory::{
+    memory_tool_specs, run_memory_append, run_memory_replace, MemoryAppendInput,
+    MemoryReplaceInput,
 };
 pub use todo::{task_id, todo_tool_spec, TodoItem, TodoLedger, TodoStatus};
 pub use web::{
@@ -136,7 +141,7 @@ fn glob_search_tool_spec() -> ToolSpec {
 
 #[must_use]
 pub fn mvp_tool_specs() -> Vec<ToolSpec> {
-    vec![
+    let mut specs = vec![
         ToolSpec {
             name: "bash",
             description: "Execute a shell command in the current workspace. Uses PowerShell on Windows (pwsh preferred) and sh elsewhere; write portable commands. Match the real platform before assuming a binary exists: on Windows the interpreter is `python` (not `python3`) and the shell is PowerShell, elsewhere `python3`/sh; prefer `uv` for Python environments when present. stdout/stderr come back in separate fields with the real exit code: do NOT append `2>&1` to capture errors (on PowerShell 7.2+ that reroutes error records and can drop them). Exit code 141/143 usually means the downstream pipe closed or the timeout fired (SIGPIPE/SIGTERM), not that the command logic failed — check the output fields before retrying.",
@@ -227,7 +232,11 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         search_files_tool_spec(),
         apply_patch_tool_spec(),
-    ]
+    ];
+    // §33 P0: the agent's self-edit path into MEMORY.md sections. Gated as
+    // writers (see `permissions.rs`), so approval still applies.
+    specs.extend(memory_tool_specs());
+    specs
 }
 
 /// `search_documents` spec: regex search through document/archive content via
@@ -332,12 +341,13 @@ pub fn verify_graphics_tool_spec() -> ToolSpec {
 pub fn web_fetch_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "web_fetch",
-        description: "Fetch a URL over HTTP(S) and return its text as lightweight markdown (headings, list items, and links preserved as [text](url), not one flattened line). Use to read documentation, APIs, or web pages when you need external information. Non-http(s) URLs and private/loopback/cloud-metadata hosts are refused for safety; output is size-limited. Set raw=true for the untransformed body.",
+        description: "Fetch a URL over HTTP(S) and return its text as lightweight markdown (headings, list items, and links preserved as [text](url), not one flattened line). Use to read documentation, APIs, or web pages when you need external information. Non-http(s) URLs and private/loopback/cloud-metadata hosts are refused for safety. Long pages are selected by blocks, not head-truncated: pass `query` (what you want from this page) so the surviving blocks are the ones that match it; the document's opening and ending always survive. Set raw=true for the untransformed body.",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "url": { "type": "string" },
-                "raw": { "type": "boolean" }
+                "raw": { "type": "boolean" },
+                "query": { "type": "string" }
             },
             "required": ["url"],
             "additionalProperties": false
@@ -384,6 +394,8 @@ pub fn execute_tool(name: &str, input: &Value) -> Result<String, String> {
         "verify_graphics" => from_value::<VerifyGraphicsInput>(input).and_then(run_verify_graphics),
         "web_fetch" => from_value::<WebFetchInput>(input).and_then(run_web_fetch),
         "web_search" => from_value::<WebSearchInput>(input).and_then(run_web_search),
+        "memory_append" => from_value::<MemoryAppendInput>(input).and_then(run_memory_append),
+        "memory_replace" => from_value::<MemoryReplaceInput>(input).and_then(run_memory_replace),
         "generate_image" => from_value::<GenerateImageInput>(input).and_then(run_generate_image),
         _ => Err(format!("unsupported tool: {name}")),
     }

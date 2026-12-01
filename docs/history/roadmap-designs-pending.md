@@ -1009,6 +1009,8 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 
 **分相**：P0 block 化 + memory_append/replace 两工具 + 注入格式 → P1 四操作裁决 + history 审计表 → P2 条目化 top-K 注入 + 变更回放 → P3 真机陪测（persona 区模型自改 + project 区批准流的实机验收）。
 
+**P0 落地记录（2026-12-01，同日 commit）**：`crates/tools/src/memory.rs`——`## persona|human|project` 区标题解析（大小写不敏感、无标题文件整篇归 project 区，向后兼容）；`memory_append`（bullet 追加、幂等去重、区缺失自动创建）与 `memory_replace`（区内唯一 old_string 替换，同 edit_file 纪律）两工具注册进 mvp specs，scope `user|project` 定位两级 MEMORY.md；`permissions.rs` 把两工具注册为 Prompt-gated writers（workspace-write 默认分支），「模型提议 + 用户批准」不变量保持（`capabilities.rs` Memory writes 行同步更新）；注入层零改动（`load_memory` 原文注入，区标题即 §27 可见标记）。六单测：headerless 归 project / 分区切分 round-trip / 追加建区与幂等 / 未知区报错 / 区内唯一性 / 工具写临时 home 文件。
+
 **明确不做**：向量库/图数据库（Neo4j/Kuzu）；后台定时自动提取（先回合内提议）；多用户/多 agent_id 维度（mem0 的 user_id/run_id 面，hf 单用户单机）；P2 之前不做跨会话自动注入 top-K（先手测质量）；letta 的 sandbox/tool_sandbox 面与 git-backed memory（`memory.py:76` git_enabled）。
 
 **来源（2026-12-01 核实）**：mem0 论文 arXiv 2504.19413（双相与四操作伪码）、mem0 官方博客（现行单遍 ADD-only 与四层记忆管理）；letta docs memory blocks（docs.letta.com/guides/core-concepts/memory/memory-blocks，XML 注入与 self-editing）、letta blog「Memory Blocks」（MemGPT 起源）；agents.md 开放标准、morphllm AGENTS.md Spec 2026（六段推荐 / 2.5k 仓库分析）、agentsstandard.com 分层（user→project→subdir，佐证 §27 既有分层）；本仓 `prompt.rs:625-632`、`capabilities.rs:74`、`store/src/lib.rs:627`。
@@ -1042,5 +1044,7 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 **明确不做**：LLMLingua/RECOMP 模型依赖（本地小模型推理、编码器 checkpoint、训练标签蒸馏）；embedding/向量检索（§27 裁决一致）；gist/ICAE/LCLM/CompLLM（需训练或改模型）；reader 服务化（r.jina.ai 形态，hf 只要库内清洗）；headless JS 渲染（需要时用户可配外部 reader/proxy URL，`apply_proxy` 已有挂点）。
 
 **分相**：P0 块级选择替代硬截断 → P1 DOM + link density + metadata → P2 fallback 择优 + 清洗标注 → 真机 A/B（同页清洗前后 token 数与信息保全对比）。
+
+**P0 落地记录（2026-12-01，同日 commit）**：`crates/tools/src/web.rs`——`MAX_TEXT_CHARS` 超限时不再 `take(头部)`，改 `select_blocks_by_budget`：空行切块、首尾块永远保留（文档开头 + 结论/基准表正是旧截断丢的部分）、`WebFetchInput` 新增可选 `query`（查询目的），有 query 时 middle 块按词频交集分数降序入预算（RECOMP 抽取式降级，零新依赖），无 query 时均匀步进采样保分布；省略处插 `[… omitted …]` 标记 + 尾注提示传 query 偏置；`truncated` 语义不变。三单测：query 偏置保首尾 / 无 query 保首尾与 spread / 短文透传。spec 描述与 schema 同步（query 字段）。
 
 **来源（2026-12-01 核实）**：trafilatura 官方 evaluation 文档（990 文档基准表）；edenai「Prompt Compression Comparison: LLMLingua vs RECOMP」横评；arXiv 2610.21165 / 2509.19228 / 2304.08467 / 2307.06945；brightdata「LLM-Ready Markdown Fetch Tools 2026」（reader 免费额度 20 RPM 佐证服务形态）；本仓 `web.rs:16/:196-197/:755-767`。

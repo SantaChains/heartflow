@@ -78,6 +78,11 @@ pub struct WebFetchInput {
     pub url: String,
     /// When true, return the untransformed body instead of extracted text.
     pub raw: Option<bool>,
+    /// §34 P0: why this page is being fetched. Long text is selected by
+    /// blocks scored against this query (RECOMP-extractive, zero deps);
+    /// without one, selection falls back to keep-ends sampling instead of
+    /// the old head-first hard cut.
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -194,8 +199,23 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
 
     let mut truncated = over_cap;
     if text.chars().count() > MAX_TEXT_CHARS {
-        text = text.chars().take(MAX_TEXT_CHARS).collect();
+        // §34 P0: block selection instead of a head-first hard cut. The old
+        // `take(MAX_TEXT_CHARS)` dropped the tail of every long document —
+        // conclusions, examples, benchmark tables — exactly the parts that
+        // answer late questions. Blocks split on blank lines; with a query
+        // they are scored by term overlap (RECOMP-extractive, zero deps);
+        // first and last blocks are always kept; omissions are marked.
+        let (selected, omitted) = select_blocks_by_budget(
+            &text,
+            MAX_TEXT_CHARS,
+            input.query.as_deref(),
+        );
         truncated = true;
+        if omitted > 0 {
+            text = format!("{selected}\n\n[… {omitted} blocks omitted; pass a query to bias which blocks survive …]");
+        } else {
+            text = selected;
+        }
     }
 
     let mut cookie_jar_warning = None;
@@ -530,6 +550,116 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
 }
 
 /// Extract the first `<title>` text from an HTML document.
+/// §34 P0 block selection: split text into blank-line blocks, keep the first
+/// and last always (document opening + conclusions), fill the rest of the
+/// char budget with blocks ranked by term overlap with `query` (when given)
+/// or by even stride sampling (when not), preserving document order in the
+/// assembled output. Returns `(selected_text, omitted_block_count)`.
+fn select_blocks_by_budget(
+    text: &str,
+    max_chars: usize,
+    query: Option<&str>,
+) -> (String, usize) {
+    let blocks: Vec<&str> = text.split("\n\n").filter(|b| !b.trim().is_empty()).collect();
+    if blocks.len() <= 2 {
+        return (text.to_string(), 0);
+    }
+    let total_chars: usize = blocks.iter().map(|b| b.chars().count() + 2).sum();
+    if total_chars <= max_chars {
+        return (text.to_string(), 0);
+    }
+
+    // Score: term overlap with the query when present, else 1.0 (ties broken
+    // by stride sampling below). Terms are split on non-alphanumeric runs.
+    let query_terms: Vec<String> = query
+        .map(|q| {
+            q.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| t.len() > 1)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let scores: Vec<f64> = blocks
+        .iter()
+        .map(|block| {
+            if query_terms.is_empty() {
+                return 1.0;
+            }
+            let lower = block.to_lowercase();
+            let hits = query_terms
+                .iter()
+                .filter(|term| lower.contains(term.as_str()))
+                .count();
+            f64::from(u32::try_from(hits).unwrap_or(0)) / query_terms.len() as f64
+        })
+        .collect();
+
+    // Keep order; selection = ends always + a ranked middle.
+    let mut chosen = vec![false; blocks.len()];
+    chosen[0] = true;
+    let last = blocks.len() - 1;
+    chosen[last] = true;
+    let mut budget = max_chars
+        .saturating_sub(blocks[0].chars().count() + blocks[last].chars().count() + 4);
+    let middle: Vec<usize> = (1..last).collect();
+    if query_terms.is_empty() {
+        // No query: even-stride sampling across the middle — keeps spread
+        // instead of greedy-filling from one region. Stride is derived from
+        // the middle's average block size vs the remaining budget.
+        let middle_chars: usize = middle
+            .iter()
+            .map(|&i| blocks[i].chars().count() + 2)
+            .sum();
+        let stride = if middle_chars > budget && budget > 0 {
+            (middle_chars / budget).max(1)
+        } else {
+            1
+        };
+        for &index in middle.iter().step_by(stride) {
+            let cost = blocks[index].chars().count() + 2;
+            if cost > budget {
+                continue;
+            }
+            chosen[index] = true;
+            budget -= cost;
+        }
+    } else {
+        // Query mode: score desc, then original position (stable).
+        let mut candidates = middle;
+        candidates.sort_by(|&a, &b| {
+            scores[b]
+                .partial_cmp(&scores[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+        for &index in &candidates {
+            let cost = blocks[index].chars().count() + 2;
+            if cost > budget {
+                break;
+            }
+            chosen[index] = true;
+            budget -= cost;
+        }
+    }
+    let omitted = chosen.iter().filter(|c| !**c).count();
+    let mut out = String::new();
+    let mut gap = false;
+    for (index, keep) in chosen.iter().enumerate() {
+        if *keep {
+            if gap {
+                out.push_str("[… omitted …]\n\n");
+                gap = false;
+            }
+            out.push_str(blocks[index]);
+            out.push_str("\n\n");
+        } else {
+            gap = true;
+        }
+    }
+    (out.trim_end().to_string(), omitted)
+}
+
 fn extract_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title")?;
@@ -1132,11 +1262,48 @@ mod tests {
         attr, blocking_client, build_cookie_header, collapse_whitespace, decode_ddg_redirect,
         decode_entity, decode_html_text, ensure_public, extract_title, hfproxy, host_matches,
         html_to_markdown, html_to_text, is_blocked_ip, load_cookie_jar, parse_duckduckgo,
-        parse_set_cookie, path_matches, save_cookie_jar, search_client, store_set_cookies,
-        CookieJar,
+        parse_set_cookie, path_matches, save_cookie_jar, search_client, select_blocks_by_budget,
+        store_set_cookies, CookieJar,
     };
     use std::env;
     use std::net::IpAddr;
+
+    #[test]
+    fn block_selection_keeps_ends_and_biases_by_query() {
+        // §34 P0: the tail must survive — the old head-first cut dropped it.
+        let blocks: Vec<String> = (0..40)
+            .map(|i| format!("block {i} filler text\nsecond line {i}"))
+            .collect();
+        // Plant the payload in the LAST middle block.
+        let mut blocks = blocks;
+        blocks[38] = "the benchmark table you asked for: 90% recall".to_string();
+        let text = blocks.join("\n\n");
+        let (selected, omitted) = select_blocks_by_budget(&text, 300, Some("benchmark table"));
+        assert!(omitted > 0, "must have omitted some blocks: {omitted}");
+        assert!(selected.contains("benchmark table"), "query-biased block survives");
+        assert!(selected.starts_with("block 0"), "document opening kept");
+        assert!(selected.contains("second line 39"), "document tail kept");
+    }
+
+    #[test]
+    fn block_selection_without_query_keeps_a_spread_and_ends() {
+        let blocks: Vec<String> = (0..30)
+            .map(|i| format!("para {i} ") + &"x".repeat(40))
+            .collect();
+        let text = blocks.join("\n\n");
+        let (selected, omitted) = select_blocks_by_budget(&text, 600, None);
+        assert!(omitted > 0);
+        assert!(selected.starts_with("para 0"));
+        assert!(selected.contains("para 29"), "tail kept");
+        assert!(selected.contains("[… omitted …]"), "gaps marked");
+    }
+
+    #[test]
+    fn block_selection_short_text_passes_through() {
+        let (selected, omitted) = select_blocks_by_budget("one\n\ntwo\n\nthree", 10_000, None);
+        assert_eq!(omitted, 0);
+        assert!(selected.contains("three"));
+    }
 
     #[test]
     fn web_clients_ignore_an_implicit_env_proxy_in_direct_mode() {
