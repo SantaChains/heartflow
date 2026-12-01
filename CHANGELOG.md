@@ -1,4 +1,48 @@
 
+# heartflow 1.8.0 - 2026-12-01
+
+## 新功能
+
+- **search**: §28 P2 首批站点适配器五件（arxiv Atom/github/crossref/wayback/wikipedia[:lang]，官方零认证端点挂 RRF 融合链，quick-xml 0.42 GeneralRef 实体拆段实证） (`6267225`)
+
+- **web**: §28 P1 抓取护栏（429/5xx 指数退避尊重 Retry-After、robots.txt UA 组解析 fail-open、TTL 磁盘缓存 refresh 可绕、每主机 ≥120ms 限速） (`939e461`)
+
+- **memory**: §33 P1 四操作裁决集齐 + history 审计表（memory_delete 新工具、FTS5 相似候选冲突提示、更富者胜检查、store SCHEMA v4 memory_history mem0 同构字段） (`07e40e0`)
+
+- **tools**: §33 P0 记忆 block 化（persona/human/project + memory_append/replace 两工具，Prompt-gated）+ §34 P0 web_fetch 硬截断改块级选择（query 偏置/首尾保底） (`92945b0`)
+
+- **cli**: §15 A2 第二层 wall 预算呈现 + A3 REPL idle 调度（mascot tick 挂 drain）+ 会话排队前置定案并入 §30 (`5464709`)
+
+- **tools**: §27 P5 read ledger——同窗未变文件复读打 readLedger banner（当日会话审计：63 次 read_file 约半数复读）；audit_session.py 增计数段 (`a21be8d`)
+
+- **bash**: Timeout moves commands to background; TUI shows per-tool timing (`215189a`)
+
+- **cli**: 方向键 pwsh 风格历史浏览与前缀搜索（空箱整体回溯/草稿前缀幽灵匹配） (`bd3331b`)
+
+- **runtime**: §29.1 命令风险分级器落地（jcode 借鉴，爆炸半径两级瀑布） (`d87db8d`)
+
+- **runtime**: 落地 §27 P1-P4 分级上下文注入与能力分层（竞品源码实证驱动） (`8569c2f`)
+
+- **runtime**: 落地 §26 P2 摘要闭环离线部分与既有批次改动 (`9f5b97b`)
+
+- **tools**: 修 web_search 代理分叉并定案搜索升级路线 §28 (`fc6d017`)
+
+- **runtime**: 落地 §26/§27 P0 上下文保护与请求分区 (`dad8298`)
+
+
+## 缺陷修复
+
+- **cli**: KI-005 TUI 调度 tick 臂 + KI-006 流式块缝/标题样式 + KI-007 mode 归一化白名单 (`535fb0e`)
+
+- **cli**: Pwsh-style prefix history search on Up/Down (`5442ee2`)
+
+- **provider**: Drop wall-clock runtime_ms from cassette replay assertion (`a166096`)
+
+- **acp**: EOF 宽限传输 + Plan 接线 + 摘要账本补链（审计驱动的第二批加固） (`07ed83a`)
+
+- **acp**: 对照 codex-acp/SDK 源码加固 §20 P1+P2（cancel 可达/上下文单源/图像回放/EOF 退出） (`1756fed`)
+
+
 # heartflow 1.7.0 - 2026-11-27
 
 ## 其他
