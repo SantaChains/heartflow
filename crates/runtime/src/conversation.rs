@@ -915,6 +915,12 @@ pub struct ConversationRuntime<C, T> {
     /// Window-based pre-compaction policy applied inside `run_turn`. Disabled
     /// unless `context_window_tokens` is set (via `with_compaction`).
     compaction: CompactionConfig,
+    /// Compaction hysteresis latch: once a compaction fires the gate disarms
+    /// until the estimate sinks back under the trigger line. A preserve tail
+    /// that alone exceeds the threshold would otherwise re-fire compaction on
+    /// every turn boundary while removing almost nothing (lifetime stats
+    /// observed 27k events at ~2.8 removed messages each).
+    compaction_armed: bool,
     /// Amortized-O(1) token-estimate cache: the trusted message-prefix length
     /// and its estimated sum. Appends extend the prefix (the only in-place
     /// mutation); `compact` and `reset_for_task` replace `messages` wholesale
@@ -989,6 +995,7 @@ where
             pending_archive: Vec::new(),
             journal: None,
             compaction: CompactionConfig::default(),
+            compaction_armed: true,
             token_prefix: Cell::new((0, 0)),
             token_calibration: RefCell::new(TokenCalibration::default()),
             steer_mailbox: SteerMailbox::default(),
@@ -2013,6 +2020,9 @@ where
         let mut result =
             compact_session_in_place_with(&mut self.session, config, trigger, model_summary);
         self.token_prefix.set((0, 0));
+        // One executed compaction per crossing: disarm the hysteresis latch
+        // until the estimate sinks back under the trigger line (thrash guard).
+        self.compaction_armed = false;
         if !result.dropped.is_empty() {
             self.pending_archive.push(CompactionAudit {
                 reason: reason.to_string(),
@@ -2182,7 +2192,23 @@ where
     /// Same gate as [`should_compact`], fed by the amortized estimate so the
     /// per-request pressure check costs O(new messages) instead of O(session).
     #[must_use]
-    pub fn should_compact(&self, config: CompactionConfig) -> bool {
+    /// Gate only: returns whether the estimate crosses the trigger line while
+    /// the hysteresis latch is armed. Disarming happens in [`Self::compact_with`]
+    /// after a compaction actually executes, so an interrupted compaction (e.g.
+    /// Ctrl+C during the C1 model summary) retries on the next boundary.
+    pub fn should_compact(&mut self, config: CompactionConfig) -> bool {
+        if !self.compaction_armed {
+            // Re-arm only once the estimate sinks back under the trigger
+            // line: a preserve tail that alone sits above the threshold must
+            // not re-fire compaction on every turn boundary (lifetime stats
+            // showed 27k events at ~2.8 removed messages each).
+            self.compaction_armed = !should_compact_with_estimate(
+                self.session.messages.len(),
+                self.estimated_tokens(),
+                config,
+            );
+            return false;
+        }
         should_compact_with_estimate(self.session.messages.len(), self.estimated_tokens(), config)
     }
 
@@ -2232,6 +2258,7 @@ where
     pub fn reset_for_task(&mut self, seeds: Vec<ConversationMessage>) {
         let previous = std::mem::replace(&mut self.session.messages, seeds);
         self.token_prefix.set((0, 0));
+        self.compaction_armed = true;
         if !previous.is_empty() {
             self.pending_archive.push(CompactionAudit {
                 reason: "task_reset".to_string(),
@@ -3936,7 +3963,7 @@ mod tests {
         // Only the user input was appended: nothing was compacted under the
         // operator's Ctrl+C, so the next turn retries the model summary.
         assert_eq!(runtime.session().messages.len(), before + 1);
-        assert!(runtime.should_compact(runtime.compaction()));
+        assert!(runtime.should_compact(runtime.compaction()), "gate sees the estimate");
     }
 
     #[tokio::test]
@@ -4340,6 +4367,57 @@ mod tests {
         });
         assert!(result.summary.contains("Conversation summary"));
         assert_eq!(runtime.session().messages[0].role, MessageRole::System);
+    }
+
+    #[test]
+    fn compaction_hysteresis_never_fires_twice_without_recovery() {
+        // The gate must not re-fire while a preserve tail alone keeps the
+        // estimate above the trigger line — the lifetime-thrash shape (27k
+        // compactions at ~2.8 removed messages each) that drained every
+        // turn boundary of no-window configurations.
+        struct IdleApiClient;
+        impl ApiClient for IdleApiClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<TurnStream, RuntimeError> {
+                Err(RuntimeError::new("not used in this test"))
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            IdleApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::Allow),
+            vec!["system".to_string()],
+        );
+        let config = CompactionConfig {
+            preserve_recent_messages: 2,
+            max_estimated_tokens: 1,
+            ..CompactionConfig::default()
+        };
+        let seed = |text: &str| {
+            vec![
+                ConversationMessage::user_text(text.repeat(300)),
+                ConversationMessage::assistant(vec![ContentBlock::Text {
+                    text: "tail".to_string(),
+                }]),
+                ConversationMessage::user_text("latest".to_string()),
+            ]
+        };
+
+        // Above the line with an armed latch: the gate fires.
+        runtime.reset_for_task(seed("heavy "));
+        assert!(runtime.should_compact(config), "armed gate fires once");
+
+        // The compaction executes, but the preserve tail alone stays above
+        // the line: the disarmed gate must keep returning false.
+        runtime.compact(config);
+        for _ in 0..3 {
+            assert!(!runtime.should_compact(config), "disarmed latch holds");
+        }
+
+        // A fresh-context reset re-arms the latch.
+        runtime.reset_for_task(seed("other "));
+        assert!(runtime.should_compact(config), "reset re-arms");
     }
 
     #[test]
