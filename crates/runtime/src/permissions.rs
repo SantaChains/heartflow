@@ -4,6 +4,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::command_risk::{self, RiskContext, RiskLevel};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
     Allow,
@@ -59,6 +61,13 @@ pub struct PermissionPolicy {
     default_mode: PermissionMode,
     tool_modes: BTreeMap<String, PermissionMode>,
     prompt_gate: Option<PromptGate>,
+    /// §29.1 blast-radius context for shell commands. `None` keeps the
+    /// historical behaviour (mode dispatch only); hosts that install one get
+    /// the risk stage in [`PermissionPolicy::authorize`]: `Catastrophic`
+    /// denies in every mode, `Confirm` demands a confirmation turn even in
+    /// `Allow`, `Safe`/`Low` fall through to the mode with zero added latency
+    /// beyond the parse.
+    command_risk: Option<RiskContext>,
 }
 
 /// Hand-written because `dyn Fn` is not `Debug`; the gate is reported as an
@@ -70,6 +79,7 @@ impl fmt::Debug for PermissionPolicy {
             .field("default_mode", &self.default_mode)
             .field("tool_modes", &self.tool_modes)
             .field("prompt_gate", &self.prompt_gate.as_ref().map(|_| "<gate>"))
+            .field("command_risk", &self.command_risk.is_some())
             .finish()
     }
 }
@@ -81,7 +91,19 @@ impl PermissionPolicy {
             default_mode,
             tool_modes: BTreeMap::new(),
             prompt_gate: None,
+            command_risk: None,
         }
+    }
+
+    /// Install the §29.1 blast-radius context so `bash` calls run through the
+    /// deterministic risk stage before mode dispatch. The context is captured
+    /// at build time — the same pattern as [`Self::with_prompt_gate`] — so a
+    /// `RiskContext` can carry the workspace root without any I/O at
+    /// authorization time.
+    #[must_use]
+    pub fn with_command_risk(mut self, context: RiskContext) -> Self {
+        self.command_risk = Some(context);
+        self
     }
 
     #[must_use]
@@ -112,12 +134,105 @@ impl PermissionPolicy {
             .unwrap_or(self.default_mode)
     }
 
+    /// §29.1 command-risk stage: runs before mode dispatch for `bash`. Two
+    /// tiers tighten the modes, never loosen them:
+    ///
+    /// - `Catastrophic` denies in **every** mode — `full`/`loop` included.
+    ///   This closes the historic gap where Allow mode permitted anything
+    ///   (`gate_is_ignored_outside_prompt_mode`'s old invariant); no prompter
+    ///   can unlock the absolute tier, matching jcode's design.
+    /// - `Confirm` demands a confirmation turn even in `Allow`: with a
+    ///   prompter the human is asked directly (bypassing the prompt gate,
+    ///   whose shape check is weaker than the blast-radius analysis); without
+    ///   one the model gets a reflection-style refusal telling it an
+    ///   identical retry will be flagged again.
+    ///
+    /// `Safe`/`Low` fall through to the mode dispatch untouched.
+    fn command_risk_stage(&self, tool_name: &str, input: &str) -> Option<CommandRiskStage> {
+        let context = self.command_risk.as_ref()?;
+        if tool_name != "bash" {
+            return None;
+        }
+        // Tool input is the call's JSON (or, historically, plain text); pull
+        // the `command` field out and fall back to the raw string.
+        let command = serde_json::from_str::<serde_json::Value>(input)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| input.to_string());
+        let assessment = command_risk::assess(&command, context);
+        if assessment.level.is_absolute_deny() {
+            return Some(CommandRiskStage::Deny {
+                reason: format!(
+                    "refused before any approval — no permission mode can unlock this:\n{}",
+                    assessment.explanation()
+                ),
+            });
+        }
+        if assessment.level == RiskLevel::Confirm {
+            return Some(CommandRiskStage::Confirm {
+                reason: format!(
+                    "blast radius undeterminable:\n{}A human must confirm this run.",
+                    assessment.explanation()
+                ),
+            });
+        }
+        None
+    }
+}
+
+/// What the §29.1 risk stage decided before mode dispatch. `Deny` is final
+/// (the absolute tier); `Confirm` routes to a prompter or, unattended, to a
+/// reflection-style refusal.
+enum CommandRiskStage {
+    Deny { reason: String },
+    Confirm { reason: String },
+}
+
+impl PermissionPolicy {
     pub async fn authorize(
         &self,
         tool_name: &str,
         input: &str,
         mut prompter: Option<&mut dyn PermissionPrompter>,
     ) -> PermissionOutcome {
+        match self.command_risk_stage(tool_name, input) {
+            Some(CommandRiskStage::Deny { reason }) => {
+                return PermissionOutcome::Deny { reason };
+            }
+            Some(CommandRiskStage::Confirm { reason }) => {
+                return match prompter.as_mut() {
+                    Some(prompter) => {
+                        match prompter
+                            .decide(&PermissionRequest {
+                                tool_name: tool_name.to_string(),
+                                input: input.to_string(),
+                                reason: Some(reason),
+                            })
+                            .await
+                        {
+                            PermissionPromptDecision::Allow => PermissionOutcome::Allow,
+                            PermissionPromptDecision::Deny { reason } => {
+                                PermissionOutcome::Deny { reason }
+                            }
+                        }
+                    }
+                    None => PermissionOutcome::Deny {
+                        reason: format!(
+                            "{reason}\nDo not retry the identical call — it will be flagged \
+                             again. Either narrow the target to the workspace, or tell the \
+                             user what the command does and why their request needs it so \
+                             they can run or approve it."
+                        ),
+                    },
+                };
+            }
+            None => {}
+        }
         match self.mode_for(tool_name) {
             PermissionMode::Allow => PermissionOutcome::Allow,
             PermissionMode::Deny => PermissionOutcome::Deny {
@@ -168,6 +283,108 @@ impl PermissionPolicy {
 }
 
 #[cfg(test)]
+mod risk_stage_tests {
+    use super::{
+        PermissionMode, PermissionOutcome, PermissionPolicy, PermissionPromptDecision,
+        PermissionPrompter, PermissionRequest,
+    };
+    use crate::command_risk::RiskContext;
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+
+    fn policy(mode: PermissionMode) -> PermissionPolicy {
+        PermissionPolicy::new(mode).with_command_risk(RiskContext {
+            working_dir: Some(PathBuf::from("/work/project")),
+            home_dir: Some(PathBuf::from("/home/user")),
+        })
+    }
+
+    struct ApprovingPrompter;
+    impl PermissionPrompter for ApprovingPrompter {
+        fn decide<'a>(
+            &'a mut self,
+            request: &'a PermissionRequest,
+        ) -> Pin<Box<dyn Future<Output = PermissionPromptDecision> + 'a>> {
+            Box::pin(async move {
+                assert!(
+                    request.reason.as_deref().is_some_and(|r| r.contains("blast radius")),
+                    "the risk stage must explain itself: {:?}",
+                    request.reason
+                );
+                PermissionPromptDecision::Allow
+            })
+        }
+    }
+
+    /// §29.1 invariant: the absolute tier denies in every mode, Allow
+    /// included. This is the fix for "Allow mode permits anything".
+    #[tokio::test]
+    async fn catastrophic_denies_even_in_allow_mode() {
+        for mode in [PermissionMode::Allow, PermissionMode::Prompt, PermissionMode::Deny] {
+            let outcome = policy(mode)
+                .authorize("bash", r#"{"command":"rm -rf ~"}"#, None)
+                .await;
+            assert!(
+                matches!(&outcome, PermissionOutcome::Deny { reason }
+                    if reason.contains("no permission mode can unlock")),
+                "{mode:?} must deny catastrophically, got {outcome:?}"
+            );
+        }
+    }
+
+    /// `Confirm` stops for a human even in Allow mode — with the prompter
+    /// seeing the blast-radius explanation.
+    #[tokio::test]
+    async fn confirm_prompts_even_in_allow_mode() {
+        let outcome = policy(PermissionMode::Allow)
+            .authorize("bash", r#"{"command":"git clean -fd"}"#, Some(&mut ApprovingPrompter))
+            .await;
+        assert_eq!(outcome, PermissionOutcome::Allow);
+    }
+
+    /// Unattended (no prompter): `Confirm` refuses with a reflection-style
+    /// reason so an identical blind retry cannot slip through.
+    #[tokio::test]
+    async fn confirm_denies_unattended_with_a_reflection_reason() {
+        let outcome = policy(PermissionMode::Allow)
+            .authorize("bash", r#"{"command":"git clean -fd"}"#, None)
+            .await;
+        assert!(matches!(&outcome, PermissionOutcome::Deny { reason }
+            if reason.contains("Do not retry the identical call")));
+    }
+
+    /// Safe commands keep the zero-friction path: Allow mode runs them
+    /// without any prompt.
+    #[tokio::test]
+    async fn safe_commands_fall_through_untouched() {
+        let outcome = policy(PermissionMode::Allow)
+            .authorize("bash", r#"{"command":"cargo test --workspace"}"#, None)
+            .await;
+        assert_eq!(outcome, PermissionOutcome::Allow);
+    }
+
+    /// Workspace-bounded destruction is Low: it runs, Prompt mode's gate
+    /// still gets its say.
+    #[tokio::test]
+    async fn low_bounded_commands_keep_mode_semantics() {
+        let outcome = policy(PermissionMode::Allow)
+            .authorize("bash", r#"{"command":"rm build artifacts"}"#, None)
+            .await;
+        assert_eq!(outcome, PermissionOutcome::Allow);
+    }
+
+    /// The risk stage only touches bash; other tools are unaffected.
+    #[tokio::test]
+    async fn non_bash_tools_skip_the_risk_stage() {
+        let outcome = policy(PermissionMode::Allow)
+            .authorize("write_file", "~/target", None)
+            .await;
+        assert_eq!(outcome, PermissionOutcome::Allow);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         PermissionMode, PermissionOutcome, PermissionPolicy, PermissionPromptDecision,
@@ -212,6 +429,9 @@ mod tests {
             .contains("rm")
             .then(|| "the command looks destructive".to_string())
     }
+    /// Test double for a `PromptGate`: the `Option` shape is the gate
+    /// contract itself, so always-Some is deliberate here.
+    #[allow(clippy::unnecessary_wraps)]
     fn gate_flags_everything(_tool: &str, _input: &str) -> Option<String> {
         Some("always confirm".to_string())
     }

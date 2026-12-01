@@ -32,7 +32,7 @@
 > | §26 记忆 / 会话 / 项目上下文 | P0+P1 落地 | P0 当前请求保护 + 任务归请求 + mission 让位（`dad8298`）；P1 cwd/provider 元数据 + 任务账本落盘恢复 + 项目上下文刷新（2026-11-30，见 `roadmap-designs-pending.md` §26 末）；P2 摘要开关与复用；真机冒烟待陪测 |
 > | §27 分级上下文注入与能力分层 | P0-P4 落地 | P0 manifest+hash 去重（`dad8298`）；P1 章节索引+请求命中加载（实测 -84%）；P2 deferred schema+search_tools；P3 提醒封顶+冷却；P4 能力矩阵+权限不变量（2026-12-01，见 designs-pending §27 末）；真机陪测待做 |
 > | §28 搜索与网页工具升级 | P0 落地 | URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算已落地（2026-11-30，见 `roadmap-designs-pending.md` §28 末）；下一步 P1：capability 注册表 / 退避与 Retry-After / robots 与缓存 / 站点适配器 |
-> | §29 jcode 借鉴（命令风险瀑布 / 重试回滚 / 压缩数值） | 调研定案 | 29.1 命令风险分级器 → 29.2 重试输出回滚（hf 已确认 UI 重复缺口）→ 29.3 图像 token 计费核对 |
+> | §29 jcode 借鉴（命令风险瀑布 / 重试回滚 / 压缩数值） | 29.1 已落地 | 命令风险分级器已落地（2026-12-01：runtime `command_risk.rs` 双语法分级 + `authorize` 风险阶段，Catastrophic 全模式绝对拒、Confirm Allow 也问，见 designs-pending §29.1 末）；29.2 重试输出回滚（hf 已确认 UI 重复缺口）→ 29.3 图像 token 计费核对 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |

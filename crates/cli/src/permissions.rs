@@ -11,7 +11,7 @@ use std::pin::Pin;
 
 use runtime::{
     escapes_workspace, PermissionMode, PermissionPolicy, PermissionPromptDecision,
-    PermissionPrompter, PermissionRequest,
+    PermissionPrompter, PermissionRequest, RiskContext,
 };
 
 use crate::AgentRuntime;
@@ -158,6 +158,13 @@ pub(crate) fn permission_policy_for_mode_in(
             .with_tool_mode("generate_image", PermissionMode::Prompt)
             .with_prompt_gate(workspace_write_gate(workspace)),
     };
+
+    // §29.1: install the blast-radius context so every mode runs bash calls
+    // through the deterministic risk stage — `full`/`loop` included. This is
+    // the invariant that closes "Allow mode permits anything": catastrophic
+    // commands deny before mode dispatch, ambiguous ones stop for a human.
+    // The Deny-default modes keep it too (harmless: they already refuse).
+    let base = base.with_command_risk(RiskContext::from_env(Some(workspace.to_path_buf())));
 
     // The Deny-default modes must still reach read-only MCP tools; Allow modes
     // already permit them, so adding them again is a harmless no-op there.
@@ -407,6 +414,76 @@ impl PermissionPrompter for SpecPrompter {
                 ),
             }
         })
+    }
+}
+
+/// §29.1 invariant tests: the blast-radius stage must bind every mode the
+/// policy builder can produce, `full`/`loop` included.
+mod risk_invariant_tests {
+    use super::permission_policy_for_mode_in;
+    use runtime::{
+        PermissionOutcome, PermissionPromptDecision, PermissionPrompter, PermissionRequest,
+    };
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+
+    struct RejectingPrompter;
+    impl PermissionPrompter for RejectingPrompter {
+        fn decide<'a>(
+            &'a mut self,
+            _request: &'a PermissionRequest,
+        ) -> Pin<Box<dyn Future<Output = PermissionPromptDecision> + 'a>> {
+            Box::pin(async move {
+                PermissionPromptDecision::Deny {
+                    reason: "rejected".to_string(),
+                }
+            })
+        }
+    }
+
+    fn policy(mode: &str) -> runtime::PermissionPolicy {
+        let workspace = Path::new("/work/project");
+        permission_policy_for_mode_in(mode, &[], workspace)
+    }
+
+    /// Catastrophic commands deny in `full` (Allow) mode — the historic gap
+    /// where the model could `rm -rf ~` unattended is closed.
+    #[tokio::test]
+    async fn catastrophic_denies_in_full_mode() {
+        let outcome = policy("full")
+            .authorize("bash", r#"{"command":"rm -rf ~"}"#, None)
+            .await;
+        assert!(matches!(&outcome, PermissionOutcome::Deny { reason }
+            if reason.contains("no permission mode can unlock")));
+    }
+
+    /// The same tier denies in `loop`, the autonomous full-permission drive.
+    #[tokio::test]
+    async fn catastrophic_denies_in_loop_mode() {
+        let outcome = policy("loop")
+            .authorize("bash", r#"{"command":"remove-item -recurse -force C:\\"}"#, None)
+            .await;
+        assert!(matches!(outcome, PermissionOutcome::Deny { .. }));
+    }
+
+    /// Ambiguous (Confirm-tier) commands stop for a human even in `full`:
+    /// a prompter is consulted with the blast-radius explanation.
+    #[tokio::test]
+    async fn ambiguous_commands_prompt_even_in_full_mode() {
+        let outcome = policy("full")
+            .authorize("bash", r#"{"command":"git clean -fd"}"#, Some(&mut RejectingPrompter))
+            .await;
+        assert!(matches!(outcome, PermissionOutcome::Deny { .. }));
+    }
+
+    /// Safe commands keep the zero-friction path in `full` mode.
+    #[tokio::test]
+    async fn safe_commands_run_unattended_in_full_mode() {
+        let outcome = policy("full")
+            .authorize("bash", r#"{"command":"cargo build --release"}"#, None)
+            .await;
+        assert_eq!(outcome, PermissionOutcome::Allow);
     }
 }
 

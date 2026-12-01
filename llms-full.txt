@@ -137,7 +137,7 @@ hf init [--force]                                 在当前目录生成 AGENTS.m
 hf --provider NAME models [--balance]             provider 自举：列模型、报当前模型上下文窗口，发现的模型回写进 ~/.heartflow/provider.toml 目录；--balance 才查余额（省额度）
 hf system-prompt [--cwd PATH] [--date YYYY-MM-DD] 打印系统提示词
 hf capabilities                                 打印能力矩阵（§27 P4）：system 保证 vs agent 判断，每条附代码位置
-hf acp                                            服务一条 ACP v1 stdio 连接（§20）：Zed/T3 Code/Orca/JetBrains/自研 GUI 等 ACP 客户端驱动 hf 作为 agent；权限由客户端裁决（acp 模式），stdout 纯 JSON-RPC，日志走 stderr
+hf acp                                            服务一条 ACP v1 stdio 连接（§20）：Zed/T3 Code/Orca/JetBrains/自研 GUI 等 ACP 客户端驱动 hf 作为 agent；prompt 支持文本 + 图像 + 内嵌文本资源块，权限由客户端裁决（acp 模式），stdout 纯 JSON-RPC，日志走 stderr
 hf -v | -V | --version                            打印版本号
 ```
 
@@ -150,7 +150,7 @@ hf -v | -V | --version                            打印版本号
 - **交互式**：无参数或 `hf chat` 打开 REPL（唯一能弹确认的模式）。
 - **恢复**：`hf --resume[=PATH] [--run "/cmd"]` 重开已存会话（省略 PATH 进选择器；值形式必须用 `=`）。
 - **单次**：`hf -p "TEXT"` 是 `hf prompt "TEXT"` 的短写法（参数、stdin 语义完全一致）。
-- **非交互**：子命令（prompt/search/…）绝不阻塞等人。因无 tty 应答确认，`prompt` 在 `HEARTFLOW_PERMISSION_MODE` 的权限模式下跑工具，默认 `full`（自动放行）；无人值守只读管道设 `HEARTFLOW_PERMISSION_MODE=read-only`。
+- **非交互**：子命令（prompt/search/…）绝不阻塞等人。因无 tty 应答确认，`prompt` 在 `HEARTFLOW_PERMISSION_MODE` 的权限模式下跑工具，默认 `full`（自动放行）；无人值守只读管道设 `HEARTFLOW_PERMISSION_MODE=read-only`。例外：**命令风险分级（§29.1）在所有模式下生效**——`full`/`loop` 也不放行毁家目录/文件系统根/凭据存储的命令（绝对拒绝，任何确认不解锁），爆炸半径无法静态判定的破坏性命令（如 `git clean -fd`）在无人值守下拒绝并要求模型收窄目标或说明理由，同一命令盲目重试会再次被拒。
 
 | 退出码 | 含义 |
 |--------|------|
@@ -836,7 +836,7 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。
 
 > **状态总览（2026-11-30）**：
 > | 工作流 | 状态 | 下一动作 |
@@ -854,7 +854,7 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 > | §17 子 agent 竞态编辑保护 | 三层设计定案 | E1 文件锁基建 → E2 接入三写工具 |
 > | §18 会话回溯 / 自动命名 / 调度治理 | 调研定案 | S1 `session_search`/`session_read` 工具壳 |
 > | §19 压缩可恢复性 | P0 压缩前归档已实施 | P2 运行中落盘 → P3 摘要指针 |
-> | §20 ACP / 终端状态协议 / 结构化输出 | P1+P2 落地 | `hf acp`（ACP v1，客户端裁决权限 + acp 权限模式）与 `hf prompt --jsonl` 已落地（2026-11-30，见 designs-pending §20 末）；P3 OSC 7501 → P4 `--json` 补齐 → P5 观察项 |
+> | §20 ACP / 终端状态协议 / 结构化输出 | P1+P2 落地 | `hf acp`（ACP v1，客户端裁决权限 + acp 权限模式）与 `hf prompt --jsonl` 已落地（2026-11-30，见 designs-pending §20 末）；2026-12-01 对照 codex-acp/SDK 源码加固：session/cancel 在飞可达、回合上下文五 host 单源（REPL/TUI/ACP/one-shot/worker）、prompt 图像+内嵌资源、回放不丢文本块；P3 OSC 7501 → P4 `--json` 补齐 → P5 观察项 |
 > | §21 发布资产命名统一 | 迁移方案 | V0 冻结，V1 双写待排期 |
 > | §22 外部 agent 桥梁与接口统一 | 事件接缝已通 | 配置/传输两条接缝零代码；事件接缝（ACP+JSONL）随 §20 P1+P2 落地（2026-11-30），magpie/Orca/T3 的被驱动面全通 |
 > | §24 长回答静默截断 | P1 落地 | 四条路径（OpenAI/Anthropic × 流式/非流）映射 finish_reason/stop_reason → Truncated，通知在 MessageStop 前仅发一次、文案可行动（2026-11-30）；P2 usage 显示 out N/上限 → P3 预算评估 |
@@ -862,6 +862,7 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 > | §26 记忆 / 会话 / 项目上下文 | P0+P1 落地 | P0 当前请求保护 + 任务归请求 + mission 让位（`dad8298`）；P1 cwd/provider 元数据 + 任务账本落盘恢复 + 项目上下文刷新（2026-11-30，见 `roadmap-designs-pending.md` §26 末）；P2 摘要开关与复用；真机冒烟待陪测 |
 > | §27 分级上下文注入与能力分层 | P0-P4 落地 | P0 manifest+hash 去重（`dad8298`）；P1 章节索引+请求命中加载（实测 -84%）；P2 deferred schema+search_tools；P3 提醒封顶+冷却；P4 能力矩阵+权限不变量（2026-12-01，见 designs-pending §27 末）；真机陪测待做 |
 > | §28 搜索与网页工具升级 | P0 落地 | URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算已落地（2026-11-30，见 `roadmap-designs-pending.md` §28 末）；下一步 P1：capability 注册表 / 退避与 Retry-After / robots 与缓存 / 站点适配器 |
+> | §29 jcode 借鉴（命令风险瀑布 / 重试回滚 / 压缩数值） | 29.1 已落地 | 命令风险分级器已落地（2026-12-01：runtime `command_risk.rs` 双语法分级 + `authorize` 风险阶段，Catastrophic 全模式绝对拒、Confirm Allow 也问，见 designs-pending §29.1 末）；29.2 重试输出回滚（hf 已确认 UI 重复缺口）→ 29.3 图像 token 计费核对 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |

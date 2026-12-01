@@ -769,6 +769,17 @@ jcode `crates/jcode-command-risk`（2833 行，起源 issue #604：模型执行 
 
 **hf 对应现状**：权限门只有 Prompt/Allow 分支（`authorize`，Allow 永不查 gate），无爆炸半径分级、无绝对拒绝路径清单、无反思回合。借鉴落点：runtime 侧确定性 pre-exec 分级器（零网络零模型，Safe 路径零开销），与现有权限门互补——**Allow 模式下 Catastrophic 仍拒**（当前 Allow 无条件放行正是「某模式没约束住某操作」的已知语义）。落点候选 `crates/runtime/src/command_risk.rs`。
 
+**【已落地 2026-12-01】**`crates/runtime/src/command_risk.rs`（~600 行含 12 测试）+ `permissions.rs` 风险阶段（6 测试）+ CLI 不变量测试（4 测试）。与设计稿的差异与要点：
+
+- **双语法**：hf 的 bash 工具 Windows 默认跑 pwsh（`resolve_shell`），分类器同时覆盖 POSIX 与 PowerShell（`remove-item`/`ri`/`del`/`erase`/`rd`/`clear-content`/`format-volume` 等别名族 + `iex` 不透明），词法器对两种语法共用（引号保护、`&&`/`||`/`;`/`|`/`&` 分段、`>`/`>>`/`2>`/`&>` 重定向目标提取）。
+- **wrapper 展开**按「动词前的机器件」启发式：wrapper 本身、flag、数值时长（`timeout 10 rm`）、`env` 赋值全部跳过直到真动词（比 jcode 的逐 wrapper flag 表更粗但覆盖 `timeout 10` 这类位置参数场景）。
+- **授权阶段两段式**：`PermissionPolicy::command_risk_stage`（同步定级）→ `authorize`（异步处置）。Catastrophic 全模式绝对拒（含 `full`/`loop`/`acp`）；Confirm **绕过 prompt gate 直接问 prompter**（gate 的 `is_dangerous_command` 形状检查弱于爆炸半径分析，不能让它 auto-allow 放行 Confirm 级）；无人值守 Confirm 拒绝并附反思文案（盲重试必再拒）。Safe/Low 走原模式语义零变化。
+- **上下文安装**：`PermissionPolicy::with_command_risk(RiskContext)`，CLI `permission_policy_for_mode_in` 全模式统一安装（workspace + HOME/USERPROFILE）；runtime 直用（无 context）保持旧行为，既有测试零改动。
+- **Windows 路径坑（实测发现）**：`Path::is_absolute()` 对 `/opt/...`（无盘符）在 Windows 返回 false，POSIX 风格绝对路径会掉进相对分支被误判「工作目录内」——绝对性判断改文本判定（`/` 前缀或 `x:` 盘符）；工作目录内判定用 `==` 或 `前缀 + "/"`，裸前缀会把 `/work/project2` 误判进 `/work/project`。
+- 平摊层：`/dev/null`/`nul` 重定向 Safe、`/tmp` 前缀 Low、工作目录内 Low、`~`/`$HOME`/`${HOME}` 展开。
+- 已知边界（诚实声明）：PowerShell `-EncodedCommand`、`pwsh -File` 外部脚本、`env -u VAR cmd` 的变量名不做特殊处理（前两类语义上仍落 Confirm/不透明，第三类可能 Safe——罕见，记为观察项）；glob 判定只看展开父目录。
+- 真机验证：纯函数 + 授权层 22 测试全绿；**端到端冒烟（真模型跑危险命令被拒）未做**，列入陪测。
+
 ### 29.2 重试输出回滚（hf 已确认缺口）
 
 jcode `crates/jcode-provider-core/src/attempt_tracker.rs`：重试循环重放请求前，按 attempt 记录「是否已有 replay-visible 事件流出」（文本 delta、tool_use、thinking 等 14 类算可见；TokenUsage/ConnectionType 等覆盖型状态事件不算），若可见则先发 `StreamEvent::RetryRollback` 让**消费者丢弃部分输出**再收重放，防止 UI 重复。同时保留 no-retry-after-output 护栏：工具在流中执行（有副作用）的路径不重试。

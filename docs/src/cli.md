@@ -33,7 +33,7 @@ hf -v | -V | --version                            打印版本号
 - **交互式**：无参数或 `hf chat` 打开 REPL（唯一能弹确认的模式）。
 - **恢复**：`hf --resume[=PATH] [--run "/cmd"]` 重开已存会话（省略 PATH 进选择器；值形式必须用 `=`）。
 - **单次**：`hf -p "TEXT"` 是 `hf prompt "TEXT"` 的短写法（参数、stdin 语义完全一致）。
-- **非交互**：子命令（prompt/search/…）绝不阻塞等人。因无 tty 应答确认，`prompt` 在 `HEARTFLOW_PERMISSION_MODE` 的权限模式下跑工具，默认 `full`（自动放行）；无人值守只读管道设 `HEARTFLOW_PERMISSION_MODE=read-only`。
+- **非交互**：子命令（prompt/search/…）绝不阻塞等人。因无 tty 应答确认，`prompt` 在 `HEARTFLOW_PERMISSION_MODE` 的权限模式下跑工具，默认 `full`（自动放行）；无人值守只读管道设 `HEARTFLOW_PERMISSION_MODE=read-only`。例外：**命令风险分级（§29.1）在所有模式下生效**——`full`/`loop` 也不放行毁家目录/文件系统根/凭据存储的命令（绝对拒绝，任何确认不解锁），爆炸半径无法静态判定的破坏性命令（如 `git clean -fd`）在无人值守下拒绝并要求模型收窄目标或说明理由，同一命令盲目重试会再次被拒。
 
 | 退出码 | 含义 |
 |--------|------|
