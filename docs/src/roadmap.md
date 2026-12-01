@@ -38,6 +38,7 @@
 > | §32 界面折叠与输出详略 | 调研定案（Claude Code view modes 语义 + hf fold 基建现状） | D32.1–D32.3 裁决后实施（详略三档渲染投影 / transcript 覆盖层 / 折叠计数 / diff stat 行） |
 > | §33 记忆生命周期（block 化 / 四操作 / 审计） | P0+P1 落地（2026-12-01：P0 MEMORY.md 三区 persona/human/project 解析 + memory_append/replace 两工具注册为 Prompt-gated writers；P1 四操作集齐——新增 memory_delete，ADD 附 FTS5 trigram 相似候选冲突提示，UPDATE 附更富者胜检查，全部写入 heartflow.db memory_history 审计表 mem0 同构字段；store SCHEMA v4，NOOP=不调用） | P2 条目化 top-K 注入 + 变更回放；C 组长期记忆候选已改判 |
 > | §34 content 清洗与压缩（正文判定 / 块级选择） | P0 落地（2026-12-01：web_fetch 硬截断改块级选择——首尾块保底 + query 词频交集偏置 / 无 query 均匀步进，省略处打标；三单测） | P1 DOM + link density + metadata → P2 fallback 择优 |
+> | §35 REPL 非阻塞化与流式可见性 | 部分落地（2026-12-01：压缩抖动根因已修——滞回闸 gate 触发与 compact_with 执行解耦，preserve 尾巴超阈值不再逐边界重触发；双会话 journal 实证入档 designs-pending §35） | P0 流式可输入 + thinking 计数 → P1 分析类输出契约 → P2 读取粒度 + subagent 合流 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |

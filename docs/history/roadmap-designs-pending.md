@@ -1070,3 +1070,21 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 **P0 落地记录（2026-12-01，同日 commit）**：`crates/tools/src/web.rs`——`MAX_TEXT_CHARS` 超限时不再 `take(头部)`，改 `select_blocks_by_budget`：空行切块、首尾块永远保留（文档开头 + 结论/基准表正是旧截断丢的部分）、`WebFetchInput` 新增可选 `query`（查询目的），有 query 时 middle 块按词频交集分数降序入预算（RECOMP 抽取式降级，零新依赖），无 query 时均匀步进采样保分布；省略处插 `[… omitted …]` 标记 + 尾注提示传 query 偏置；`truncated` 语义不变。三单测：query 偏置保首尾 / 无 query 保首尾与 spread / 短文透传。spec 描述与 schema 同步（query 字段）。
 
 **来源（2026-12-01 核实）**：trafilatura 官方 evaluation 文档（990 文档基准表）；edenai「Prompt Compression Comparison: LLMLingua vs RECOMP」横评；arXiv 2610.21165 / 2509.19228 / 2304.08467 / 2307.06945；brightdata「LLM-Ready Markdown Fetch Tools 2026」（reader 免费额度 20 RPM 佐证服务形态）；本仓 `web.rs:16/:196-197/:755-767`。
+## 35. REPL 非阻塞化与流式可见性：阻塞输入、思考黑盒、steer 死代码（2026-12-01 批次，双会话 journal 实证，未落地）
+
+**实证回溯**：两个「分析一下项目」会话（`1796137631050-10816` / `1796120202470-10116`）同型终局：109 秒内 90 次工具调用（read 52 + bash 38）、assistant 全程 0 条文本、读完 `runtime/main.cpp` 后进入最终综合响应，provider 长思考期间 journal 零新增、REPL 完全无法输入——用户感知「每次到这就卡住」。磁盘证据链：history.txt 23:07:10 输入记录、compaction-stats 23:08:59 更新（回合边界后压缩执行）、journal 22:42 后静默。流层有 120s 空闲看门狗 + 2 次重试（约 6 分钟后报错返回），但用户等不到。
+
+**hf 现状（一手核实）**：
+- `turn.rs`：`AgentEvent::Steered` 分支注释原文 "the blocking REPL cannot type mid-turn"——steer 邮箱在 CLI 是死代码，仅 TUI/编排器可用。
+- thinking delta 已进 journal block 类型（`thinking` 块存在），但 CLI 流式渲染不展示思考过程，长 reasoning 阶段界面零反馈。
+- compaction 抖动根因已修（滞回闸，同批 commit）：`max_estimated_tokens = 10_000` 默认 + 无窗口配置走 AbsoluteMax，preserve 尾巴超阈值时逐边界重触发；lifetime stats 曾达 27k 事件×均删 2.8 条。
+
+**方案设计**：
+1. **P0 流式期间可输入**：流式消费循环（spinner 循环）内并入 crossterm 事件 poll——Esc 触发取消（复用 CancellationToken，已有路径），可打印字符缓冲入 steer 邮箱（runtime `steer_mailbox` 已存在，§11.2 语义），回合边界 drain。阻塞 REPL 的行编辑器状态机与流式渲染互斥，需处理 ANSI 光标重绘与 IME 提交窗口。
+2. **P0 thinking 可视化**：thinking delta 计数进 spinner 状态（「thinking… N tok」），已有 thinking 块累计即可，不动渲染管线；完整思考流回放留给 T1 折叠投影（§32 已设计）。
+3. **P1 输出契约**：系统提示词 T1 注入「分析/调研类任务须在工具循环中分段输出中间结论」——把会话实证的行为缺陷（90 次工具调用零文本）转化为注入契约；配合 §33 记忆 block 化的项目区记录「该项目分析进度」。
+4. **P2 任务编排**：read_file 读取粒度契约（禁止 60 行逐段翻页，单文件 ≤454 行须整读）进 T2 按需注入或工具 spec 描述；与 §30 subagent 设计合流——大项目分析应派发 subagent 而非主循环翻页。
+
+**明确不做**：REPL 全量异步重写（crossterm 事件循环与行编辑器整体重构，收益/风险比差，P0 最小并入即可）；steer 的回合中途打断注入（只在安全边界 drain，沿用 §11.2 裁决）；thinking 全文渲染进主输出流（干扰 markdown 块管线）。
+
+**分相**：P0 输入 + thinking 计数 → P1 输出契约注入 → P2 读取粒度 + subagent 合流。验收：长 reasoning 会话中可 Esc 中断、可键入 steer、spinner 显示思考计数；分析任务出现中间小结。
