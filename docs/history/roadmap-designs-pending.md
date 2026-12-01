@@ -224,7 +224,7 @@ enum CredentialSource {
 **现状盘点（源码实证）**：
 - 检索后端**已存在**：`heartflow-store`（SQLite + FTS5 trigram，CJK 免分词）已覆盖全部历史会话的全文检索、token 用量分析（`store/src/lib.rs`）；`hf search` CLI 子命令已接——**但只是操作者命令，不在 `mvp_tool_specs` 工具面**，agent 自己无法调用。
 - 会话：快照 + 活跃段 + 压缩归档（`sessions/<id>.json` / `<id>.jsonl` / `archive/<id>/`；段写入端待 P1）+ `/sessions [F]`/`/open N|TOPIC`（以**开场消息主题**截断为名，无生成式标题）。
-- 任务：jobs 已有 wall-clock watchdog（默认 30min）+ slots 并发 + timeout 事件（jobs.rs:488-527）；bash 工具有 `timeout` + `run_in_background`；mission criterion 有 `CRITERION_COMMAND_TIMEOUT`。缺：前台命令超时**转后台**语义、任务耗时在 UI 的显式呈现、TUI 的 schedule drain（KI-005）。
+- 任务：jobs 已有 wall-clock watchdog（默认 30min）+ slots 并发 + timeout 事件（jobs.rs:488-527）；bash 工具有 `timeout` + `run_in_background`；mission criterion 有 `CRITERION_COMMAND_TIMEOUT`。~~缺：前台命令超时**转后台**语义、任务耗时在 UI 的显式呈现~~（2026-12-01 S3 批补齐，见 A1/A2 ✅ 标注）、TUI 的 schedule drain（KI-005）。
 - 记忆：reflections 是 plan 环专属自动注入；无 agent 自主的跨会话 memory 工具。
 
 **外部对标（2026-11-27 调研，官方文档优先）**：
@@ -238,8 +238,8 @@ enum CredentialSource {
 **设计定案（三面，全部轻量、复用现有存储）**：
 
 1. **任务计时与并行不阻塞（A 面）**：
-   - A1 前台转后台（对标 Claude Code）：bash 前台命令到 timeout 不终止——转 `run_in_background` 语义继续跑，job registry 记账，回合边界以系统事件通知完成/超时；sleep 类命令除外。
-   - A2 计时可见：回合内每工具耗时入 usage 行；job/mission 剩余 wall 预算在状态呈现（watchdog 已有，缺的是把剩余时间给人看）。
+   - ✅ A1 前台转后台（对标 Claude Code；2026-12-01 落地，`bash.rs::execute_foreground`）：bash 前台命令到 wall-clock timeout **不再杀树**——partial 输出留作证据，reader 线程/子进程移交 detached finalizer 续收进 bg log，status sidecar 走既有 `BackgroundTaskStatus`（`running`→`exited`+exit code），工具结果附通知教模型 `read_file` 轮询 sidecar；`return_code_interpretation="timeout_backgrounded"` + `assistant_auto_backgrounded=true` 可程序化识别。idle hang（挂死）仍杀树——挂死不是慢。`HEARTFLOW_BASH_TIMEOUT_BACKGROUND=0` 回退旧杀路径（tree sweep 测试锁定）。实现注意：前台等待从 tokio `timeout(join!)` 重写为 std 线程 wait+`recv_timeout`（块内转换要求 reader 线程存活保管道不破）；sleep 类例外未做（转后台对等待型命令无害且轮询契约已教，保持契约单一）。
+   - ✅ A2 计时呈现（2026-12-01 落地，第一层）：REPL `ToolResult` 行与 TUI 状态条**已有**单工具耗时（`AgentEvent::ToolResult.duration_ms`，executor 计时早就在）；本批补 **TUI transcript 行**——`Item::Tool` 增 `duration_ms` 字段，头行渲染 `· \`bash\` done (2.3s)`，滚动可见不被状态条覆盖。job/mission 剩余 wall 预算呈现仍缺（watchdog 已有，缺的是把剩余时间给人看）。
    - A3 调度不堵主循环：TUI schedule drain 接线（KI-005 修复方向）+ 周期 tick 臂；并行等待统一走「完成事件在回合边界投递」，不在事件循环里轮询阻塞。
 2. **会话回溯工具（B 面，本批核心）**：
    - B1 `session_search(query, limit, filter)` 原生工具：**直接复用 store FTS5**——后端零新依赖，只加工具壳 + 结果截断（每命中至多 N 行上下文，总预算封顶防撑爆上下文）。只读。

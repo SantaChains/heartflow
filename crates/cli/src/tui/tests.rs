@@ -1397,7 +1397,7 @@ fn render_cache_invalidates_on_transcript_push() {
 fn render_cache_invalidates_on_fold_toggle() {
     let mut app = App::new();
     // 50 lines exceeds the default inline threshold, so it starts folded.
-    app.push_tool("bash".to_string(), false, &"line\n".repeat(50));
+    app.push_tool("bash".to_string(), false, &"line\n".repeat(50), Some(1_250));
     // A tall backend keeps the marker row visible even once expanded (the
     // marker + all 50 body rows fit), so the assertion reads the marker.
     let folded = render_app_rows(&app, 60, 60);

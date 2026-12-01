@@ -20,11 +20,14 @@ pub(super) enum Item {
     Thinking { text: String, expanded: bool },
     /// A tool result. `output` retains the full body so `expanded` can flip
     /// without re-fetching; `expanded` seeds from the length heuristic.
+    /// `duration_ms` is the tool's own executor time (§15 A2 命令计时呈现);
+    /// `None` for results interrupted before completion.
     Tool {
         name: String,
         is_error: bool,
         output: Vec<String>,
         expanded: bool,
+        duration_ms: Option<u64>,
     },
 }
 
@@ -105,11 +108,15 @@ pub(super) fn render_items(items: &[Item]) -> Vec<Line<'static>> {
                 is_error,
                 output,
                 expanded,
+                duration_ms,
             } => {
+                let took = duration_ms
+                    .map(|ms| format!(" ({})", crate::turn::fmt_duration(ms)))
+                    .unwrap_or_default();
                 let head = if *is_error {
-                    format!("✘ `{name}` failed")
+                    format!("✘ `{name}` failed{took}")
                 } else {
-                    format!("· `{name}` done")
+                    format!("· `{name}` done{took}")
                 };
                 let hint = match (*expanded, output.len()) {
                     (_, 0) => String::new(),
@@ -242,10 +249,45 @@ mod tests {
             is_error: false,
             output: vec![String::from("out")],
             expanded: false,
+            duration_ms: Some(2_340),
         };
         assert!(item.is_process());
         assert!(item.toggle());
         assert!(matches!(item, Item::Tool { expanded: true, .. }));
+    }
+
+    /// §15 A2: the transcript head row carries the tool's own executor time,
+    /// so "was this command slow" is answerable by scrolling, not by catching
+    /// the transient status note.
+    #[test]
+    fn tool_head_row_carries_duration() {
+        let item = Item::Tool {
+            name: String::from("bash"),
+            is_error: false,
+            output: vec![],
+            expanded: false,
+            duration_ms: Some(2_340),
+        };
+        let lines = render_items(std::slice::from_ref(&item));
+        assert!(
+            lines[0].spans[0].content.contains("done ("),
+            "{:?}",
+            lines[0]
+        );
+
+        let interrupted = Item::Tool {
+            name: String::from("bash"),
+            is_error: true,
+            output: vec![],
+            expanded: false,
+            duration_ms: None,
+        };
+        let lines = render_items(std::slice::from_ref(&interrupted));
+        assert!(
+            !lines[0].spans[0].content.contains("("),
+            "interrupted results carry no fabricated timing: {:?}",
+            lines[0]
+        );
     }
 
     #[test]

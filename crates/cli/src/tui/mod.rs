@@ -1018,7 +1018,7 @@ impl App {
                 ..
             } => {
                 self.running_tool = None;
-                self.push_tool(name.clone(), *is_error, output);
+                self.push_tool(name.clone(), *is_error, output, *duration_ms);
                 if let Some(ms) = duration_ms {
                     self.status_note = format!(
                         "`{name}` {} in {}",
@@ -1123,7 +1123,13 @@ impl App {
 
     /// Record a tool result as a foldable transcript item. Short outputs start
     /// expanded; longer ones collapse to a one-line marker (Tab toggles).
-    fn push_tool(&mut self, name: String, is_error: bool, output: &str) {
+    fn push_tool(
+        &mut self,
+        name: String,
+        is_error: bool,
+        output: &str,
+        duration_ms: Option<u64>,
+    ) {
         let lines: Vec<String> = output
             .trim_end_matches('\n')
             .lines()
@@ -1135,6 +1141,7 @@ impl App {
             is_error,
             output: lines,
             expanded,
+            duration_ms,
         });
         self.transcript_version += 1;
     }

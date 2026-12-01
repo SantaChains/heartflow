@@ -1,16 +1,14 @@
 use std::env;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command as TokioCommand;
-use tokio::runtime::Builder;
-use tokio::time::timeout;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BashCommandInput {
@@ -91,9 +89,7 @@ fn execute_bash_inner(
     if input.run_in_background.unwrap_or(false) {
         return spawn_background(&program, &args, &wrapped, &input);
     }
-
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(execute_bash_async(input, wrapped, idle))
+    execute_foreground(input, wrapped, idle)
 }
 
 /// Foreground-command timeout ceiling; the model may override it per call.
@@ -108,74 +104,91 @@ const MAX_STREAM_BYTES: usize = 512 * 1024;
 
 use crate::epoch_ms as now_ms;
 
-/// Arm the idle watchdog: a task that polls the silence window and, on
-/// expiry, flips `hung` and kills the child by pid. Returns the shared state
-/// (`beat` stamped by the stream readers, `hung` consumed after the join).
-/// Poll runs at a quarter of the threshold, clamped to a sane floor/ceiling,
-/// so detection latency stays a fraction of the configured silence window
-/// (the reference implementation trips a 41s idle within ~5s).
+/// Arm the idle watchdog in thread form: polls the silence window and, on
+/// expiry, flips `hung` and kills the child by pid. The beat is stamped by
+/// the stream readers; `stop` retires the watchdog the moment the main loop
+/// has a resolution (completed / timed out / converted), closing the window
+/// where a late poll would kill an exited (or recycled) pid. Poll runs at a
+/// quarter of the threshold, clamped to a sane floor/ceiling, so detection
+/// latency stays a fraction of the configured silence window (the reference
+/// implementation trips a 41s idle within ~5s).
 fn arm_idle_watchdog(
     idle: Duration,
     pid: u32,
-) -> (
-    Arc<std::sync::atomic::AtomicU64>,
-    Arc<std::sync::atomic::AtomicBool>,
-    tokio::task::JoinHandle<()>,
+    beat: Arc<std::sync::atomic::AtomicU64>,
+    hung: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let beat = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
-    let hung = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    use std::sync::atomic::Ordering;
     let poll = idle
         .mul_f64(0.25)
         .clamp(Duration::from_millis(50), Duration::from_secs(1));
-    let beat_task = Arc::clone(&beat);
-    let hung_task = Arc::clone(&hung);
     let threshold_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
-    let handle = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(poll).await;
-            if hung_task.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            let silent_ms =
-                now_ms().saturating_sub(beat_task.load(std::sync::atomic::Ordering::Relaxed));
-            if silent_ms >= threshold_ms {
-                hung_task.store(true, std::sync::atomic::Ordering::Relaxed);
-                terminate_by_pid(pid);
-                return;
-            }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(poll);
+        if hung.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let silent_ms = now_ms().saturating_sub(beat.load(Ordering::Relaxed));
+        if silent_ms >= threshold_ms {
+            hung.store(true, Ordering::Relaxed);
+            terminate_by_pid(pid);
+            return;
         }
     });
-    (beat, hung, handle)
 }
 
-/// Read one child stream up to [`MAX_STREAM_BYTES`], then keep draining and
-/// counting the rest. Draining is required: a stalled pipe would block the
-/// child forever and turn the timeout into the only exit. Every arriving
-/// chunk stamps `beat` — the liveness signal the idle watchdog consumes
-/// (`codexmon` / `IdleWatchdog` pattern: a process being alive is not liveness;
-/// arrival of output is).
-async fn read_stream_bounded<S: tokio::io::AsyncRead + Unpin>(
-    mut stream: S,
+/// Per-stream capture shared between a reader thread and the collector.
+/// `bytes` holds the bounded head, `dropped` counts everything past the cap.
+#[derive(Default)]
+struct StreamCapture {
+    bytes: Vec<u8>,
+    dropped: u64,
+}
+
+impl StreamCapture {
+    /// Decoded text plus the byte length at snapshot time — the finalizer
+    /// appends only bytes past this mark, so nothing races and nothing is lost.
+    fn snapshot(&self) -> (String, usize) {
+        (
+            with_truncation_note(strip_ansi(&decode_output(&self.bytes)), self.dropped),
+            self.bytes.len(),
+        )
+    }
+}
+
+/// Blocking bounded reader: the thread form of the old tokio `read_stream_bounded`,
+/// same drain semantics (see the test `bounded_reads_capture_head_and_count_tail`).
+/// Every arriving chunk stamps `beat` — the liveness signal the idle watchdog
+/// consumes (`codexmon` / `IdleWatchdog` pattern: a process being alive is not
+/// liveness; arrival of output is). Draining past the cap is required: a stalled
+/// pipe would block the child forever.
+fn read_stream_blocking<R: Read>(
+    mut stream: R,
     beat: &std::sync::atomic::AtomicU64,
-) -> (Vec<u8>, u64) {
-    let mut buf = Vec::with_capacity(64 * 1024);
-    let mut dropped: u64 = 0;
+    capture: Arc<Mutex<StreamCapture>>,
+) {
+    use std::sync::atomic::Ordering;
     let mut chunk = [0u8; 8192];
     loop {
-        let n = match stream.read(&mut chunk).await {
+        let n = match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        beat.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-        if buf.len() < MAX_STREAM_BYTES {
-            let take = (MAX_STREAM_BYTES - buf.len()).min(n);
-            buf.extend_from_slice(&chunk[..take]);
-            dropped += (n - take) as u64;
+        beat.store(now_ms(), Ordering::Relaxed);
+        // Lock pollution never makes the capture untrustworthy; recover the
+        // guard instead of panicking the reader thread.
+        let mut cap = capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cap.bytes.len() < MAX_STREAM_BYTES {
+            let take = (MAX_STREAM_BYTES - cap.bytes.len()).min(n);
+            cap.bytes.extend_from_slice(&chunk[..take]);
+            cap.dropped += (n - take) as u64;
         } else {
-            dropped += n as u64;
+            cap.dropped += n as u64;
         }
     }
-    (buf, dropped)
 }
 
 /// Append the omission note for a capped stream, keeping byte count honest.
@@ -564,27 +577,28 @@ fn killed_output(
     }
 }
 
-/// Assemble the tokio shell command for `wrapped`: shell resolution, UTF-8
-/// wrapping, orphan protection, credential scrubbing and console suppression.
-fn build_shell_command(wrapped: &str, disable_sandbox: bool) -> TokioCommand {
+/// Assemble the std shell command for `wrapped`: shell resolution, UTF-8
+/// wrapping, credential scrubbing and console suppression. The foreground
+/// path reaps via a dedicated waiter thread, so there is no kill-on-drop —
+/// the only kill paths are the idle watchdog and the operator opt-out
+/// timeout sweep, both deliberate.
+fn build_shell_command(wrapped: &str, disable_sandbox: bool) -> Command {
     let (program, args) = current_shell();
-    let mut command = TokioCommand::new(&program);
+    let mut command = Command::new(&program);
     for arg in args {
         command.arg(arg);
     }
     command.arg(wrapped);
-    // A timed-out or dropped future must not leave an orphaned child running.
-    command.kill_on_drop(true);
     // Credentials stay out of the child's environment, and no console window
     // flashes when the agent itself has no console. An explicit sandbox opt-out
     // is also the opt-out from scrubbing: a workflow that genuinely needs the
     // variable (e.g. `gh pr create` with `GITHUB_TOKEN`) stays reachable.
     if !disable_sandbox {
-        scrub_credential_env(command.as_std_mut());
+        scrub_credential_env(&mut command);
     }
-    inject_no_color(command.as_std_mut());
-    inject_headless_env(command.as_std_mut());
-    hide_console_window(command.as_std_mut());
+    inject_no_color(&mut command);
+    inject_headless_env(&mut command);
+    hide_console_window(&mut command);
     command
 }
 
@@ -620,97 +634,164 @@ fn inject_headless_env(command: &mut std::process::Command) {
     }
 }
 
-async fn execute_bash_async(
+/// Foreground execution, thread form. The wall-clock window covers the whole
+/// capture (child exit **and** stream EOF), exactly as the old tokio
+/// `timeout(join!(wait, stdout, stderr))` did. On expiry the command is not
+/// killed: it is converted to a background task (§15 A1 前台转后台) — partial
+/// output stays as evidence, a detached finalizer drains the rest into the
+/// background log, and the model polls the status sidecar. The idle watchdog
+/// (a *hung* command) still kills; `HEARTFLOW_BASH_TIMEOUT_BACKGROUND=0`
+/// restores the old kill-on-timeout sweep.
+fn execute_foreground(
     input: BashCommandInput,
     wrapped: String,
     idle: Option<Duration>,
 ) -> io::Result<BashCommandOutput> {
     let mut command =
         build_shell_command(&wrapped, input.dangerously_disable_sandbox.unwrap_or(false));
-
     let timeout_ms = input
         .timeout
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .min(MAX_TIMEOUT_MS);
 
-    // Bounded streaming instead of `.output()`: each stream is captured up to
-    // MAX_STREAM_BYTES. On timeout the future is dropped and kill_on_drop
-    // reaps the child, exactly as before.
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    // Captured before the join! future borrows `child`: on timeout that future
-    // is only *dropped*, and dropping a borrow does not drop the child, so the
-    // parent is still alive when the tree sweep below needs its descendants.
     let child_pid = child.id();
-    // Idle-watchdog state: `beat` is stamped by every arriving chunk on both
-    // streams; `hung` flips when the watchdog decides the command is stuck.
-    let (beat, hung, watchdog) = match (idle, child_pid) {
-        (Some(idle), Some(pid)) => {
-            let (beat, hung, handle) = arm_idle_watchdog(idle, pid);
-            (beat, hung, Some(handle))
-        }
-        _ => (
-            Arc::new(std::sync::atomic::AtomicU64::new(now_ms())),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            None,
-        ),
+
+    // One beat shared by both readers; `hung` flips when the watchdog kills;
+    // `stop` retires the watchdog once the loop has a resolution.
+    let beat = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
+    let hung = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let out_cap = Arc::new(Mutex::new(StreamCapture::default()));
+    let err_cap = Arc::new(Mutex::new(StreamCapture::default()));
+
+    // Blocking readers on dedicated threads: they survive this function when
+    // the timeout path converts to background, which is exactly what keeps
+    // the child's pipes open (dropping a read end breaks the child's writes).
+    let out_reader = {
+        // panic-ok: spawned with Stdio::piped() above; take() runs once here
+        let stream = child.stdout.take().expect("piped stdout");
+        let beat = Arc::clone(&beat);
+        let cap = Arc::clone(&out_cap);
+        std::thread::spawn(move || read_stream_blocking(stream, &beat, cap))
     };
-    // Boxed once: the join! state machine plus Child exceed clippy's
-    // large-future threshold and poll() never inspects them anyway.
-    let collected = timeout(
-        Duration::from_millis(timeout_ms),
-        Box::pin(async {
-            let stdout = read_stream_bounded(
-                // panic-ok: spawned with Stdio::piped() above; take() runs once here
-                child.stdout.take().expect("piped stdout"),
-                &beat,
-            );
-            let stderr = read_stream_bounded(
-                // panic-ok: spawned with Stdio::piped() above; take() runs once here
-                child.stderr.take().expect("piped stderr"),
-                &beat,
-            );
-            let wait = child.wait();
-            let (status_res, (out_bytes, out_dropped), (err_bytes, err_dropped)) =
-                tokio::join!(wait, stdout, stderr);
-            // A wait() error means the child vanished under us; treat as unknown
-            // status rather than failing the whole capture.
-            let status = status_res.ok();
-            (
-                status,
-                with_truncation_note(strip_ansi(&decode_output(&out_bytes)), out_dropped),
-                with_truncation_note(strip_ansi(&decode_output(&err_bytes)), err_dropped),
-            )
-        }),
-    )
-    .await;
-    // Retire the watchdog before reading `hung`: once the child is gone the
-    // task must not keep polling, or a late trip would (a) misreport a
-    // finished command as idle_timeout and (b) `terminate_by_pid` a pid the
-    // OS may already have recycled to an unrelated process. If the watchdog
-    // fired while the child was alive, `hung` is already set and the kill
-    // that broke the streams is this fix's race-free window.
-    if let Some(handle) = watchdog {
-        handle.abort();
+    let err_reader = {
+        // panic-ok: spawned with Stdio::piped() above; take() runs once here
+        let stream = child.stderr.take().expect("piped stderr");
+        let beat = Arc::clone(&beat);
+        let cap = Arc::clone(&err_cap);
+        std::thread::spawn(move || read_stream_blocking(stream, &beat, cap))
+    };
+
+    // The waiter owns the child and always blocks to completion — no orphan
+    // can be left behind by any return path.
+    let (status_tx, status_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let status = child.wait();
+        let _ = status_tx.send(status);
+    });
+
+    if let Some(window) = idle {
+        arm_idle_watchdog(
+            window,
+            child_pid,
+            Arc::clone(&beat),
+            Arc::clone(&hung),
+            Arc::clone(&stop),
+        );
     }
-    let (output, interrupted) = if let Ok(triple) = collected {
-        (triple, false)
-    } else {
-        // Sweep the whole tree before `child` is dropped: kill_on_drop
-        // reaps only the shell, leaving anything it spawned behind.
-        if let Some(pid) = child_pid {
-            kill_process_tree(pid);
+
+    // One wall-clock window over everything, like the old join!-in-timeout.
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut wait_status: Option<Option<std::process::ExitStatus>> = None;
+    let mut timed_out = false;
+    loop {
+        match status_rx.try_recv() {
+            Ok(status) => {
+                wait_status = Some(status.ok());
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                wait_status = Some(None);
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
+        if hung.load(std::sync::atomic::Ordering::Relaxed) {
+            // The watchdog killed the child; give the waiter a beat to report
+            // the exit so the hang path below can distinguish it.
+            let _ = status_rx.recv_timeout(Duration::from_secs(2));
+            if let Ok(status) = status_rx.try_recv() {
+                wait_status = Some(status.ok());
+            }
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // The loop has a resolution — retire the watchdog on every path so a late
+    // poll can never kill an exited (or, absurdly, recycled) pid, and so the
+    // backgrounded command below is never hung-kill by its own watchdog after
+    // conversion.
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    if timed_out {
+        // Conversion needs the feature not opted out (and the log must be
+        // creatable); the caller degrades to the kill path otherwise.
+        let log = if timeout_background_enabled() {
+            tempfile_log().ok()
+        } else {
+            None
+        };
+        if let Some((log_file, log_path)) = log {
+            drop(log_file);
+            // Snapshot the partial evidence before the captures move into
+            // the finalizer; bytes past the snapshot lengths are appended
+            // there.
+            let (out_partial, out_len) = out_cap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot();
+            let (err_partial, err_len) = err_cap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot();
+            return Ok(background_on_timeout(
+                &input,
+                timeout_ms,
+                child_pid,
+                out_reader,
+                err_reader,
+                out_cap,
+                err_cap,
+                out_len,
+                err_len,
+                out_partial,
+                err_partial,
+                status_rx,
+                log_path,
+            ));
+        }
+        // Operator opt-out (or no log could be created): the old
+        // sweep-at-timeout semantics. The readers see EOF once the kill
+        // breaks the pipes.
+        kill_process_tree(child_pid);
+        let _ = out_reader.join();
+        let _ = err_reader.join();
         return Ok(killed_output(
             &input,
             String::new(),
             format!("Command exceeded timeout of {timeout_ms} ms"),
             "timeout",
         ));
-    };
+    }
 
     // The idle watchdog fired: the process was killed mid-flight, so whatever
     // output arrived before the silence is partial. Report the hang honestly
@@ -718,7 +799,10 @@ async fn execute_bash_async(
     // plus a distinct interpretation — so the model can react to both the
     // same way and downstream grouping sees one error class.
     if hung.load(std::sync::atomic::Ordering::Relaxed) {
-        let (_status, stdout, stderr) = output;
+        let _ = out_reader.join();
+        let _ = err_reader.join();
+        let (stdout, _) = out_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        let (stderr, _) = err_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
         let idle_ms = idle.map_or(timeout_ms, |d| {
             u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
         });
@@ -733,7 +817,15 @@ async fn execute_bash_async(
         ));
     }
 
-    let (status, stdout, stderr) = output;
+    // Normal completion. `wait_status` is resolved; wait for the readers to
+    // hit EOF (bounded by nothing here on purpose — the old join! behaved the
+    // same, and a shell that exited while a descendant still writes would
+    // otherwise lose its tail).
+    let _ = out_reader.join();
+    let _ = err_reader.join();
+    let (stdout, _) = out_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+    let (stderr, _) = err_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+    let status = wait_status.flatten();
     let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
     let return_code_interpretation = status.and_then(|status| status.code()).and_then(|code| {
         if code == 0 {
@@ -747,7 +839,7 @@ async fn execute_bash_async(
         stdout,
         stderr,
         raw_output_path: None,
-        interrupted,
+        interrupted: false,
         is_image: None,
         background_task_id: None,
         background_status_path: None,
@@ -760,6 +852,144 @@ async fn execute_bash_async(
         persisted_output_path: None,
         persisted_output_size: None,
     })
+}
+
+/// `HEARTFLOW_BASH_TIMEOUT_BACKGROUND=0` opts out of the timeout→background
+/// conversion and restores the old kill-at-timeout sweep. Any other value
+/// (including unset) keeps the conversion on.
+fn timeout_background_enabled() -> bool {
+    env::var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND").ok().as_deref() != Some("0")
+}
+
+/// §15 A1: a foreground command that hit its wall-clock timeout is moved to
+/// the background instead of being killed (the Claude Code pattern). The
+/// partial capture stays as evidence in the tool result, a detached finalizer
+/// drains the remaining stream bytes into the background log and writes the
+/// terminal status sidecar, and the model polls `read_file` on the sidecar —
+/// the same contract `spawn_background` already teaches.
+///
+/// Ownership: the reader threads and their captures move into the finalizer
+/// (they outlive this call, which is exactly what keeps the child's pipes
+/// open so it never sees a broken pipe). The sidecar's `running` snapshot is
+/// written *before* the finalizer starts, so its terminal write is always
+/// last. The caller owns the log-creation failure fallback (kill path).
+#[allow(clippy::too_many_arguments)]
+fn background_on_timeout(
+    input: &BashCommandInput,
+    timeout_ms: u64,
+    pid: u32,
+    out_reader: std::thread::JoinHandle<()>,
+    err_reader: std::thread::JoinHandle<()>,
+    out_cap: Arc<Mutex<StreamCapture>>,
+    err_cap: Arc<Mutex<StreamCapture>>,
+    out_len: usize,
+    err_len: usize,
+    out_partial: String,
+    err_partial: String,
+    status_rx: Receiver<io::Result<std::process::ExitStatus>>,
+    log_path: std::path::PathBuf,
+) -> BashCommandOutput {
+    let status_path = background_status_path(&log_path);
+    write_background_status(
+        &status_path,
+        &BackgroundTaskStatus {
+            pid,
+            state: BackgroundTaskState::Running,
+            exit_code: None,
+            success: None,
+        },
+    );
+    prune_background_logs(&background_log_dir(), &log_path, BACKGROUND_LOG_RETENTION);
+
+    // Seed the log with the partial evidence so the model sees one continuous
+    // record instead of "result head + log tail".
+    let header = format!(
+        "--- foreground timeout: command exceeded {timeout_ms} ms and was \
+         backgrounded instead of killed (pid {pid}); partial capture before \
+         conversion ---\n"
+    );
+    let _ = std::fs::write(
+        &log_path,
+        format!("{header}--- stdout ---\n{out_partial}\n--- stderr ---\n{err_partial}\n--- live output resumes below ---\n"),
+    );
+
+    // Finalizer: join the readers (they exit at EOF — when the child and any
+    // pipe-inheriting descendant finish), append everything past the snapshot
+    // marks, then record the terminal status from the waiter.
+    let fin_status_path = status_path.clone();
+    let fin_log = log_path.clone();
+    std::thread::spawn(move || {
+        let _ = out_reader.join();
+        let _ = err_reader.join();
+        {
+            let mut out = out_cap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tail: Vec<u8> = out.bytes[out_len.min(out.bytes.len())..].to_vec();
+            out.bytes.clear();
+            out.dropped = 0;
+            drop(out);
+            let mut err = err_cap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let err_tail: Vec<u8> = err.bytes[err_len.min(err.bytes.len())..].to_vec();
+            err.bytes.clear();
+            err.dropped = 0;
+            drop(err);
+            let text = format!(
+                "--- captured after conversion ---\n{}\n{}",
+                decode_output(&tail),
+                decode_output(&err_tail)
+            );
+            if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&fin_log) {
+                use std::io::Write as _;
+                let _ = log.write_all(text.as_bytes());
+            }
+        }
+        // A wait() error means the child vanished under us; record unknown
+        // terminal state rather than fabricating an exit code.
+        let (exit_code, success) = match status_rx.recv() {
+            Ok(Ok(status)) => (status.code(), Some(status.success())),
+            _ => (None, None),
+        };
+        write_background_status(
+            &fin_status_path,
+            &BackgroundTaskStatus {
+                pid,
+                state: BackgroundTaskState::Exited,
+                exit_code,
+                success,
+            },
+        );
+    });
+
+    let notice = format!(
+        "\n[foreground timeout: command exceeded {timeout_ms} ms and was moved \
+         to the background instead of being killed (pid {pid}); partial output \
+         above, live output streams into the log at {}, and completion status \
+         lands at {} — read the status file with read_file: \
+         `\"state\":\"exited\"` carries the exit code; stop with `kill`/\
+         `Stop-Process -Id {pid}`]",
+        log_path.display(),
+        status_path.display()
+    );
+    BashCommandOutput {
+        stdout: format!("{out_partial}{notice}"),
+        stderr: err_partial,
+        raw_output_path: Some(log_path.to_string_lossy().into_owned()),
+        interrupted: false,
+        is_image: None,
+        background_task_id: Some(pid.to_string()),
+        background_status_path: Some(status_path.to_string_lossy().into_owned()),
+        backgrounded_by_user: Some(false),
+        assistant_auto_backgrounded: Some(true),
+        dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+        return_code_interpretation: Some(String::from("timeout_backgrounded")),
+        no_output_expected: Some(false),
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+    }
 }
 
 /// Decode child-process bytes to text. A UTF-8 BOM is stripped; valid UTF-8 is
@@ -1016,11 +1246,22 @@ pub fn is_dangerous_command(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::env;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use super::{
         execute_bash, is_credential_env_name, is_dangerous_command, resolve_shell, BashCommandInput,
     };
+
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
+
+    /// Process-global env vars are visible to every concurrently running test
+    /// in this binary, and two tests here assert *opposite* semantics of
+    /// `HEARTFLOW_BASH_TIMEOUT_BACKGROUND`. Serializing env mutation through
+    /// this lock keeps both deterministic without adding a dependency.
+    #[cfg(windows)]
+    static TIMEOUT_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn classifies_credential_env_names() {
@@ -1120,12 +1361,19 @@ mod tests {
         );
     }
 
-    /// The timeout path must reap the shell's descendants, not just the shell.
-    /// `kill_on_drop` alone reaches only the direct child, so a regression back
+    /// The timeout path must reap the shell's descendants, not just the shell —
+    /// but only in the operator opt-out mode (`HEARTFLOW_BASH_TIMEOUT_BACKGROUND=0`).
+    /// Default conversion mode keeps the tree alive on purpose (it becomes a
+    /// background task), so this test flips the env to the kill sweep.
+    /// `kill_on_drop` alone reached only the direct child, so a regression back
     /// to it would leave this `ping` running and the assertion below catches it.
     #[cfg(windows)]
     #[test]
-    fn timeout_sweeps_descendants() {
+    fn timeout_sweeps_descendants_in_opt_out_mode() {
+        // The kill sweep is process-global env state; the conversion test
+        // below asserts the opposite semantics, so hold the env lock.
+        let _guard = TIMEOUT_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        env::set_var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND", "0");
         let marker = env::temp_dir().join(format!(
             "hf-sweep-{}.pid",
             std::time::SystemTime::now()
@@ -1150,7 +1398,13 @@ mod tests {
             dangerously_disable_sandbox: Some(false),
         })
         .expect("the timeout path should still return an output");
+        env::remove_var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND");
         assert!(output.interrupted, "expected the timeout branch to fire");
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("timeout"),
+            "opt-out mode must keep the old kill semantics"
+        );
 
         let pid: u32 = std::fs::read_to_string(&marker)
             .ok()
@@ -1174,6 +1428,104 @@ mod tests {
         panic!("descendant {pid} survived the timeout sweep");
     }
 
+    /// §15 A1: a foreground command that hits its wall-clock timeout is moved
+    /// to the background, not killed — the partial output stays as evidence,
+    /// the process keeps running, the sidecar reaches `exited` with the real
+    /// exit code, and the log carries output produced after the conversion.
+    #[cfg(windows)]
+    #[test]
+    fn timeout_converts_command_to_background() {
+        // Hold the env lock so the opt-out test cannot flip the conversion
+        // off underneath us; the default (unset) is conversion-on.
+        let _guard = TIMEOUT_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        env::remove_var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let marker = env::temp_dir().join(format!("hf-bg-conv-{nanos}.txt"));
+        let _ = std::fs::remove_file(&marker);
+        // Output before the timeout, then keep working past it: the pre-timeout
+        // line must appear in the tool result (partial evidence), the post-
+        // timeout line only in the log.
+        let script = format!(
+            "Write-Output 'before-timeout'; Start-Sleep -Seconds 1; \
+             Set-Content -LiteralPath '{}' -Value 'post-timeout'; \
+             Start-Sleep -Seconds 2; Write-Output 'done-late'",
+            marker.display()
+        );
+        let output = execute_bash(BashCommandInput {
+            command: script,
+            timeout: Some(2_000),
+            description: None,
+            run_in_background: Some(false),
+            dangerously_disable_sandbox: Some(false),
+        })
+        .expect("the conversion path should return an output");
+
+        assert!(!output.interrupted, "a backgrounded command is not interrupted");
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("timeout_backgrounded"),
+            "{:?}",
+            output.return_code_interpretation
+        );
+        assert_eq!(output.assistant_auto_backgrounded, Some(true));
+        let pid: u32 = output
+            .background_task_id
+            .as_deref()
+            .and_then(|id| id.parse().ok())
+            .expect("pid advertised as task id");
+        assert!(
+            output.stdout.contains("before-timeout"),
+            "partial evidence missing: {:?}",
+            output.stdout
+        );
+        assert!(
+            output.stdout.contains("background instead of being killed"),
+            "the notice must teach the polling contract: {:?}",
+            output.stdout
+        );
+        let status_path = output
+            .background_status_path
+            .expect("status sidecar advertised");
+        let log_path = output.raw_output_path.expect("log path advertised");
+
+        // The command finishes on its own shortly after conversion; wait for
+        // the sidecar to reach `exited` with the real (zero) exit code.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let parsed = std::fs::read_to_string(&status_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<super::BackgroundTaskStatus>(&text).ok());
+            if let Some(status) = parsed {
+                if status.state == super::BackgroundTaskState::Exited {
+                    assert_eq!(status.exit_code, Some(0), "exit code not propagated");
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sidecar never reached `exited`: {:?}",
+                std::fs::read_to_string(&status_path)
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // Output produced after the conversion must have drained into the log.
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log.contains("done-late"),
+            "post-conversion output missing from the log: {log:?}"
+        );
+
+        let _ = std::fs::remove_file(&status_path);
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .status();
+    }
+
     /// Liveness by pid has no safe std equivalent, so `tasklist` stands in.
     #[cfg(windows)]
     fn process_alive(pid: u32) -> bool {
@@ -1189,25 +1541,28 @@ mod tests {
 
     #[test]
     fn bounded_reads_capture_head_and_count_tail() {
-        // A small runtime exercises the exact drain semantics used in prod.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let payload = vec![b'x'; super::MAX_STREAM_BYTES + 10_000];
-        let (buf, dropped) = runtime.block_on(super::read_stream_bounded(
-            std::io::Cursor::new(payload),
-            &std::sync::atomic::AtomicU64::new(0),
-        ));
-        assert_eq!(buf.len(), super::MAX_STREAM_BYTES);
-        assert_eq!(dropped, 10_000);
+        // Same drain semantics as the old tokio reader, now thread form.
+        let beat = std::sync::atomic::AtomicU64::new(0);
+        let cap = Arc::new(Mutex::new(super::StreamCapture::default()));
+        super::read_stream_blocking(
+            std::io::Cursor::new(vec![b'x'; super::MAX_STREAM_BYTES + 10_000]),
+            &beat,
+            Arc::clone(&cap),
+        );
+        let cap = cap.lock().unwrap();
+        assert_eq!(cap.bytes.len(), super::MAX_STREAM_BYTES);
+        assert_eq!(cap.dropped, 10_000);
+        drop(cap);
 
-        let (buf, dropped) = runtime.block_on(super::read_stream_bounded(
+        let cap = Arc::new(Mutex::new(super::StreamCapture::default()));
+        super::read_stream_blocking(
             std::io::Cursor::new(vec![b'y'; 100]),
-            &std::sync::atomic::AtomicU64::new(0),
-        ));
-        assert_eq!(buf.len(), 100);
-        assert_eq!(dropped, 0);
+            &beat,
+            Arc::clone(&cap),
+        );
+        let cap = cap.lock().unwrap();
+        assert_eq!(cap.bytes.len(), 100);
+        assert_eq!(cap.dropped, 0);
     }
 
     #[test]
