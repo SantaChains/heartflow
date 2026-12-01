@@ -655,6 +655,8 @@ P0 已于 `dad8298` 落地（当前请求保护、任务归请求、mission 让�
 - P3：确定性提醒控制器上线；评估独立记忆控制器；TTL/衰减与 pin。
 - P4：系统能力矩阵落地（check runner/hook、任务账本、权限审计），提示词 v2 只描述判断。
 
+**P5 落地记录（2026-12-01，read ledger 复读去重，同日 commit）**：源自当日会话审计（`scripts/audit_session.py`，会话 `1796120202470-10116`）——64 assistant 回合恰好触到 `max_iterations=64` 软着陆（`conversation.rs:1179` 通知存在但 transcript 只落 message 不落事件，jsonl 无法佐证弹出与否，留观察项）；87 次调用中 read_file 占 63 次，其中约半数是对未变更文件同一窗口的复读（pal.h ×6、types.h ×5、pal_win32.cpp 全文 16.7K 读两遍），输入 1.43M / 输出 11.2K（127:1）。落地：`NativeToolExecutor` 增 `ReadLedger`（`crates/cli/src/tool_exec.rs`）——键 = 输出载荷自带的（canonical path, startLine, numLines）（默认窗口与显式等价窗口共享一键），值 = (mtime, size, times)；read_file 成功后 observe，同键且 mtime+size 未变时在结果 JSON 追加 `readLedger{duplicateOfPreviousRead, timesSeen, note}`——内容不截断不保留（纯提示性 banner，模型看到「你已读过」），变更后复读合法仅刷新戳。会话级内存态、不持久化（resume 后复读合法）。四单测钉住（复读打标/变更重置/异窗不标/默认窗与显式窗同键）；`audit_session.py` 增 readLedger 计数段。P1 候选（未做）：banner 达阈值后转「省 token 形态」（只回 digest），须先能判定早前读取仍在上下文（compaction 边界感知）。
+
 **验收指标**：同一请求的注入字节下降 ≥30% 且关键约束召回不降；重复块字节为 0；当前请求在压缩后保留率 100%；无关 mission 提醒注入为 0；提醒 precision（被采纳/被注入）可观测；MCP 工具 50+ 时系统提示不线性膨胀；`--explain` 能回答“为什么这轮没有某条规则”。
 
 **明确不做**：P0 不引入向量库/embedding 检索（先用 hash/关键词/结构化索引，避免依赖与隐私面）；不做隐藏式提示词改写（所有注入可解释、可关闭）；不把项目文件当授权源；不为了省 token 隐藏工具参数 schema（deferred 只延迟加载，加载后完整）；不让提醒控制器每回合额外调一次大模型（P0 确定性优先）。

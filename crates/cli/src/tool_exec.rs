@@ -10,11 +10,13 @@
 //! requests per connection (internal mutex), so sharing stays correct even once
 //! sections run turns concurrently.
 
+use std::collections::HashMap;
 use std::env;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use mcp::{HttpTransport, McpClient, McpTool, StdioTransport, Transport};
 use runtime::{normalize_tool_schema, ToolError, ToolExecutor, ToolSpec};
@@ -70,9 +72,84 @@ impl WebAccess {
     }
 }
 
+/// §27 P5 read ledger (2026-12-01 session audit): the audited agent session
+/// spent over half of its 63 `read_file` calls re-reading identical windows of
+/// unchanged files — the model cannot see its own redundancy from inside the
+/// transcript. The ledger records every successful read as
+/// (canonical path, start line, window length) → (mtime, size, times seen), so
+/// an identical re-read of an unchanged file is tagged in the tool result with
+/// a `readLedger` banner: the model still receives the full content (zero
+/// behavior risk), but now sees that it already has it, and the transcript
+/// carries a machine-countable marker for `scripts/audit_session.py`.
+///
+/// Session-lifetime state, never persisted: a resumed session legitimately
+/// re-reads (its earlier transcript was replayed, not guaranteed visible).
+#[derive(Debug, Default)]
+struct ReadLedger {
+    records: Mutex<HashMap<ReadWindowKey, ReadRecord>>,
+}
+
+/// One distinct read window. `start_line`/`num_lines` come from the read
+/// output itself, so the default window (`{"path": p}`) and the explicit
+/// equivalent (`{"offset": 0, "limit": 2000}`) share one key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ReadWindowKey {
+    path: String,
+    start_line: usize,
+    num_lines: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReadRecord {
+    mtime: SystemTime,
+    size: u64,
+    times: u64,
+}
+
+impl ReadLedger {
+    /// Record a successful read and report whether it duplicates a previous
+    /// read of the same window on an unchanged file (mtime+size match), as
+    /// `Some(times_seen)`. A re-read after the file changed is legitimate and
+    /// merely refreshes the stamp; unreadable metadata records nothing (the
+    /// file vanished between read and stat — no duplicate can be claimed).
+    fn observe(&self, output: &serde_json::Value) -> Option<u64> {
+        let file = output.get("file")?;
+        let path = file.get("filePath")?.as_str()?.to_string();
+        let start_line = usize::try_from(file.get("startLine")?.as_u64()?).ok()?;
+        let num_lines = usize::try_from(file.get("numLines")?.as_u64()?).ok()?;
+        let metadata = std::fs::metadata(&path).ok()?;
+        let mtime = metadata.modified().ok()?;
+        let size = metadata.len();
+        let key = ReadWindowKey {
+            path,
+            start_line,
+            num_lines,
+        };
+        let mut records = self.records.lock().expect("read ledger poisoned");
+        match records.get_mut(&key) {
+            Some(record) if record.mtime == mtime && record.size == size => {
+                record.times += 1;
+                Some(record.times)
+            }
+            Some(record) => {
+                record.mtime = mtime;
+                record.size = size;
+                record.times = 1;
+                None
+            }
+            None => {
+                records.insert(key, ReadRecord { mtime, size, times: 1 });
+                None
+            }
+        }
+    }
+}
+
 pub(crate) struct NativeToolExecutor {
     todo: Arc<TodoLedger>,
     questioner: Option<Arc<dyn UserQuestioner>>,
+    /// §27 P5: duplicate-read detector; see [`ReadLedger`].
+    reads: ReadLedger,
     /// Shared with `SessionState` so the 联网三态 flips from anywhere (REPL
     /// command or TUI keybind) without a runtime rebuild: the model sees the
     /// new tool advertisement on its very next request.
@@ -89,6 +166,7 @@ impl NativeToolExecutor {
             // §26 P1: the ledger lives in `SessionState`, so the save path can
             // stamp its projection into snapshots and a resume can restore it.
             todo,
+            reads: ReadLedger::default(),
             web_access: web_access_arc,
             questioner,
         }
@@ -136,6 +214,37 @@ impl NativeToolExecutor {
             .ask(question, &options, multi)
             .map_err(ToolError::new)
     }
+
+    /// `read_file` with the §27 P5 duplicate-read banner: on success the
+    /// ledger observes the output and, for an identical re-read of an
+    /// unchanged file, appends a top-level `readLedger` field. The content
+    /// itself is never withheld or trimmed — the banner is advisory only.
+    fn run_read_file_ledgered(&self, input: &str) -> Result<String, ToolError> {
+        let value: serde_json::Value = serde_json::from_str(input).map_err(|error| {
+            ToolError::with_hint(
+                format!("invalid tool input JSON: {error}"),
+                "arguments must be one JSON object matching the tool's input_schema; check quote escaping and trailing commas",
+            )
+        })?;
+        let output = tools::execute_tool("read_file", &value).map_err(ToolError::new)?;
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&output) {
+            if let Some(times_seen) = self.reads.observe(&parsed) {
+                if let Some(object) = parsed.as_object_mut() {
+                    object.insert(
+                        "readLedger".to_string(),
+                        serde_json::json!({
+                            "duplicateOfPreviousRead": true,
+                            "timesSeen": times_seen,
+                            "note": "this exact window of an unchanged file was already returned earlier in this session; its content is still in your transcript unless a compaction happened since - prefer reusing it over reading again",
+                        }),
+                    );
+                }
+                return serde_json::to_string_pretty(&parsed)
+                    .map_err(|error| ToolError::new(error.to_string()));
+            }
+        }
+        Ok(output)
+    }
 }
 
 impl ToolExecutor for NativeToolExecutor {
@@ -148,6 +257,9 @@ impl ToolExecutor for NativeToolExecutor {
         }
         if tool_name == "ask_user" {
             return self.run_ask_user(input);
+        }
+        if tool_name == "read_file" {
+            return self.run_read_file_ledgered(input);
         }
         if !self.web_enabled() && matches!(tool_name, "web_search" | "web_fetch") {
             return Err(ToolError::new(format!(
@@ -740,5 +852,93 @@ mod deferred_tests {
         // The deferral contract must engage well before prompt growth becomes
         // the dominant cost, yet small fleets (the common case) stay verbatim.
         assert!((16..=48).contains(&MCP_DEFERRED_THRESHOLD));
+    }
+}
+
+#[cfg(test)]
+mod read_ledger_tests {
+    use super::NativeToolExecutor;
+    use runtime::ToolExecutor;
+    use std::sync::atomic::AtomicU8;
+    use std::sync::Arc;
+
+    fn executor() -> NativeToolExecutor {
+        NativeToolExecutor::new(None, Arc::new(AtomicU8::new(0)), Arc::new(tools::TodoLedger::new()))
+    }
+
+    fn temp_file(tag: &str, content: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "hf_read_ledger_{}_{}.txt",
+            std::process::id(),
+            tag
+        ));
+        std::fs::write(&path, content).expect("write temp file");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn read(executor: &NativeToolExecutor, path: &str, extra: &str) -> String {
+        let input = format!(r#"{{"path": "{}"{}}}"#, path.replace('\\', "\\\\"), extra);
+        executor
+            .execute("read_file", &input)
+            .expect("read_file must succeed")
+    }
+
+    #[test]
+    fn identical_reread_is_tagged_with_times_seen() {
+        let executor = executor();
+        let path = temp_file("dup", "alpha\nbeta\ngamma\n");
+        let first = read(&executor, &path, "");
+        assert!(
+            !first.contains("readLedger"),
+            "first read must not carry the duplicate banner"
+        );
+        let second = read(&executor, &path, "");
+        assert!(second.contains("\"duplicateOfPreviousRead\": true"));
+        assert!(second.contains("\"timesSeen\": 2"));
+        // Content is preserved verbatim: the banner is advisory only.
+        assert!(second.contains("gamma"));
+    }
+
+    #[test]
+    fn changed_file_reread_is_not_tagged_and_resets_the_streak() {
+        let executor = executor();
+        let path = temp_file("changed", "one\n");
+        read(&executor, &path, "");
+        std::fs::write(&path, "one\ntwo\n").expect("rewrite temp file");
+        let after_change = read(&executor, &path, "");
+        assert!(
+            !after_change.contains("readLedger"),
+            "a re-read after the file changed is legitimate"
+        );
+        let second = read(&executor, &path, "");
+        assert!(second.contains("\"timesSeen\": 2"));
+    }
+
+    #[test]
+    fn a_different_window_is_not_a_duplicate() {
+        let executor = executor();
+        let path = temp_file("window", "l1\nl2\nl3\nl4\nl5\n");
+        read(&executor, &path, "");
+        let other = read(&executor, &path, r#", "offset": 1, "limit": 2"#);
+        assert!(
+            !other.contains("readLedger"),
+            "a different (start_line, num_lines) window is a distinct key"
+        );
+        // The identical-window duplicate from the second read still counts.
+        let repeat = read(&executor, &path, "");
+        assert!(repeat.contains("\"timesSeen\": 2"));
+    }
+
+    #[test]
+    fn default_and_explicit_equivalent_window_share_one_key() {
+        let executor = executor();
+        let path = temp_file("normalize", "a\nb\nc\n");
+        // First read uses the default window; the second spells out the
+        // equivalent (offset 0, limit 2000 = the runtime default). Both land
+        // on the same (start_line, num_lines) key because the key comes from
+        // the output payload, not the raw arguments.
+        read(&executor, &path, "");
+        let explicit = read(&executor, &path, r#", "offset": 0, "limit": 2000"#);
+        assert!(explicit.contains("\"duplicateOfPreviousRead\": true"));
     }
 }

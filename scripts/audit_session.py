@@ -82,6 +82,23 @@ def cmd_calls(lines):
         if cnt > 1:
             print(f"x{cnt}: {inp[:140]}")
 
+    # §27 P5 read ledger: hf tags identical re-reads of unchanged files with a
+    # readLedger banner in the tool result. Count what the agent still chose
+    # to re-read (and what tools carry the banner, in case of future spread).
+    ledger_hits = Counter()
+    ledger_dupes = 0
+    for _i, obj in lines:
+        msg = obj.get("message")
+        if msg and msg.get("role") == "tool":
+            for b in msg.get("blocks", []):
+                if (b.get("type") == "tool_result"
+                        and '"duplicateOfPreviousRead": true' in b.get("output", "")):
+                    ledger_hits[b.get("tool_name", "?")] += 1
+                    ledger_dupes += 1
+    print(f"\n=== read-ledger duplicate re-reads (§27 P5): {ledger_dupes} ===")
+    if ledger_hits:
+        print("by tool:", dict(ledger_hits))
+
     print("\n=== large outputs (candidates for truncation) ===")
     for n, (line, name, brief, out_len, _err, head) in enumerate(seq, 1):
         if out_len > 8000:
