@@ -10,6 +10,7 @@ mod engines;
 mod fuse;
 mod health;
 mod normalize;
+mod sites;
 
 use std::collections::BTreeMap;
 use std::thread;
@@ -26,7 +27,7 @@ pub(crate) const MAX_RESULTS: usize = 25;
 pub(crate) const DEFAULT_CHAR_BUDGET: usize = 12_000;
 /// Per-field ceilings, so one bloated hit cannot spend the whole budget.
 const TITLE_MAX_CHARS: usize = 200;
-const SNIPPET_MAX_CHARS: usize = 500;
+pub(crate) const SNIPPET_MAX_CHARS: usize = 500;
 
 /// Why an engine produced no results. The cooldown keys off [`Self::Throttled`].
 #[derive(Debug, Clone)]
@@ -214,7 +215,7 @@ fn fit_budget(mut hits: Vec<WebSearchHit>, char_budget: usize) -> (Vec<WebSearch
     (hits, truncated)
 }
 
-fn clamp_chars(text: &str, max: usize) -> String {
+pub(crate) fn clamp_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }

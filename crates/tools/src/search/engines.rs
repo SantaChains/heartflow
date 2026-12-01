@@ -49,7 +49,7 @@ fn resolve(spec: &str) -> (Vec<Box<dyn SearchEngine>>, Vec<String>) {
 
 /// Parse a comma-separated engine list. Unusable entries are reported rather
 /// than dropped in silence, and an engine named twice is asked once.
-fn from_spec(spec: &str) -> (Vec<Box<dyn SearchEngine>>, Vec<String>) {
+pub(crate) fn from_spec(spec: &str) -> (Vec<Box<dyn SearchEngine>>, Vec<String>) {
     let mut engines: Vec<Box<dyn SearchEngine>> = Vec::new();
     let mut problems = Vec::new();
     for entry in spec.split(',') {
@@ -74,19 +74,36 @@ fn build(entry: &str) -> Result<Box<dyn SearchEngine>, String> {
     match entry {
         "ddg" | "duckduckgo" => Ok(Box::new(DuckDuckGo)),
         "bing" => Ok(Box::new(Bing)),
-        _ => entry.strip_prefix("searxng:").map_or_else(
-            || Err(format!("unknown engine '{entry}'")),
-            |instance| {
-                Searxng::new(instance).map(|engine| Box::new(engine) as Box<dyn SearchEngine>)
-            },
-        ),
+        // §28 P2 site adapters: official keyless structured endpoints.
+        "arxiv" => Ok(Box::new(super::sites::Arxiv)),
+        "github" => Ok(Box::new(super::sites::Github)),
+        "crossref" => Ok(Box::new(super::sites::Crossref)),
+        "wayback" => Ok(Box::new(super::sites::Wayback)),
+        _ => entry
+            .strip_prefix("wikipedia:")
+            .map_or_else(
+                || {
+                    entry
+                        .strip_prefix("searxng:")
+                        .map_or_else(
+                            || Err(format!("unknown engine '{entry}'")),
+                            |instance| {
+                                Searxng::new(instance)
+                                    .map(|engine| Box::new(engine) as Box<dyn SearchEngine>)
+                            },
+                        )
+                },
+                |lang| {
+                    Ok(Box::new(super::sites::Wikipedia::new(lang)) as Box<dyn SearchEngine>)
+                },
+            ),
     }
 }
 
 /// A page an engine returned successfully.
-struct Page {
+pub(crate) struct Page {
     status: u16,
-    body: String,
+    pub(crate) body: String,
     /// Where redirects ended.
     final_url: Url,
 }
@@ -152,7 +169,8 @@ fn builtin(raw: &str, query: &str) -> Result<Url, EngineFailure> {
 
 /// Shared path of the two hosted engines: guard the endpoint the way
 /// `web_fetch` guards a page, fetch, then guard wherever redirects landed.
-fn fetch_hosted(client: &Client, endpoint: Url) -> Result<Page, EngineFailure> {
+/// The §28 P2 site adapters (search/sites.rs) share it.
+pub(crate) fn fetch_hosted(client: &Client, endpoint: Url) -> Result<Page, EngineFailure> {
     ensure_public(&endpoint).map_err(refused)?;
     let page = get(client, endpoint, status_failure)?;
     ensure_public(&page.final_url).map_err(refused)?;

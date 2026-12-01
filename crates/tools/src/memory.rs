@@ -517,8 +517,10 @@ mod tests {
     #[test]
     fn append_tool_writes_user_file_in_temp_home() {
         let _env = lock_env();
-        // Point USERPROFILE at a temp dir so the tool writes there.
+        // Point USERPROFILE at a temp dir so the tool writes there; wipe any
+        // leftover from a previous run so "duplicate" cannot fire.
         let dir = std::env::temp_dir().join(format!("hf_mem_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::env::set_var("USERPROFILE", &dir);
         let out = run_memory_append(
@@ -535,8 +537,13 @@ mod tests {
     }
 
     /// Point USERPROFILE at a fresh per-test temp dir; return its `.heartflow`.
+    /// Any leftover state from a previous run (same pid by chance, or a
+    /// crashed predecessor) is wiped so tests never see stale MEMORY.md or
+    /// audit rows.
     fn temp_home(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("hf_mem_p1_{pid}_{tag}", pid = std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hf_mem_p1_{pid}_{tag}", pid = std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::env::set_var("USERPROFILE", &dir);
         dir.join(".heartflow")

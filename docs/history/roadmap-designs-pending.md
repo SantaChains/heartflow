@@ -769,6 +769,16 @@ P2 是质量与扩展。正文 SimHash 近重，跨 host 合并转载；现成 `
 
 六单测：robots 通配/锚点/前缀语义（`/admin` 按 spec 命中 `/administration`，这是标准不是缺陷）、最长规则与 Allow 平局、UA 组选择与连续 UA 行合并、retry_plan 状态集/预算上限/Retry-After 封顶、TTL 三档分型、缓存 round-trip 与空结果不落盘。tools 129 过（6 新增）、cli 384 回归过、clippy `-D clippy::all` 零告警。
 
+**P2 首批站点适配器落地（2026-12-01，同日 commit）**：设计定案的五件（arXiv、GitHub、Wikipedia、CrossRef、Wayback）全部落地，`crates/tools/src/search/sites.rs` 新文件，每个适配器是普通 `SearchEngine` 实现，挂进 engines.rs `build()` 注册表——自动获得既有 fan_out、冷却闸门、RRF 融合、字符预算与失败上报，`HEARTFLOW_SEARCH_ENGINES=arxiv,github,...` 点名启用，默认引擎对不变。
+
+- **arxiv**：`export.arxiv.org/api/query`，Atom 用既有 quick-xml 0.42 解析（多词查询自动加引号成 `all:"..."`）。0.42 两个新 API 形状已实证：`event.name().as_ref()` 返回 `&str`（不再是字节切片）；实体引用成为独立 `Event::GeneralRef` 事件，文本按实体拆段——累积必须逐段 verbatim，trim 一次放在 hit() 出口（`&amp;` 拆两段后逐段 trim 会拼出 "heatwork"），反转义入口从事件方法移到 `quick_xml::escape::unescape`。空 id/空 title 条目丢弃。
+- **github**：`api.github.com/search/repositories`，keyless 10 req/min，403 走 Throttled 冷却（复用 status_failure 的判级）。
+- **wikipedia[:lang]**：`{lang}.wikipedia.org/w/api.php` action=query&list=search，语言码 `[a-z]{2,3}` 校验失败回退 `en`；snippet 里的 `<span class="searchmatch">` 用既有 `html_to_text` 剥壳；文章 URL 手写 percent-encode（空格转 `_`）。
+- **crossref**：`api.crossref.org/works`，`select=title,URL,abstract,container-title`；注意 `URL` 是大写键（serde rename），abstract 的 `<jats:p>` 同样 html_to_text 剥壳，摘要与期刊名拼接。
+- **wayback**：CDX `web.archive.org/cdx/search/cdx`，query 必须是 URL（含空格/无点即拒绝），`filter=statuscode:200`，首行是表头；命中 URL 重写为快照地址 `https://web.archive.org/web/{ts}/{original}`，抓回去就是当时页面。
+
+统一出口 `hit()`：空 title/url 过滤、snippet 经 `clamp_chars` 到 SNIPPET_MAX_CHARS（500）。七单测：五个解析器各一（真实形状 fixture，含实体拆段、searchmatch 剥壳、CDX 表头校验）+ 语言码回退 + 注册表 from_spec 断言（ids 序列、unknown 上报）。tools 136 过（7 新增）、cli 384 回归过、clippy `-D clippy::all` 零告警；web_search spec 描述同步列出适配器名单。真机验收：`HEARTFLOW_SEARCH_ENGINES=arxiv,github` 下搜论文/仓库，确认 hits[].engines 带适配器名。
+
 两处顺手修正了共享的 `html_to_text`：行内格式标签（strong、b、em 等 25 个）不再插空格，否则 Bing 中文标题里 `<strong>` 会把词切成「正则 表达式」；补了 ensp、emsp、hellip、mdash 等排版实体。两者同样作用于 `web_fetch` 的正文与标题。
 
 真机冒烟（本机，经 Windows 系统代理，`cargo test -p heartflow-tools --lib live_search -- --ignored --nocapture`）：默认 ddg+bing 查 rust programming language 用时 1.75s，前 5 条全是双引擎共识命中，`doc.rust-lang.org/book` 在 ddg 第 4、bing 第 2，并成一条且 URL 取 bing 写法、摘要取更长的 ddg 版本；同一对引擎查中文 1.82s，两引擎结果集不重叠，按名次并列交替排列；只配 bing 1.51s，只配 ddg 1.78s；`searxng:https://searx.be` 报 connection failed、`search.inetol.net` 报未返回 JSON，bing 结果不受影响；只配一个不可用引擎时整体报错并点名原因；`HEARTFLOW_SEARCH_ENGINES=google` 回落默认并在 note 点名。

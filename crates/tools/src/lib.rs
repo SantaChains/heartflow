@@ -362,7 +362,7 @@ pub fn web_fetch_tool_spec() -> ToolSpec {
 pub fn web_search_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "web_search",
-        description: "Search the web with a text query and return ranked results as (title, URL, snippet) references, not page bodies. Use it to discover which page answers a question, then web_fetch the URL you want. Asks several keyless engines at once and merges them: each hit lists its engines and rank in each, so a URL several engines agree on is the safer pick. Engines that fail are named in `failed`, never silently replaced. max_results defaults to 8, capped at 25.",
+        description: "Search the web with a text query and return ranked results as (title, URL, snippet) references, not page bodies. Use it to discover which page answers a question, then web_fetch the URL you want. Asks several keyless engines at once and merges them: each hit lists its engines and rank in each, so a URL several engines agree on is the safer pick. Engines that fail are named in `failed`, never silently replaced. Default engines are ddg and bing; HEARTFLOW_SEARCH_ENGINES may add structured site adapters (arxiv, github, crossref, wayback, wikipedia[:lang], searxng:<instance>) that query official keyless endpoints instead of scraping HTML. max_results defaults to 8, capped at 25.",
         input_schema: json!({
             "type": "object",
             "properties": {
