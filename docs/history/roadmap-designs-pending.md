@@ -820,3 +820,54 @@ jcode `failover.rs`：区分 definitive exhaustion（配额/计费耗尽，应 f
 ### 与「Claude Code 十分之一核心、九成防错」论的关系
 
 Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析，无一手源码可证——诚实声明。但其模式与 jcode command-risk 模块注释高度同构：harness 的价值不在功能广度，在「把模型输出当作不可信输入」的防御纵深（分级→反思→绝对拒绝三层、重试不重复输出、估算不撒谎）。对 hf 的可落地对应物即 29.1/29.2/29.3 三条；hf 已有的对应物：panic 棘轮、权限不变量测试、压缩护栏与 walkback、工具结果截断。
+
+### 30. 分对话 / 侧聊（btw）与 subagent spawn 面（2026-12-01 批次，调研定案，未落地）
+
+**需求回溯**：用户提出三件事——会话队列（§1 已落核心）、分对话（类 Claude Code btw 的侧聊）、subagent 设计。分对话语义按 Claude Code 官方文档：侧聊可读主线程至此的全部上下文，回复**不回写**主对话，关闭即返回（Ctrl+; 或 `/btw`）。同类业界面：VS Code Copilot CLI `/fork`（全量 fork 或从 checkpoint fork，两会话完全独立）与 `/side`（轻量平行提问不干扰主任务，VS Code 1.110/1.113 更新日志）。subagent 设计在 §1 已有 pi-subagents 六项机制入档（并行组/child-safe state/能力交集/容量槽位/live-revive/headless 排空），本节补四仓执行体与分支原语的新证据，不重复 pi 部分。
+
+**研究副本（2026-12-01 浅克隆，archive/ 不入库）**：goose（block/goose，Apache-2.0 © Block）、pydantic-deep（vstorm-co，MIT）、opencode（sst/opencode，MIT © 2025 opencode）、pi-mono（badlogic，MIT © 2026 Earendil Inc.）。pi-subagents 的底座即 pi-mono，本体刻意不带 subagent（README 定位：sub-agent 由扩展补齐）。
+
+**四仓源码实证**：
+
+1. **goose（Rust）——subagent 执行体范本**：
+   - delegate 工具参数面（`crates/goose/src/agents/platform_extensions/summon.rs:476-546`）：instructions/source/parameters/extensions/provider/model/temperature/max_turns/context/working_dir/resume，支持 ad-hoc、source-based、combined、resume 四种委派形态。
+   - 子会话落盘且显式指父（`summon.rs:411-449`）：`SessionType::SubAgent` + 非空父会话时写 `parent_session_id`——子对话是可恢复、可追溯的一等会话。
+   - 执行体与回流（`crates/goose/src/agents/subagent_handler.rs:99-187`）：`tokio::spawn` 跑子任务，`mpsc` 向父发 `SubagentUpdate::ToParent`、完成发 `Finished`——进程内异步非阻塞、事件流回父会话。
+   - 状态机收尾（`crates/goose/src/agents/state_machine/ops_subagent.rs:214-295`）：主循环持 pending/running 两列，按并发上限启动，`running.subagent_runs.next().await` 等完成事件；`:77-90` 工具结果 meta 带 `DELEGATED_META_KEY` + `subagent_session_id` 标识委派结果；`:155-166` 完成通知按剩余任务数决定是否展示输出。
+   - 并发治理（`crates/oi-kit-agent/src/subagent.rs:146-170`）：`max_concurrency` 默认 `NonZeroUsize::MAX`，`with_max_concurrency` 收紧。
+2. **pydantic-deep（Python）——fork/分支原语范本**：
+   - 分支即对象（`pydantic_deep/features/forking/types.py:17-35`）：`BranchSpec{label, steer, model?, budget_usd?}`——每分支独立模型、独立 steering、独立预算。
+   - 隔离矩阵（`types.py:42-62`）：`BranchIsolation`——history 强制 copy；workspace/memory/todos 默认 copy；message_queue 隔离；team_bus 共享。
+   - fork 协调（`coordinator.py:471-613`）：保存 pre-fork 历史、克隆 deps、建分支 workspace/overlay、挂预算 watcher，`asyncio.create_task` 启动；分支体 `_run_branch_with_approval`（`:615-700`）在各自 workspace 跑 `agent.run(steer, message_history, deps, workspace)`。
+   - BranchOverlay CoW 文件系统（`isolation.py:315-417`）：读操作查 overlay 未命中 fall through 到父；写操作只进 overlay 并记 `FileChange`，删除走 `_record_removal` 标记（`:438-474`）。
+   - merge 裁决（`coordinator.py:932-1039`）：`merge_or_select` 选 winner、取消丢弃其余分支、winner overlay flush 回父 workspace，返回 `MergeResult{applied, conflicts, errors, deleted}`。
+   - CLI 接线（`apps/cli/forking.py:182-253`）：`start_fork_from_cli` 建 coordinator + `label_to_id` 映射供 /merge 与 steering 后续引用。
+3. **opencode（TS）——subagent 定义面与 code-mode 原语**：
+   - markdown 定义（`.opencode/agent/translator.md:2-5`）：frontmatter description/mode/model；用户可选 agent 的强制条件 `mode !== "subagent" && !hidden`（`packages/core/src/agent.ts:54`）——primary/subagent 在选择面互斥。
+   - code-mode 原语（`packages/core/src/codemode/agents.ts:120-128`）：脚本内 `agent(prompt, {schema?, agent?, model?, effort?, label?, retries?})` 起独立 child session 的 subagent，等待并返回最终文本或 schema 校验值；`llm()` 是无工具无历史的单次调用；指导语鼓励单 execute 内 `Promise.all` 批量派发、中间结果不回主会话——subagent 成了可编程原语而非仅工具。
+   - 观测面（`packages/app/src/session/composer/subagent-bar.tsx:11-113`）：running/succeeded/failed/interrupted 四态、耗时、agent/model、`backToParent` 返回主会话。
+   - 命令路由（`packages/core/src/config/plugin/command.ts:75`）按 `mode === "subagent"` 分流；worktree 隔离有测试（`packages/core/test/worktree.test.ts:240-244`）。
+4. **pi-mono（TS）——队列底座与 RPC 面（补证 §1 队列三件套）**：
+   - `PendingMessageQueue`（`packages/agent/src/agent.ts:149-180`）：单 FIFO，消费模式 `all` / `one-at-a-time` 两档——pi 核心把「整队合并 vs 逐条递送」做成队列消费语义，正是 D2.2 待裁决项的业界同款。
+   - 对外入口（`agent.ts:289-342`）：`steer()` / `followUp()` + steeringMode/followUpMode + peek/clear；契约定义（`types.ts:282-306`）与 beforeToolCall/afterToolCall 钩子（`:319-341`）。
+   - 核心循环消费 steering/follow-up 队列（`agent/src/agent-loop.ts:172-329`），事件面 message_start/update/end（`:386-479`）。
+   - RPC 模式（`packages/coding-agent/src/modes/rpc/rpc-mode.ts:438-443`）：外部驱动者 `session.steer/followUp(..., {source: "rpc"})`——消息来源进递送语义，QueueSource 应含 External 的业界同款；会话即 session.jsonl（`modes/interactive/session-share.ts:66`）。
+
+**设计定案（结合 hf 实际）**：
+
+核心洞察：分对话（用户侧）与 subagent（模型侧）共用同一底层原语——**分支会话** = fork 点历史快照 + 独立 agent loop 实例 + 隔离矩阵。差别只在三个开关：读什么（主历史快照 vs 空上下文+任务书）、写给谁（默认丢弃 vs 回流为结果）、谁驱动（用户键盘 vs 工具调用）。pydantic-deep 的 BranchSpec、goose 的 SessionType::SubAgent、Claude Code 的 btw/Task 工具是同一原语的三种产品化。
+
+1. **分支会话原语（runtime 层）**：`BranchSession`——fork_point（主会话消息数）+ 历史快照（copy；hf 消息结构本就不可变，clone 成本可接受）+ 独立 AgentRuntime 实例（`reset_for_task` 先例已验证「换新鲜上下文」路径，`crates/runtime/src/conversation.rs:1039-1079`）+ `parent_session_id` 落盘（goose 同款，子会话可追溯）。隔离矩阵按 pydantic-deep BranchIsolation 收敛：消息队列隔离（分支有自己的队列实例，QueueSource::Subagent/SideChat 落各自队列）；预算独立计量（复用 usage 记账）。**CoW overlay 明确不做**：pydantic-deep 的 BranchOverlay 依赖 workspace 虚拟化，hf 的「写」是全盘真实文件，上 VFS 层成本/收益不成比例；merge 的文件冲突问题由 §17 三层竞态保护（E1 文件锁 → E2 hash 复验 → E3 worktree）统一解决，两条路线不重复建设——merge 只借鉴裁决语义（winner + 其余丢弃 + 结果报告）。
+2. **分对话/侧聊（用户面）**：语义按 Claude Code btw——读主线程 fork 点前全量历史，回复不回写主对话，关闭即丢弃；显式回写只有一条路：侧聊结论作为一条 FollowUp 队列项注入主会话（QueueSource 加 `SideChat`）。与 pydantic-deep /merge 对照：hf 选择「文本注入而非 overlay flush」，因为侧聊分支只读不改文件，没有 FS 层冲突可 merge。入口：`/btw` 命令 + 键位；TUI 侧复用 section 机制（MAX_SECTIONS=9）渲染侧聊面板并标记侧聊身份，REPL 侧 `/btw` 进入 / `/btw close` 退出。与多 section 的关系：section 是并行完整会话（独立上下文互不读取），侧聊是 fork 自当前 section 的只读分支——二者叠加不冲突。持久性裁决见 D30.2。
+3. **subagent spawn 面（模型面）**：工具 `subagent`（tools crate `execute_tool` 加分支）+ runtime `spawn_worker`。参数面照 goose delegate 收敛：objective/prompt、model（可选）、max_turns、tools_ceiling（可选收窄）、budget（可选）；不做 goose 的 source-based/resume 两形态（hf 无 pi 的 source 概念；恢复交给分支会话原语）。执行体：同进程 tokio task（goose 模式 spawn + mpsc 事件回流），复用 §4 JobRegistry 槽位治理与 finalize_on_shutdown 停机对账；子进程形态仅在「隔离抗崩溃」需求实证出现时升级（pi-subagents live/revive 已入档，不重复设计）。结果回流：完成事件作为 tool result 注入主循环，meta 带 `subagent_session_id`（goose DELEGATED_META_KEY 同款），超长结果走「摘要 + 落盘文件引用」不全文注入。治理四件：并发槽位（goose max_concurrency 同款）+ spawn 深度上限 + 单 run spawn 计数（pi-subagents maxSubagentSpawnsPerRun=64 先例）+ 能力天花板取交集（pi-subagents intersect 语义，工人 ≤ 监工，落 permissions.rs 既有 mode+Prompt 门）。观测面按 opencode subagent-bar 四态（running/succeeded/failed/interrupted + 耗时），多工人渲染按组折叠对齐 pi-subagents parallelGroups 先例。code-mode 原语形态（opencode `agent()` 可编程批量派发）列为 P2 观察项，先做单工具版。
+4. **队列底座补强（D2.2 由调研假设升为有据定案）**：pi 核心 PendingMessageQueue 的 all/one-at-a-time 两档消费 = D2.2「逐条默认、合并 opt-in」的业界同款；RPC steer/followUp 带 source 佐证 QueueSource 枚举应含 External/Subagent/SideChat——subagent 完成事件与侧聊回写都走队列递送状态机（routed→delivered），`/queue` 观测面统一可见。
+5. **明确不做**：CoW overlay 文件系统、通用多 agent 平台、跨机器编排、worker 自建工具（工具面仍宿主注册表单点分发）、subagent 结果自动并入主对话（必须经用户可见的队列项或 tool result，沿 §26「任务归请求」纪律）。
+
+**待裁决（D 编号）**：
+- **D30.1 侧聊回写通道**：默认丢弃 + 显式注入 FollowUp，还是默认注入可撤？倾向前者（btw 语义本义）。
+- **D30.2 侧聊持久性**：临时会话不落盘 vs 落盘为 SubAgent session（goose 同款，doctor 可见）？倾向后者，复用会话存储。
+- **D30.3 subagent 默认执行体**：同进程 tokio task 默认无争议；子进程形态的触发条件待定（建议：出现真实隔离需求再升级，不预建）。
+- **D30.4 spawn 治理数值**：并发槽位、深度上限、单 run spawn 上限三数待定（建议并发 4 起步、深度 1、单 run 16）。
+- **D30.5 侧聊读主历史的形态**：fork 点全量消息 copy（简单、大）vs fork 点快照经 §27 T1 分级压缩后注入（省 token、依赖 §27 manifest）？倾向后者，与 §27 P1 章节索引复用。
+
+**依赖排序**：分支会话原语 → 分对话 UI（TUI/REPL）与 subagent 工具 → 队列 QueueSource 扩展（与 §1 D2.1-D2.4 合流实施）。§17 E1 文件锁先行（subagent 写面依赖它）。
