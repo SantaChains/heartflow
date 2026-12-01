@@ -1,4 +1,13 @@
 
+# heartflow 1.8.1 - 2026-12-01
+
+## 缺陷修复
+
+- **runtime**: 压缩滞回闸——gate 触发与 compact_with 实际执行解耦，无窗口配置下 preserve 尾巴超阈值不再逐边界重触发（lifetime 27k 事件×均删2.8条的抖动根因） (`b57de38`)
+
+- **release**: Crates.io 发布拓扑修正——store 先于 tools（§33 P1 后 tools 新增 store 依赖，v1.8.0 实测在 tools 重试 5 次耗尽） (`d19944a`)
+
+
 # heartflow 1.8.0 - 2026-12-01
 
 ## 新功能
