@@ -55,8 +55,7 @@ fn temp_path(tag: &str) -> PathBuf {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |elapsed| elapsed.as_nanos());
     std::env::temp_dir().join(format!("hf-cassette-{tag}-{nanos}-{id}.json"))
 }
 
@@ -315,8 +314,17 @@ async fn a_recorded_session_replays_through_the_real_loop() {
     )
     .await;
 
+    // `runtime_ms` is accumulated wall-clock time per drive (`conversation.rs`
+    // adds the real elapsed time of every turn), so recording and replaying
+    // land on different values by design — scheduling jitter alone moves it.
+    // Fidelity of the cassette covers everything else: messages, tool loop,
+    // usage, cwd. Zero both sides before comparing.
+    let mut expected = recorded.clone();
+    expected.runtime_ms = 0;
+    let mut actual = replayed.clone();
+    actual.runtime_ms = 0;
     assert_eq!(
-        recorded, replayed,
+        expected, actual,
         "replaying a cassette must reproduce the recorded session exactly"
     );
     // user, assistant(tool_use), tool result, assistant(text)
