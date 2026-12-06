@@ -20,8 +20,8 @@ pub use image::{
     GenerateImageReport, ImageConfig,
 };
 pub use memory::{
-    memory_tool_specs, run_memory_append, run_memory_delete, run_memory_replace,
-    MemoryAppendInput, MemoryDeleteInput, MemoryReplaceInput,
+    memory_tool_specs, run_memory_append, run_memory_delete, run_memory_replace, MemoryAppendInput,
+    MemoryDeleteInput, MemoryReplaceInput,
 };
 pub use todo::{task_id, todo_tool_spec, TodoItem, TodoLedger, TodoStatus};
 pub use web::{

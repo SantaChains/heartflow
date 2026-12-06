@@ -243,11 +243,17 @@ mod tests {
 
     #[test]
     fn short_queries_fall_back_to_substring_scan() {
-        let entries: Vec<String> = vec!["用 uv 管理 Python 依赖".to_string(), "cargo make 构建".to_string()];
+        let entries: Vec<String> = vec![
+            "用 uv 管理 Python 依赖".to_string(),
+            "cargo make 构建".to_string(),
+        ];
         let hits = memory_candidates(&entries, "依赖", 3);
         assert_eq!(
             hits,
-            vec![MemoryCandidate { index: 0, rank: 0.0 }],
+            vec![MemoryCandidate {
+                index: 0,
+                rank: 0.0
+            }],
             "2 code points < trigram min => LIKE-style scan"
         );
     }

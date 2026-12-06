@@ -61,7 +61,9 @@ fn memory_path(scope: &str) -> Result<PathBuf, String> {
 fn home_heartflow_dir() -> Result<PathBuf, String> {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
-        .map_err(|_| "neither USERPROFILE nor HOME is set; cannot locate the user memory file".to_string())?;
+        .map_err(|_| {
+            "neither USERPROFILE nor HOME is set; cannot locate the user memory file".to_string()
+        })?;
     Ok(PathBuf::from(home).join(".heartflow"))
 }
 
@@ -207,9 +209,9 @@ fn similar_entries(blocks: &[(&'static str, String)], query: &str) -> Vec<serde_
     memory_candidates(&texts, query, 3)
         .into_iter()
         .filter_map(|hit| {
-            bullets.get(hit.index).map(|(label, text)| {
-                json!({"label": label, "text": text, "rank": hit.rank})
-            })
+            bullets
+                .get(hit.index)
+                .map(|(label, text)| json!({"label": label, "text": text, "rank": hit.rank}))
         })
         .collect()
 }
@@ -257,7 +259,13 @@ pub fn run_memory_append(input: MemoryAppendInput) -> Result<String, String> {
     std::fs::create_dir_all(path.parent().unwrap_or(&PathBuf::from(".")))
         .map_err(|e| e.to_string())?;
     std::fs::write(&path, new_content).map_err(|e| e.to_string())?;
-    record_audit(&input.scope, &input.label, "ADD", None, Some(input.content.trim()));
+    record_audit(
+        &input.scope,
+        &input.label,
+        "ADD",
+        None,
+        Some(input.content.trim()),
+    );
     let mut payload = json!({
         "type": "memory",
         "written": true,
@@ -267,7 +275,9 @@ pub fn run_memory_append(input: MemoryAppendInput) -> Result<String, String> {
     });
     if !similar.is_empty() {
         payload["similar"] = json!(similar);
-        payload["hint"] = json!("similar memory entries exist; consider memory_replace to merge instead of duplicating");
+        payload["hint"] = json!(
+            "similar memory entries exist; consider memory_replace to merge instead of duplicating"
+        );
     }
     to_pretty_json(payload)
 }
@@ -279,18 +289,22 @@ pub fn run_memory_append(input: MemoryAppendInput) -> Result<String, String> {
 #[allow(clippy::needless_pass_by_value)]
 pub fn run_memory_replace(input: MemoryReplaceInput) -> Result<String, String> {
     let path = memory_path(&input.scope)?;
-    let existing = std::fs::read_to_string(&path)
-        .map_err(|e| format!("memory file unreadable: {e}"))?;
+    let existing =
+        std::fs::read_to_string(&path).map_err(|e| format!("memory file unreadable: {e}"))?;
     let label = input.label.to_ascii_lowercase();
-    let section = SECTIONS
-        .iter()
-        .find(|s| **s == label)
-        .ok_or_else(|| format!("unknown memory section `{label}` (expected persona/human/project)"))?;
+    let section = SECTIONS.iter().find(|s| **s == label).ok_or_else(|| {
+        format!("unknown memory section `{label}` (expected persona/human/project)")
+    })?;
     let mut blocks = parse_blocks(&existing);
     let block = blocks
         .iter_mut()
         .find(|(name, _)| name == section)
-        .ok_or_else(|| format!("section `{label}` does not exist yet in {}", path.to_string_lossy()))?;
+        .ok_or_else(|| {
+            format!(
+                "section `{label}` does not exist yet in {}",
+                path.to_string_lossy()
+            )
+        })?;
     let hits = block.1.matches(&input.old_string).count();
     if hits == 0 {
         return Err(format!(
@@ -305,7 +319,13 @@ pub fn run_memory_replace(input: MemoryReplaceInput) -> Result<String, String> {
     block.1 = block.1.replacen(&input.old_string, &input.new_string, 1);
     let new_content = render_blocks(&blocks);
     std::fs::write(&path, new_content).map_err(|e| e.to_string())?;
-    record_audit(&input.scope, &label, "UPDATE", Some(&input.old_string), Some(&input.new_string));
+    record_audit(
+        &input.scope,
+        &label,
+        "UPDATE",
+        Some(&input.old_string),
+        Some(&input.new_string),
+    );
     // §33 P1: richer-wins check (arXiv 2504.19413 InformationContent) — a
     // much-shorter replacement likely dropped information; warn instead of
     // refusing, the operator approves the call either way.
@@ -316,8 +336,10 @@ pub fn run_memory_replace(input: MemoryReplaceInput) -> Result<String, String> {
         "label": label,
         "path": path.to_string_lossy(),
     });
-    let (old_chars, new_chars) =
-        (input.old_string.chars().count(), input.new_string.chars().count());
+    let (old_chars, new_chars) = (
+        input.old_string.chars().count(),
+        input.new_string.chars().count(),
+    );
     if new_chars * 2 < old_chars {
         payload["warning"] = json!(format!(
             "replacement is much shorter ({new_chars} vs {old_chars} chars); confirm no information was lost"
@@ -345,18 +367,22 @@ pub fn run_memory_delete(input: MemoryDeleteInput) -> Result<String, String> {
         return Err("old_string is empty; name the entry to delete".to_string());
     }
     let path = memory_path(&input.scope)?;
-    let existing = std::fs::read_to_string(&path)
-        .map_err(|e| format!("memory file unreadable: {e}"))?;
+    let existing =
+        std::fs::read_to_string(&path).map_err(|e| format!("memory file unreadable: {e}"))?;
     let label = input.label.to_ascii_lowercase();
-    let section = SECTIONS
-        .iter()
-        .find(|s| **s == label)
-        .ok_or_else(|| format!("unknown memory section `{label}` (expected persona/human/project)"))?;
+    let section = SECTIONS.iter().find(|s| **s == label).ok_or_else(|| {
+        format!("unknown memory section `{label}` (expected persona/human/project)")
+    })?;
     let mut blocks = parse_blocks(&existing);
     let block = blocks
         .iter_mut()
         .find(|(name, _)| name == section)
-        .ok_or_else(|| format!("section `{label}` does not exist yet in {}", path.to_string_lossy()))?;
+        .ok_or_else(|| {
+            format!(
+                "section `{label}` does not exist yet in {}",
+                path.to_string_lossy()
+            )
+        })?;
     let hits: Vec<usize> = block
         .1
         .lines()
@@ -377,7 +403,13 @@ pub fn run_memory_delete(input: MemoryDeleteInput) -> Result<String, String> {
             ))
         }
     }
-    let removed = block.1.lines().nth(hits[0]).unwrap_or_default().trim().to_string();
+    let removed = block
+        .1
+        .lines()
+        .nth(hits[0])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     block.1 = block
         .1
         .lines()
@@ -506,7 +538,10 @@ mod tests {
         let file = "## project\n- prefer uv\n- prefer uv\n";
         // Two hits -> refused.
         let err = run_memory_replace(
-            serde_json::from_str(r#"{"label":"project","old_string":"- prefer uv","new_string":"- x"}"#).unwrap(),
+            serde_json::from_str(
+                r#"{"label":"project","old_string":"- prefer uv","new_string":"- x"}"#,
+            )
+            .unwrap(),
         );
         // run_memory_replace reads a file; test the pure half instead.
         let blocks = parse_blocks(file);
@@ -524,8 +559,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::env::set_var("USERPROFILE", &dir);
         let out = run_memory_append(
-            serde_json::from_str(r#"{"label":"human","content":"prefers zh responses"}"#)
-                .unwrap(),
+            serde_json::from_str(r#"{"label":"human","content":"prefers zh responses"}"#).unwrap(),
         )
         .expect("append ok");
         assert!(out.contains("\"written\": true"));
@@ -581,7 +615,11 @@ mod tests {
         assert!(file.contains("## project"));
         let rows = audit_rows(&home);
         let events: Vec<&str> = rows.iter().map(|r| r.event.as_str()).collect();
-        assert_eq!(events, ["DELETE", "ADD"], "append then delete, newest first");
+        assert_eq!(
+            events,
+            ["DELETE", "ADD"],
+            "append then delete, newest first"
+        );
         assert!(rows[0].is_deleted && rows[0].old_memory.is_some());
         assert_eq!(rows[0].actor_id, "agent");
     }
@@ -622,8 +660,10 @@ mod tests {
         let _env = lock_env();
         let home = temp_home("similar");
         run_memory_append(
-            serde_json::from_str(r#"{"label":"project","content":"python deps prefer uv over pip"}"#)
-                .unwrap(),
+            serde_json::from_str(
+                r#"{"label":"project","content":"python deps prefer uv over pip"}"#,
+            )
+            .unwrap(),
         )
         .expect("seed");
         // Not an exact duplicate, so it writes — but must hint at the twin.
@@ -632,12 +672,19 @@ mod tests {
         )
         .expect("append ok");
         assert!(out.contains("\"written\": true"));
-        assert!(out.contains("\"similar\"") && out.contains("prefer uv over pip"), "{out}");
+        assert!(
+            out.contains("\"similar\"") && out.contains("prefer uv over pip"),
+            "{out}"
+        );
         assert!(out.contains("memory_replace"), "{out}");
         let rows = audit_rows(&home);
         assert_eq!(rows.len(), 2, "both ADDs audited");
         assert_eq!(rows[0].event, "ADD");
-        assert!(rows[0].new_memory.as_deref().unwrap().contains("prefer uv over pip"));
+        assert!(rows[0]
+            .new_memory
+            .as_deref()
+            .unwrap()
+            .contains("prefer uv over pip"));
     }
 
     #[test]

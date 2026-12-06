@@ -308,7 +308,10 @@ mod risk_stage_tests {
         ) -> Pin<Box<dyn Future<Output = PermissionPromptDecision> + 'a>> {
             Box::pin(async move {
                 assert!(
-                    request.reason.as_deref().is_some_and(|r| r.contains("blast radius")),
+                    request
+                        .reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("blast radius")),
                     "the risk stage must explain itself: {:?}",
                     request.reason
                 );
@@ -321,7 +324,11 @@ mod risk_stage_tests {
     /// included. This is the fix for "Allow mode permits anything".
     #[tokio::test]
     async fn catastrophic_denies_even_in_allow_mode() {
-        for mode in [PermissionMode::Allow, PermissionMode::Prompt, PermissionMode::Deny] {
+        for mode in [
+            PermissionMode::Allow,
+            PermissionMode::Prompt,
+            PermissionMode::Deny,
+        ] {
             let outcome = policy(mode)
                 .authorize("bash", r#"{"command":"rm -rf ~"}"#, None)
                 .await;
@@ -338,7 +345,11 @@ mod risk_stage_tests {
     #[tokio::test]
     async fn confirm_prompts_even_in_allow_mode() {
         let outcome = policy(PermissionMode::Allow)
-            .authorize("bash", r#"{"command":"git clean -fd"}"#, Some(&mut ApprovingPrompter))
+            .authorize(
+                "bash",
+                r#"{"command":"git clean -fd"}"#,
+                Some(&mut ApprovingPrompter),
+            )
             .await;
         assert_eq!(outcome, PermissionOutcome::Allow);
     }

@@ -447,7 +447,8 @@ impl Store {
                 created_at: row.get(9)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     /// Delete a session; its messages cascade and its FTS rows are removed first.
@@ -856,11 +857,16 @@ mod tests {
                 .expect("record");
         }
         let history = store.memory_history(10).expect("history");
-        assert_eq!(history.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(), ["DELETE", "UPDATE", "ADD"]);
+        assert_eq!(
+            history.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(),
+            ["DELETE", "UPDATE", "ADD"]
+        );
         assert_eq!(history[0].memory_id, "mDELETE");
         assert!(history[0].is_deleted && history[0].old_memory.as_deref() == Some("old"));
         assert_eq!(history[1].new_memory.as_deref(), Some("new"));
-        assert!(history.iter().all(|r| r.actor_id == "agent" && r.role == "assistant"));
+        assert!(history
+            .iter()
+            .all(|r| r.actor_id == "agent" && r.role == "assistant"));
         assert_eq!(store.memory_history(2).expect("limit").len(), 2);
     }
 

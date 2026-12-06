@@ -168,9 +168,7 @@ impl SearchEngine for Wayback {
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         // A scheme-less host is allowed: users type "example.com/page", the
         // CDX API accepts that. Anything with spaces is not a URL.
-        if query.trim().is_empty()
-            || query.chars().any(char::is_whitespace)
-            || !query.contains('.')
+        if query.trim().is_empty() || query.chars().any(char::is_whitespace) || !query.contains('.')
         {
             return Err(EngineFailure::NotResultsPage(
                 "wayback needs a URL as its query (e.g. example.com/page)",
@@ -423,8 +421,13 @@ fn parse_crossref(body: &str) -> Result<Vec<WebSearchHit>, EngineFailure> {
 fn parse_wayback(body: &str) -> Result<Vec<WebSearchHit>, EngineFailure> {
     let rows: Vec<Vec<String>> = serde_json::from_str(body)
         .map_err(|_| EngineFailure::NotResultsPage("reply is not CDX JSON"))?;
-    if rows.first().is_none_or(|header| header.first().is_none_or(|c| c != "timestamp")) {
-        return Err(EngineFailure::NotResultsPage("CDX reply is missing its header row"));
+    if rows
+        .first()
+        .is_none_or(|header| header.first().is_none_or(|c| c != "timestamp"))
+    {
+        return Err(EngineFailure::NotResultsPage(
+            "CDX reply is missing its header row",
+        ));
     }
     Ok(rows
         .into_iter()
@@ -527,8 +530,7 @@ Second line.  </summary>
 
     #[test]
     fn wayback_parser_builds_snapshot_urls() {
-        let body =
-            r#"[["timestamp","original","statuscode"],["20230101000000","example.com/page","200"]]"#;
+        let body = r#"[["timestamp","original","statuscode"],["20230101000000","example.com/page","200"]]"#;
         let hits = parse_wayback(body).expect("cdx ok");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Wayback snapshot of example.com/page");
@@ -554,8 +556,7 @@ Second line.  </summary>
 
     #[test]
     fn adapters_register_as_engines_and_unknown_names_are_reported() {
-        let (engines, problems) =
-            from_spec("arxiv,github,wikipedia:zh,crossref,wayback,ddg");
+        let (engines, problems) = from_spec("arxiv,github,wikipedia:zh,crossref,wayback,ddg");
         assert!(problems.is_empty(), "{problems:?}");
         let ids: Vec<String> = engines.iter().map(|e| e.id()).collect();
         assert_eq!(

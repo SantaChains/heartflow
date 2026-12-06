@@ -147,11 +147,29 @@ impl RiskContext {
 /// and its built-in aliases (`ri`, `del`, `erase`, `rd`), lowercased.
 const DESTRUCTIVE_COMMANDS: &[&str] = &[
     // POSIX family.
-    "rm", "rmdir", "shred", "unlink", "truncate", "dd", "mkfs", "mkfs.ext4", "mkfs.xfs",
-    "fdisk", "parted", "wipefs", "srm",
+    "rm",
+    "rmdir",
+    "shred",
+    "unlink",
+    "truncate",
+    "dd",
+    "mkfs",
+    "mkfs.ext4",
+    "mkfs.xfs",
+    "fdisk",
+    "parted",
+    "wipefs",
+    "srm",
     // PowerShell family (aliases included, lowercase).
-    "remove-item", "ri", "del", "erase", "rd", "clear-content", "format-volume",
-    "format-disk", "initialize-disk",
+    "remove-item",
+    "ri",
+    "del",
+    "erase",
+    "rd",
+    "clear-content",
+    "format-volume",
+    "format-disk",
+    "initialize-disk",
 ];
 
 /// Commands that run another command. The real program is one of their
@@ -164,7 +182,16 @@ const WRAPPER_COMMANDS: &[&str] = &[
 
 /// Commands that take their program from a string we cannot parse reliably.
 /// Treated as opaque (`Confirm`) rather than assumed safe.
-const OPAQUE_COMMANDS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "iex", "invoke-expression"];
+const OPAQUE_COMMANDS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "iex",
+    "invoke-expression",
+];
 
 /// Destructive only with specific flags or subcommands.
 const CONDITIONALLY_DESTRUCTIVE: &[&str] = &["git", "chmod", "chown", "find"];
@@ -176,7 +203,9 @@ enum Token {
     /// `;`, `|`, `&`, `&&`, `||`, newline — segment separators.
     Separator,
     /// `>` or `>>` (and `2>`, `&>`): the next word is a redirection target.
-    Redirect { append: bool },
+    Redirect {
+        append: bool,
+    },
 }
 
 /// Shell-lex a command line: splits on whitespace and operators, honours
@@ -282,10 +311,7 @@ fn normalize_path(raw: &str, home: Option<&Path>) -> String {
         let home_text = home.to_string_lossy().to_string();
         if text == "~" || text == "$HOME" || text == "${HOME}" {
             text = home_text;
-        } else if let Some(rest) = text
-            .strip_prefix("~/")
-            .or_else(|| text.strip_prefix("~\\"))
-        {
+        } else if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
             text = home.join(rest).to_string_lossy().to_string();
         } else if let Some(rest) = text
             .strip_prefix("$HOME/")
@@ -303,7 +329,9 @@ fn normalize_path(raw: &str, home: Option<&Path>) -> String {
 
 /// Whether a normalized target is a filesystem root (`/`, `c:` on Windows).
 fn is_root_target(normalized: &str) -> bool {
-    normalized == "/" || normalized.is_empty() || (normalized.len() == 2 && normalized.as_bytes()[1] == b':')
+    normalized == "/"
+        || normalized.is_empty()
+        || (normalized.len() == 2 && normalized.as_bytes()[1] == b':')
 }
 
 /// Credential and system paths whose destruction is never acceptable, spelled
@@ -459,13 +487,12 @@ fn classify_target(raw: &str, ctx: &RiskContext, recursive: bool) -> RiskFinding
         };
         // Inside means strictly under the working directory — a plain prefix
         // match would accept `/work/project2` for `/work/project`.
-        let inside = target_norm == working_norm
-            || target_norm.starts_with(&format!("{working_norm}/"));
+        let inside =
+            target_norm == working_norm || target_norm.starts_with(&format!("{working_norm}/"));
         if inside {
             return RiskFinding {
                 level: RiskLevel::Low,
-                reason: "destructive but bounded inside the working directory"
-                    .to_string(),
+                reason: "destructive but bounded inside the working directory".to_string(),
                 target: Some(raw.to_string()),
             };
         }
@@ -500,10 +527,7 @@ fn find_verb_index(words: &[String]) -> usize {
         let is_assignment = word.contains('=')
             && !word.starts_with('-')
             && word.split('=').next().is_some_and(|key| {
-                !key.is_empty()
-                    && key
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             });
         if is_wrapper || is_flag || is_duration || is_assignment {
             index += 1;
@@ -595,9 +619,11 @@ fn classify_segment(tokens: &[Token], ctx: &RiskContext) -> RiskAssessment {
             }
             findings.push(RiskFinding {
                 level: RiskLevel::Confirm,
-                reason: format!("`{verb}` with destructive flags deletes data \
+                reason: format!(
+                    "`{verb}` with destructive flags deletes data \
                                  whose set cannot be enumerated statically; \
-                                 confirm it serves the user's request"),
+                                 confirm it serves the user's request"
+                ),
                 target: None,
             });
             return RiskAssessment::from_findings(findings);
@@ -615,7 +641,8 @@ fn classify_segment(tokens: &[Token], ctx: &RiskContext) -> RiskAssessment {
             findings.push(RiskFinding {
                 level: RiskLevel::Confirm,
                 reason: "destructive command with no statically parseable \
-                         target; blast radius undeterminable".to_string(),
+                         target; blast radius undeterminable"
+                    .to_string(),
                 target: None,
             });
         }
@@ -695,10 +722,7 @@ mod tests {
     #[test]
     fn wrappers_are_unwrapped() {
         assert_eq!(level("sudo rm -rf target"), RiskLevel::Low);
-        assert_eq!(
-            level("env rm -rf /home/user"),
-            RiskLevel::Catastrophic
-        );
+        assert_eq!(level("env rm -rf /home/user"), RiskLevel::Catastrophic);
         assert_eq!(level("timeout 10 rm build"), RiskLevel::Low);
     }
 
@@ -716,7 +740,11 @@ mod tests {
             "shred ~/.aws/credentials",
             "rm -rf /home/user",
         ] {
-            assert_eq!(level(command), RiskLevel::Catastrophic, "should deny: {command}");
+            assert_eq!(
+                level(command),
+                RiskLevel::Catastrophic,
+                "should deny: {command}"
+            );
         }
     }
 
@@ -752,7 +780,10 @@ mod tests {
         // Overwriting a workspace file is destructive but bounded: it runs
         // without friction, same tier as `rm` inside the workspace.
         assert_eq!(level("echo hi > out.txt"), RiskLevel::Low);
-        assert_eq!(level("echo hi >> /home/user/.bashrc"), RiskLevel::Catastrophic);
+        assert_eq!(
+            level("echo hi >> /home/user/.bashrc"),
+            RiskLevel::Catastrophic
+        );
     }
 
     #[test]
@@ -763,10 +794,7 @@ mod tests {
 
     #[test]
     fn worst_segment_wins() {
-        assert_eq!(
-            level("cargo build && rm -rf ~"),
-            RiskLevel::Catastrophic
-        );
+        assert_eq!(level("cargo build && rm -rf ~"), RiskLevel::Catastrophic);
         assert_eq!(level("ls; rm build"), RiskLevel::Low);
     }
 
@@ -774,7 +802,10 @@ mod tests {
     fn explanation_names_the_target() {
         let assessment = assess("rm -rf ~", &ctx());
         let text = assessment.explanation();
-        assert!(text.contains('~'), "explanation should name the target: {text}");
+        assert!(
+            text.contains('~'),
+            "explanation should name the target: {text}"
+        );
         assert!(text.contains("never acceptable"));
     }
 

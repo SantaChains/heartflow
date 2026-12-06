@@ -801,8 +801,14 @@ fn execute_foreground(
     if hung.load(std::sync::atomic::Ordering::Relaxed) {
         let _ = out_reader.join();
         let _ = err_reader.join();
-        let (stdout, _) = out_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
-        let (stderr, _) = err_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        let (stdout, _) = out_cap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
+        let (stderr, _) = err_cap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
         let idle_ms = idle.map_or(timeout_ms, |d| {
             u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
         });
@@ -823,8 +829,14 @@ fn execute_foreground(
     // otherwise lose its tail).
     let _ = out_reader.join();
     let _ = err_reader.join();
-    let (stdout, _) = out_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
-    let (stderr, _) = err_cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+    let (stdout, _) = out_cap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot();
+    let (stderr, _) = err_cap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot();
     let status = wait_status.flatten();
     let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
     let return_code_interpretation = status.and_then(|status| status.code()).and_then(|code| {
@@ -858,7 +870,10 @@ fn execute_foreground(
 /// conversion and restores the old kill-at-timeout sweep. Any other value
 /// (including unset) keeps the conversion on.
 fn timeout_background_enabled() -> bool {
-    env::var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND").ok().as_deref() != Some("0")
+    env::var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND")
+        .ok()
+        .as_deref()
+        != Some("0")
 }
 
 /// §15 A1: a foreground command that hit its wall-clock timeout is moved to
@@ -1372,7 +1387,9 @@ mod tests {
     fn timeout_sweeps_descendants_in_opt_out_mode() {
         // The kill sweep is process-global env state; the conversion test
         // below asserts the opposite semantics, so hold the env lock.
-        let _guard = TIMEOUT_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TIMEOUT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         env::set_var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND", "0");
         let marker = env::temp_dir().join(format!(
             "hf-sweep-{}.pid",
@@ -1437,7 +1454,9 @@ mod tests {
     fn timeout_converts_command_to_background() {
         // Hold the env lock so the opt-out test cannot flip the conversion
         // off underneath us; the default (unset) is conversion-on.
-        let _guard = TIMEOUT_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TIMEOUT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         env::remove_var("HEARTFLOW_BASH_TIMEOUT_BACKGROUND");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1462,7 +1481,10 @@ mod tests {
         })
         .expect("the conversion path should return an output");
 
-        assert!(!output.interrupted, "a backgrounded command is not interrupted");
+        assert!(
+            !output.interrupted,
+            "a backgrounded command is not interrupted"
+        );
         assert_eq!(
             output.return_code_interpretation.as_deref(),
             Some("timeout_backgrounded"),
