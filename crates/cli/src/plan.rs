@@ -315,6 +315,7 @@ async fn run_one_task(
                 runtime,
                 &task_kickoff(&task.id, &task.content, attempt),
                 Some(prompter),
+                crate::turn::DockEnv::none(),
             )
             .await?;
             // Deterministic verify (no judge): turn succeeded, no tool errors,

@@ -34,20 +34,20 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
-use tui_textarea::{CursorMove, Input, Key, TextArea};
+use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea};
 use unicode_width::UnicodeWidthChar;
 
 use crate::mascot::Mascot;
 use crate::theme::{glyphs, Theme};
 use crate::viewport_term::CompanionTerminal;
 
-/// Map a crossterm key event onto tui-textarea's backend-agnostic [`Input`].
+/// Map a crossterm key event onto ratatui-textarea's backend-agnostic [`Input`].
 ///
-/// tui-textarea's `crossterm` feature carries its own `crossterm 0.28`
-/// dependency, which would fork crossterm inside this binary (ratatui 0.30 and
-/// inquire already share 0.29). The `no-backend` feature drops that module and
-/// this function replaces it, mirroring upstream `input/crossterm.rs`
-/// semantics exactly so behavior is unchanged.
+/// ratatui-textarea's `crossterm` feature carries its own `ratatui-crossterm`
+/// dependency; `default-features = false` drops that module so this binary
+/// keeps a single crossterm 0.29 copy (shared by ratatui and inquire). This
+/// function replaces it, mirroring upstream `input/crossterm.rs` semantics
+/// exactly so behavior is unchanged.
 #[must_use]
 pub(crate) fn tui_input(key: KeyEvent) -> Input {
     if key.kind == KeyEventKind::Release {
@@ -190,7 +190,7 @@ pub(crate) fn osc133(sequence: &str) {
 /// [`osc133`]). Used for the kitty keyboard protocol push/pop — which is
 /// unix-only (see `read_line_tui`), so the helper is too.
 #[cfg(unix)]
-fn csi(sequence: &str) {
+pub(crate) fn csi(sequence: &str) {
     let mut stdout = io::stdout();
     let _ = stdout.write_all(format!("\x1b[{sequence}").as_bytes());
     let _ = stdout.flush();
@@ -1384,7 +1384,7 @@ impl ReplEditor {
                 KeyCode::Char(']') => {
                     // Ctrl+]: prefix history search forward (older / next match).
                     // Grabs text before cursor as prefix, cycles through matches.
-                    let (row, col) = textarea.cursor();
+                    let DataCursor(row, col) = textarea.cursor();
                     let line = textarea.lines().get(row).cloned().unwrap_or_default();
                     // `cursor()` is character-wise; convert to a byte offset
                     // before slicing (any CJK char before the cursor would
@@ -1569,7 +1569,7 @@ impl ReplEditor {
                     // If a prefix search hint is active and cursor is at end of
                     // line, accept the hint by inserting the ghost suffix.
                     let accepted = if let Some((ref prefix, idx)) = *prefix_search {
-                        let (row, col) = textarea.cursor();
+                        let DataCursor(row, col) = textarea.cursor();
                         let line = textarea.lines().get(row).cloned().unwrap_or_default();
                         // `cursor()` is character-wise; compare against the
                         // char count — the byte length never matches for CJK
@@ -1674,7 +1674,7 @@ fn draw_frame(
     // entry right after the cursor in muted color. Only shown when the cursor is
     // on the first (input) row and there is room to display it.
     if let Some(suffix) = prefix_suffix {
-        let (cursor_row, cursor_col) = textarea.cursor();
+        let DataCursor(cursor_row, cursor_col) = textarea.cursor();
         if cursor_row == 0 {
             let line = textarea
                 .lines()
@@ -1737,7 +1737,7 @@ fn draw_frame(
     // column is display cells, not char count — see `display_col`. With the
     // 1-row editor rect, tui-textarea scrolls the cursor's line into view, so
     // the caret row is always the viewport's first row.
-    let (cursor_row, cursor_col) = textarea.cursor();
+    let DataCursor(cursor_row, cursor_col) = textarea.cursor();
     let line = textarea
         .lines()
         .get(cursor_row)
@@ -1961,7 +1961,7 @@ fn cycle_completion(
     *completion_idx = Some(next);
 }
 
-fn blank_textarea() -> TextArea<'static> {
+pub(crate) fn blank_textarea() -> TextArea<'static> {
     configure_textarea(TextArea::default())
 }
 
@@ -2266,7 +2266,7 @@ pub(crate) fn display_col(line: &str, col: usize) -> usize {
 /// Move the textarea cursor by one word in `direction`. Operates on the
 /// current line only (no cross-line jumps).
 fn move_word(textarea: &mut TextArea<'static>, backward: bool) {
-    let (row, col) = textarea.cursor();
+    let DataCursor(row, col) = textarea.cursor();
     let Some(line) = textarea.lines().get(row).cloned() else {
         return;
     };
@@ -2327,9 +2327,9 @@ fn read_line_fallback() -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        col_char_to_byte, complete, decode_history, display_col, echo_lines, encode_history_line,
-        menu_accept_on_enter, menu_window, move_word, suggest_command, textarea_from,
-        blank_textarea, CompletionContext, CompletionItem, Exit, History, ReplEditor,
+        blank_textarea, col_char_to_byte, complete, decode_history, display_col, echo_lines,
+        encode_history_line, menu_accept_on_enter, menu_window, move_word, suggest_command,
+        textarea_from, CompletionContext, CompletionItem, Exit, History, ReplEditor,
     };
     use crossterm::event::KeyCode;
 
@@ -2350,11 +2350,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("history.txt");
         // File order is oldest first; the newest entry is searched first.
-        std::fs::write(
-            &path,
-            "check the parser first\ncheck the renderer next\n",
-        )
-        .expect("seed history");
+        std::fs::write(&path, "check the parser first\ncheck the renderer next\n")
+            .expect("seed history");
 
         let mut editor = ReplEditor::new(&path);
         let key = |code: crossterm::event::KeyCode| {
@@ -2398,13 +2395,29 @@ mod tests {
         // Up again: cycle to the older match. Down: walk back to the newest.
         drive(&mut editor, KeyCode::Up, &mut textarea, &mut prefix_search);
         let (_, idx) = prefix_search.as_ref().expect("still armed");
-        assert_eq!(editor.history.entry_at(*idx), Some("check the parser first"));
-        drive(&mut editor, KeyCode::Down, &mut textarea, &mut prefix_search);
+        assert_eq!(
+            editor.history.entry_at(*idx),
+            Some("check the parser first")
+        );
+        drive(
+            &mut editor,
+            KeyCode::Down,
+            &mut textarea,
+            &mut prefix_search,
+        );
         let (_, idx) = prefix_search.as_ref().expect("back to newest");
-        assert_eq!(editor.history.entry_at(*idx), Some("check the renderer next"));
+        assert_eq!(
+            editor.history.entry_at(*idx),
+            Some("check the renderer next")
+        );
 
         // Down past the newest: the search drops; the draft is what remains.
-        drive(&mut editor, KeyCode::Down, &mut textarea, &mut prefix_search);
+        drive(
+            &mut editor,
+            KeyCode::Down,
+            &mut textarea,
+            &mut prefix_search,
+        );
         assert!(prefix_search.is_none(), "past newest clears the search");
         assert_eq!(textarea.lines().join("\n"), "check the", "draft intact");
 
@@ -2423,7 +2436,12 @@ mod tests {
         drive(&mut editor, KeyCode::Up, &mut textarea, &mut prefix_search);
         assert!(prefix_search.is_none(), "empty box never arms the search");
         assert_eq!(textarea.lines().join("\n"), "check the renderer next");
-        drive(&mut editor, KeyCode::Down, &mut textarea, &mut prefix_search);
+        drive(
+            &mut editor,
+            KeyCode::Down,
+            &mut textarea,
+            &mut prefix_search,
+        );
         assert_eq!(textarea.lines().join("\n"), "", "down returns to blank");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3089,7 +3107,7 @@ mod tests {
         // straight into byte slicing panicked on any multi-byte char before
         // the cursor (Ctrl+Left/Right with CJK input).
         let mut textarea = textarea_from("你好world");
-        use tui_textarea::CursorMove;
+        use ratatui_textarea::CursorMove;
         textarea.move_cursor(CursorMove::End);
         move_word(&mut textarea, true);
         // Ctrl+Left from the end lands before "world" (after "你好").

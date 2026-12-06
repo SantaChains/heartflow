@@ -46,7 +46,7 @@
 //!
 //! Hard constraints honored: no `unsafe`, no `unwrap`/`expect` on fallible
 //! paths (the terminal is always restored, even on panic), single crossterm
-//! 0.28 backend.
+//! 0.29 backend.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -69,18 +69,18 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap};
 use ratatui::{Frame, Terminal};
+use ratatui_textarea::{CursorMove, DataCursor, TextArea};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tui_textarea::{CursorMove, TextArea};
 
 use runtime::{
-    auto_record_turn_attributed, continue_nudge_mission_id, AgentEvent,
-    ApiClient, ConversationRuntime, MissionLedger, PermissionPromptDecision, PermissionPrompter,
+    auto_record_turn_attributed, continue_nudge_mission_id, AgentEvent, ApiClient,
+    ConversationRuntime, MissionLedger, PermissionPromptDecision, PermissionPrompter,
     PermissionRequest, RuntimeError, SteerMailbox, TokenUsage, ToolExecutor, TurnSummary,
 };
 
@@ -88,7 +88,6 @@ use crate::autopilot::{
     budget_stop, continue_nudge, single_active_mission_id, transport_backoff, wall_budget_low,
     MAX_TRANSPORT_RETRIES,
 };
-use crate::slash::format_wall_ms;
 use crate::config::ConfigWatcher;
 use crate::core::{
     guide_context, guide_draft, DeliveryMode, GuideContext, HeartModel, QueueSource,
@@ -97,6 +96,7 @@ use crate::editor::{display_col, tui_input, History};
 use crate::keymap::{Action, Keymap};
 use crate::markdown;
 use crate::settings::Settings;
+use crate::slash::format_wall_ms;
 use crate::theme::Theme;
 use crate::{expand_attachments, AgentRuntime, DiskSaver, SessionShared, TurnSaver};
 
@@ -109,9 +109,9 @@ use fold::*;
 #[allow(clippy::wildcard_imports)]
 use render::*;
 pub(crate) use render::{Chrome, Shell};
-pub(crate) use stream::{ScheduleDrain, SCHEDULE_TICK};
 #[allow(clippy::wildcard_imports)]
 use stream::*;
+pub(crate) use stream::{ScheduleDrain, SCHEDULE_TICK};
 
 type Backend = CrosstermBackend<io::Stdout>;
 
@@ -260,6 +260,59 @@ impl PermissionPrompter for TuiPermissionPrompter {
     }
 }
 
+/// A live slash-completion dropdown under the input bar. Built from the
+/// [`crate::slash::TUI_COMMANDS`] table on every keystroke while the draft is a
+/// single-line `/…` token, so it advertises only commands this shell can run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlashCompletion {
+    /// Matching command heads (label, one-line description).
+    candidates: Vec<(String, String)>,
+    /// Highlighted row into `candidates`.
+    selected: usize,
+}
+
+impl SlashCompletion {
+    /// Rebuild candidates for `draft`. Returns `None` unless the draft is a
+    /// single `/…` token (no whitespace yet) that prefixes a runnable command.
+    /// Once a space is typed the draft is in argument position — the REPL's
+    /// `completion_site` stops offering command heads there, and the TUI has no
+    /// argument pool, so the dropdown closes instead of re-popping on every
+    /// argument keystroke.
+    fn for_draft(draft: &str) -> Option<Self> {
+        if draft.contains(char::is_whitespace) {
+            return None;
+        }
+        let head = draft;
+        if !head.starts_with('/') {
+            return None;
+        }
+        let candidates: Vec<(String, String)> = crate::slash::TUI_COMMANDS
+            .iter()
+            .filter(|(name, _)| name.starts_with(head))
+            .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(Self {
+            candidates,
+            selected: 0,
+        })
+    }
+
+    /// Replace the whole input with the selected command head, appending a
+    /// space so the next keystroke starts the argument. `<N>` / `[NAME]` in the
+    /// label are display hints, not literal text — same convention as the
+    /// REPL's `command_completions`, so they never land in the draft.
+    fn accept(&self, input: &mut TextArea<'static>, keymap: &Keymap) {
+        let Some((name, _)) = self.candidates.get(self.selected) else {
+            return;
+        };
+        let head = name.split([' ', '<']).next().unwrap_or(name);
+        *input = editor_with_text(keymap, &format!("{head} "));
+    }
+}
+
 /// Elm model for the full-screen shell: everything [`view`] renders and
 /// everything `update` may change lives here, so the render pass stays pure.
 pub(crate) struct App {
@@ -268,6 +321,9 @@ pub(crate) struct App {
     transcript: Vec<Item>,
     /// The bottom input editor.
     input: TextArea<'static>,
+    /// Live slash-command dropdown while the draft is a `/…` token. `None`
+    /// outside that state, so Tab keeps its fold meaning on ordinary input.
+    slash_completion: Option<SlashCompletion>,
     /// Lines scrolled *up* from the bottom of the transcript (0 == pinned to
     /// the newest line).
     scroll_up: u16,
@@ -295,6 +351,9 @@ pub(crate) struct App {
     tool_step: usize,
     /// Most recent usage sample, surfaced in the status bar.
     last_usage: Option<TokenUsage>,
+    /// §24 P2: the provider stopped the current turn at the output ceiling, so
+    /// the status bar renders `out N/ceiling`. Reset when a new turn starts.
+    hit_output_ceiling: bool,
     /// Ctrl+C double-tap arming for cancelling a running turn.
     ctrl_c_armed: bool,
     /// Set by `submit()` when idle; drained by the loop and run as the next
@@ -392,6 +451,7 @@ impl App {
             title,
             transcript: Vec::new(),
             input,
+            slash_completion: None,
             scroll_up: 0,
             quit: false,
             status_note: String::from("full-screen shell · the input bar lists the active keys"),
@@ -401,6 +461,7 @@ impl App {
             running_tool: None,
             tool_step: 0,
             last_usage: None,
+            hit_output_ceiling: false,
             ctrl_c_armed: false,
             pending_submit: None,
             pending_steer: None,
@@ -443,6 +504,7 @@ impl App {
                 self.thinking_buf.clear();
                 self.running_tool = None;
                 self.tool_step = 0;
+                self.hit_output_ceiling = false;
                 self.ctrl_c_armed = false;
                 self.cancel_requested = false;
                 let hint = self.cancel_key_hint();
@@ -466,6 +528,34 @@ impl App {
                 true
             }
         }
+    }
+
+    /// Rebuild the slash dropdown from the current draft. Called after every
+    /// editor mutation so the candidate list tracks typing character by
+    /// character; an ordinary prose draft clears it, restoring Tab's fold role.
+    fn refresh_completion(&mut self) {
+        let draft = self.input.lines().join("\n");
+        self.slash_completion = SlashCompletion::for_draft(&draft);
+        // The input bar's Tab hint is live: `fold` while typing prose,
+        // `complete` while a slash dropdown is up. Refresh it in the same
+        // place the dropdown state changes so the two can never drift.
+        self.refresh_input_title();
+    }
+
+    /// Move the dropdown highlight, wrapping at both ends. Returns true only
+    /// when a dropdown is live, so the caller can fall through to the keymap
+    /// otherwise.
+    fn completion_nav(&mut self, delta: isize) -> bool {
+        let Some(ref mut completion) = self.slash_completion else {
+            return false;
+        };
+        let len = completion.candidates.len();
+        if len == 0 {
+            return false;
+        }
+        completion.selected =
+            (completion.selected as isize + delta).rem_euclid(len as isize) as usize;
+        true
     }
 
     /// Route a key: resolve it to a semantic [`Action`] through the keymap, then
@@ -507,7 +597,26 @@ impl App {
             // Any key other than the interrupt binding disarms the double-tap.
             self.ctrl_c_armed = false;
             self.input.insert_newline();
+            self.slash_completion = None;
             return true;
+        }
+        // A live slash dropdown owns Up/Down/Tab: navigation cycles candidates
+        // and Tab accepts the highlight. Without this, Tab would hit the keymap
+        // and fold the transcript while typing `/mo`. Enter still submits via
+        // the normal arm (with the typed text, not the highlight) so a fully
+        // typed command runs exactly as before.
+        if self.slash_completion.is_some() {
+            match key.code {
+                KeyCode::Up if key.modifiers.is_empty() => return self.completion_nav(-1),
+                KeyCode::Down if key.modifiers.is_empty() => return self.completion_nav(1),
+                KeyCode::Tab if key.modifiers.is_empty() => {
+                    if let Some(completion) = self.slash_completion.take() {
+                        completion.accept(&mut self.input, &self.keymap);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
         }
         let action = self.keymap.resolve(&key);
         // Any key other than the interrupt binding disarms the double-tap, so a
@@ -607,9 +716,13 @@ impl App {
             // editor (typing, Home/End, Ctrl+A/E, backspace, yank…).
             None => {
                 if self.history_nav(key) {
+                    // A recalled history line is never a command draft.
+                    self.slash_completion = None;
                     true
                 } else {
-                    self.input.input(tui_input(key))
+                    let changed = self.input.input(tui_input(key));
+                    self.refresh_completion();
+                    changed
                 }
             }
         }
@@ -629,7 +742,9 @@ impl App {
         if self.permission.is_some() || self.help_open || self.queue_panel.is_some() {
             return false;
         }
-        self.input.insert_str(text)
+        let changed = self.input.insert_str(text);
+        self.refresh_completion();
+        changed
     }
 
     /// The interrupt key's display name, for status hints that must stay
@@ -661,7 +776,7 @@ impl App {
     /// or hot-reload so the hint matches the live bindings. Only the block
     /// decoration changes; any text already typed is preserved.
     fn refresh_input_title(&mut self) {
-        let block = input_block(&self.keymap);
+        let block = input_block_with_completion(&self.keymap, self.slash_completion.is_some());
         self.input.set_block(block);
     }
 
@@ -670,6 +785,7 @@ impl App {
     fn submit(&mut self) {
         let text = self.input.lines().join("\n");
         self.input = editor(&self.keymap);
+        self.slash_completion = None;
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -678,6 +794,44 @@ impl App {
         // history file once `run_shell` has wired one). `history` and
         // `history_path` are disjoint fields, so the borrows do not conflict.
         self.history.push(&self.history_path, trimmed);
+        // Slash input is a command, never a turn. Commands the full-screen
+        // shell owns are produced by `dispatch_tui_slash` (through the sink, so
+        // nothing writes to raw stdout under the alternate screen); everything
+        // else gets an honest "not available here" note instead of being
+        // silently forwarded to the model as a prompt.
+        if trimmed.starts_with('/') {
+            self.push_line(Line::from(Span::styled(
+                format!("❯ {trimmed}"),
+                Style::default().fg(Theme::current().accent().ratatui()),
+            )));
+            match crate::slash::dispatch_tui_slash(trimmed) {
+                Some(lines) => {
+                    // Unknown commands and REPL-only commands carry their own
+                    // explanation in the transcript; mirror it into the status
+                    // bar so the warning is visible without scrolling back.
+                    let rejected = lines.iter().any(|line| {
+                        line.contains("unknown command") || line.contains("needs the blocking REPL")
+                    });
+                    if rejected {
+                        self.status_note = String::from("unsupported slash command in TUI");
+                    }
+                    for line in lines {
+                        self.push_line(Line::from(line));
+                    }
+                }
+                None => {
+                    // Defensive: today every command (including unknown ones)
+                    // is answered by `dispatch_tui_slash`. Keep the old honest
+                    // fallback if a future handler returns None.
+                    self.push_line(Line::from(String::from(
+                        "  command not available in the full-screen shell; unset HEARTFLOW_TUI to use it",
+                    )));
+                    self.status_note = String::from("unsupported slash command in TUI");
+                }
+            }
+            self.scroll_up = 0;
+            return;
+        }
         self.route_submission(trimmed, trimmed.to_string());
     }
 
@@ -731,7 +885,7 @@ impl App {
         {
             return false;
         }
-        let (row, _) = self.input.cursor();
+        let DataCursor(row, _) = self.input.cursor();
         let last_row = self.input.lines().len().saturating_sub(1);
         match key.code {
             KeyCode::Up if row == 0 => match self.history.prev().map(str::to_string) {
@@ -1040,6 +1194,7 @@ impl App {
                 true
             }
             AgentEvent::Truncated(reason) => {
+                self.hit_output_ceiling = provider::adapter::hit_output_ceiling(reason);
                 self.push_line(muted_line(format!("· turn truncated ({reason})")));
                 true
             }
@@ -1126,13 +1281,7 @@ impl App {
 
     /// Record a tool result as a foldable transcript item. Short outputs start
     /// expanded; longer ones collapse to a one-line marker (Tab toggles).
-    fn push_tool(
-        &mut self,
-        name: String,
-        is_error: bool,
-        output: &str,
-        duration_ms: Option<u64>,
-    ) {
+    fn push_tool(&mut self, name: String, is_error: bool, output: &str, duration_ms: Option<u64>) {
         let lines: Vec<String> = output
             .trim_end_matches('\n')
             .lines()

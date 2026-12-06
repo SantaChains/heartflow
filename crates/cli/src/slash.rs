@@ -10,6 +10,149 @@
 #[allow(clippy::wildcard_imports)]
 use crate::*;
 
+/// Where slash handlers' user-facing output goes. The blocking REPL writes to
+/// stdout; the full-screen TUI swaps in a sink that appends to its transcript,
+/// because a bare `println!` under the alternate screen writes outside
+/// ratatui's buffer and tears the frame. Swapped per dispatch, never global to
+/// the process: the REPL and TUI never drive a terminal at the same time.
+mod sink {
+    use std::cell::RefCell;
+
+    /// A line consumer the TUI installs to route slash output into its
+    /// transcript; `None` means "write to stdout" for the blocking REPL.
+    type LineSink = Box<dyn FnMut(&str)>;
+
+    // Thread-local, not a process global: `cargo test` runs slash-dispatching
+    // tests in parallel, and a shared sink would let one test capture another's
+    // output. Handlers are synchronous and `Capture` installs + drops in one
+    // call frame, so a thread-local also covers the TUI's async loop (no await
+    // inside a dispatch) without a mutex.
+    thread_local! {
+        static SINK: RefCell<Option<LineSink>> = const { RefCell::new(None) };
+    }
+
+    /// Emit one already-formatted line to the active sink (stdout by default).
+    pub(crate) fn emit(line: &str) {
+        SINK.with_borrow_mut(|guard| match guard.as_mut() {
+            Some(sink) => sink(line),
+            None => std::println!("{line}"),
+        });
+    }
+
+    /// A guard that installs `sink` for its lifetime and restores the prior one
+    /// on drop, so a panic during a slash command cannot leak a transcript
+    /// writer back into the REPL.
+    pub(crate) struct Capture(Option<LineSink>);
+
+    impl Capture {
+        pub(crate) fn install(sink: LineSink) -> Self {
+            SINK.with_borrow_mut(|guard| Self(guard.replace(sink)))
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            SINK.with_borrow_mut(|guard| *guard = self.0.take());
+        }
+    }
+}
+
+pub(crate) use sink::Capture;
+
+/// Slash commands the full-screen shell can actually execute. Single source
+/// for both the completion dropdown and `/help`, so the bar never advertises a
+/// command that would come back "unsupported". These are the handlers that need
+/// no REPL editor, permission prompter, provider selection or live runtime —
+/// only the disk/config state every section already has. Kept in sync with
+/// [`editor::COMMANDS`] by `tui_commands_are_a_subset_of_repl_commands`.
+pub(crate) const TUI_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show this help"),
+    ("/checkpoints", "List file snapshots taken before writes"),
+    ("/restore <N>", "Restore tracked files to checkpoint N"),
+    ("/sessions [FILTER]", "List saved sessions"),
+    ("/remember <T>", "Persist a pitfall/preference to MEMORY.md"),
+    ("/search <Q>", "Full-text search saved conversation history"),
+    ("/summary <MODE>", "Turn summary: off / brief / detailed"),
+    ("/init", "Write a starter AGENTS.md"),
+];
+
+/// Dispatch a slash command typed into the full-screen shell. Every handler's
+/// output is captured through [`Capture`] so nothing writes to raw stdout under
+/// the alternate screen. Unknown and REPL-only commands come back as lines that
+/// say so — the caller mirrors them into its transcript rather than forwarding
+/// the input to the model as a prompt.
+#[must_use]
+pub(crate) fn dispatch_tui_slash(trimmed: &str) -> Option<Vec<String>> {
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink_lines = std::rc::Rc::clone(&lines);
+    let _capture = Capture::install(Box::new(move |line| {
+        sink_lines.borrow_mut().push(line.to_string());
+    }));
+    match trimmed {
+        "/help" => {
+            sink::emit("Commands available in the full-screen shell:");
+            for (name, desc) in TUI_COMMANDS {
+                sink::emit(&format!("  {name:<22}{desc}"));
+            }
+            sink::emit("");
+            sink::emit("Tab completes a slash command; Up/Down cycle candidates; Enter submits.");
+            sink::emit("Other commands are available in the default REPL (unset HEARTFLOW_TUI).");
+        }
+        "/checkpoints" => handle_checkpoints_command(),
+        _ if trimmed == "/restore" || trimmed.starts_with("/restore ") => {
+            handle_restore_command(trimmed)
+        }
+        _ if trimmed == "/sessions" || trimmed.starts_with("/sessions ") => {
+            let filter = trimmed.strip_prefix("/sessions").map(str::trim);
+            print_sessions_listing(filter.filter(|rest| !rest.is_empty()));
+        }
+        _ if trimmed == "/remember" || trimmed.starts_with("/remember ") => {
+            handle_remember_command(trimmed)
+        }
+        _ if trimmed == "/search" || trimmed.starts_with("/search ") => {
+            handle_search_command(trimmed)
+        }
+        _ if trimmed == "/summary" || trimmed.starts_with("/summary ") => {
+            handle_summary_command(trimmed)
+        }
+        "/init" => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            match write_agents_skeleton(&cwd, false) {
+                Ok(message) => sink::emit(&message),
+                Err(error) => sink::emit(&format!("failed to write AGENTS.md: {error}")),
+            }
+        }
+        _ if is_repl_only_command(trimmed) => {
+            // Known command, but its handler owns REPL state the shell does not
+            // have. Be explicit rather than claiming the command does not exist.
+            sink::emit(&format!(
+                "{trimmed} needs the blocking REPL; unset HEARTFLOW_TUI to use it"
+            ));
+        }
+        _ => report_unknown_command(trimmed),
+    }
+    let captured = lines.borrow().clone();
+    Some(captured)
+}
+
+/// A typed command whose head is a known REPL command but not in [`TUI_COMMANDS`].
+/// Lets the shell distinguish "not available here" from "does not exist".
+fn is_repl_only_command(trimmed: &str) -> bool {
+    let head = trimmed.split_whitespace().next().unwrap_or("");
+    editor::COMMANDS
+        .iter()
+        .any(|(name, _)| name.split([' ', '<']).next() == Some(head))
+}
+
+/// Shadow `println!` for this module only: all 300+ slash handlers keep their
+/// existing call sites but now route through [`sink::emit`]. Outside this file
+/// the standard macro is untouched. `std::println!` is the explicit escape
+/// hatch for the sink's own stdout fallback.
+macro_rules! println {
+    () => { sink::emit("") };
+    ($($arg:tt)*) => { sink::emit(&format!($($arg)*)) };
+}
+
 /// A slash token that matched no known command: suggest the closest one instead
 /// of forwarding the typo to the model as a turn.
 fn report_unknown_command(input: &str) {
@@ -1664,9 +1807,23 @@ async fn handle_guide_command(
             // state instead of a bare task line.
             model.begin_turn();
             let delivery = if plan.planning {
-                run_turn_interactive(state, runtime, &draft, Some(&mut BlockPrompter)).await
+                run_turn_interactive(
+                    state,
+                    runtime,
+                    &draft,
+                    Some(&mut BlockPrompter),
+                    crate::turn::DockEnv::none(),
+                )
+                .await
             } else {
-                run_turn_interactive(state, runtime, &draft, Some(prompter)).await
+                run_turn_interactive(
+                    state,
+                    runtime,
+                    &draft,
+                    Some(prompter),
+                    crate::turn::DockEnv::none(),
+                )
+                .await
             };
             model.end_turn();
             match delivery {
@@ -2059,7 +2216,8 @@ async fn reorganize_memory(state: &SessionShared, runtime: &mut AgentRuntime) {
 --- MEMORY.md ---
 {current}"
     );
-    let outcome = run_turn_interactive(state, runtime, &prompt, None).await;
+    let outcome =
+        run_turn_interactive(state, runtime, &prompt, None, crate::turn::DockEnv::none()).await;
     let Ok(outcome) = outcome else {
         println!("reorganize turn failed; memory untouched");
         return;
@@ -2662,6 +2820,7 @@ async fn start_planning(
         runtime,
         &plan_brief(goal, &path),
         Some(&mut BlockPrompter),
+        crate::turn::DockEnv::none(),
     )
     .await?;
     println!();
@@ -2904,6 +3063,7 @@ async fn start_spec(
         runtime,
         &spec_brief(goal, &path),
         Some(&mut SpecPrompter),
+        crate::turn::DockEnv::none(),
     )
     .await?;
     println!();
@@ -2970,6 +3130,7 @@ async fn spec_review_loop(
                     runtime,
                     &spec_revision_brief(&notes, path),
                     Some(&mut SpecPrompter),
+                    crate::turn::DockEnv::none(),
                 )
                 .await?;
                 println!();
@@ -3122,5 +3283,51 @@ mod repl_help_sync_tests {
         let unique = heads.len();
         heads.dedup();
         assert_eq!(heads.len(), unique, "editor::COMMANDS has duplicate heads");
+    }
+
+    #[test]
+    fn tui_commands_are_a_subset_of_repl_commands() {
+        use super::TUI_COMMANDS;
+        let repl: BTreeSet<&str> = COMMANDS
+            .iter()
+            .map(|(name, _)| completion_head(name))
+            .collect();
+        for (name, _) in TUI_COMMANDS {
+            let head = completion_head(name);
+            assert!(
+                repl.contains(head),
+                "TUI command {head} is unknown to the REPL table"
+            );
+        }
+        let mut heads: Vec<&str> = TUI_COMMANDS
+            .iter()
+            .map(|(name, _)| completion_head(name))
+            .collect();
+        heads.sort_unstable();
+        let unique = heads.len();
+        heads.dedup();
+        assert_eq!(heads.len(), unique, "TUI_COMMANDS has duplicate heads");
+    }
+
+    #[test]
+    fn tui_readonly_commands_dispatch_without_a_repl_owner() {
+        // Read-only handlers must produce output through the sink; a None here
+        // means the shell shows "unsupported" for an advertised command. The
+        // mutating commands (/restore /remember /init) are deliberately absent:
+        // invoking them in a unit test would write to the operator's disk.
+        for cmd in ["/checkpoints", "/sessions", "/summary"] {
+            let lines = super::dispatch_tui_slash(cmd)
+                .unwrap_or_else(|| panic!("{cmd} is advertised as TUI-runnable"));
+            assert!(!lines.is_empty(), "{cmd} produced no output");
+        }
+        // Argument-taking mutating/search commands still route to their handler
+        // (not the REPL-only branch) when given a clearly bogus argument that
+        // fails before any write.
+        let lines = super::dispatch_tui_slash("/remember")
+            .expect("bare /remember dispatches to its usage branch");
+        assert!(
+            lines.iter().any(|line| line.contains("usage")),
+            "usage hint shown"
+        );
     }
 }

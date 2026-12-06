@@ -1262,6 +1262,7 @@ fn header_shows_identity_and_context_budget() {
         model: "mimo-v2.5-pro".to_string(),
         cwd: "~/proj".to_string(),
         context_window: 100_000,
+        output_ceiling: Some(4_096),
     };
     // Half the window consumed → the 50% accent-pressure boundary.
     shell.section_mut().last_usage = Some(TokenUsage {
@@ -1362,7 +1363,7 @@ fn status_context_warning_uses_full_input_accounting() {
 fn render_app_rows(app: &App, w: u16, h: u16) -> Vec<String> {
     use ratatui::backend::TestBackend;
     let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test backend");
-    term.draw(|frame| view(app, frame.area(), frame, None))
+    term.draw(|frame| view(app, frame.area(), frame, None, None))
         .expect("draw");
     let buf = term.backend().buffer().clone();
     (0..h)
@@ -1410,5 +1411,177 @@ fn render_cache_invalidates_on_fold_toggle() {
     assert!(
         expanded.iter().any(|row| row.contains("Tab collapse")),
         "a fold toggle invalidates the cached projection"
+    );
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        app.on_key(char_key(ch));
+    }
+}
+
+/// Render a real frame of the full-screen shell with the slash-completion
+/// dropdown active. Run with `cargo test -p heartflow preview_tui_ui -- --nocapture`
+/// to inspect the exact cells a terminal would draw.
+#[test]
+fn preview_tui_ui_with_completion_dropdown() {
+    let mut shell = Shell::new();
+    shell.chrome = Chrome {
+        model: "mimo-v2.5-pro".to_string(),
+        cwd: "~/proj".to_string(),
+        context_window: 128_000,
+        output_ceiling: Some(4_096),
+    };
+    // Fill transcript rows so the dropdown's width is visible: it must cover
+    // only the left columns, leaving trailing text on the right untouched.
+    for i in 0..20 {
+        shell
+            .section_mut()
+            .push_line(ratatui::text::Line::from(format!(
+                "row{i:02} marker··············································· RIGHTSIDE"
+            )));
+    }
+    type_text(shell.section_mut(), "/se");
+    let rows = render_rows(&shell, 100, 24);
+    println!("\n=== full-screen TUI (100x24), draft '/se' ===\n");
+    for (i, row) in rows.iter().enumerate() {
+        println!("{:>2} |{}|", i, row);
+    }
+    let menu_row = rows.iter().find(|r| r.contains("/sessions")).unwrap();
+    assert!(
+        menu_row.contains("RIGHTSIDE"),
+        "the dropdown must not span the full width — trailing transcript survives"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("complete")),
+        "the input bar hints Tab=complete while the dropdown is live"
+    );
+}
+
+#[test]
+fn slash_completion_follows_typing_and_tab_accepts() {
+    let mut app = App::new();
+    type_text(&mut app, "/se");
+    assert!(
+        app.slash_completion.is_some(),
+        "a slash token opens the dropdown"
+    );
+    let names: Vec<String> = app
+        .slash_completion
+        .as_ref()
+        .unwrap()
+        .candidates
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.starts_with("/sessions")),
+        "prefix filter offers /sessions"
+    );
+    assert!(
+        names.iter().any(|n| n.starts_with("/search")),
+        "prefix filter offers /search"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("/help")),
+        "unrelated commands are excluded"
+    );
+    // Only TUI-runnable commands are advertised: a REPL-only command head must
+    // never appear as a completion candidate.
+    assert!(
+        !names.iter().any(|n| n.starts_with("/model")),
+        "REPL-only commands are not suggested"
+    );
+
+    app.on_key(key(KeyCode::Tab));
+    assert!(app.slash_completion.is_none(), "accept closes the dropdown");
+    let draft = app.input.lines().join("\n");
+    assert!(
+        draft.starts_with("/sessions ") || draft.starts_with("/search "),
+        "accept inserts the command head, not the `<N>`/`[FILTER]` hint"
+    );
+    assert!(
+        !draft.contains('<') && !draft.contains('['),
+        "no placeholder literal leaked into the draft"
+    );
+}
+
+#[test]
+fn slash_completion_does_not_reopen_while_typing_an_argument() {
+    let mut app = App::new();
+    type_text(&mut app, "/sum");
+    assert!(
+        app.slash_completion.is_some(),
+        "command head opens the dropdown"
+    );
+    app.on_key(key(KeyCode::Tab));
+    assert!(app.slash_completion.is_none(), "accept closes it");
+    // The accepted head ends with a space; typing the argument must not make
+    // the command-head dropdown pop back up on every keystroke.
+    type_text(&mut app, "brief");
+    assert!(
+        app.slash_completion.is_none(),
+        "argument position closes command-head completion"
+    );
+    assert_eq!(app.input.lines().join("\n"), "/summary brief");
+}
+
+#[test]
+fn slash_completion_clears_on_prose_and_is_absent_for_plain_input() {
+    let mut app = App::new();
+    type_text(&mut app, "/sea");
+    assert!(app.slash_completion.is_some());
+    // Backspace the whole token, then type prose: no dropdown.
+    for _ in 0..4 {
+        app.on_key(key(KeyCode::Backspace));
+    }
+    type_text(&mut app, "hello");
+    assert!(
+        app.slash_completion.is_none(),
+        "prose never opens the command dropdown"
+    );
+    let rows = render_app_rows(&app, 60, 8);
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("fold") && !r.contains("complete")),
+        "prose restores the Tab=fold hint"
+    );
+}
+
+#[test]
+fn tui_slash_help_lists_only_runnable_commands() {
+    let lines = crate::slash::dispatch_tui_slash("/help").expect("/help is served in TUI");
+    assert!(lines.iter().any(|line| line.contains("/checkpoints")));
+    assert!(lines.iter().any(|line| line.contains("Tab completes")));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("/model")),
+        "REPL-only commands are not advertised as available"
+    );
+}
+
+#[test]
+fn tui_slash_repl_only_command_gets_honest_note() {
+    let lines = crate::slash::dispatch_tui_slash("/model deepseek")
+        .expect("a known-but-REPL-only command is still dispatched");
+    assert!(
+        lines.iter().any(|line| line.contains("blocking REPL")),
+        "the bar distinguishes unavailable-here from nonexistent"
+    );
+}
+
+#[test]
+fn unknown_slash_command_is_not_forwarded_as_a_turn() {
+    let mut app = App::new();
+    type_text(&mut app, "/bogusxyz");
+    app.on_key(key(KeyCode::Enter));
+    assert!(
+        app.pending_submit.is_none(),
+        "a slash command never starts a turn"
+    );
+    assert!(
+        app.status_note.contains("unsupported"),
+        "the bar explains why nothing ran"
     );
 }

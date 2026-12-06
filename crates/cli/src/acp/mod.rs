@@ -517,8 +517,7 @@ fn run_hf_side(
         // the map for the duration (the task owns it, non-`Send`), so the
         // slot keeps the id and cancel token reachable for `session/cancel`
         // and the one-turn-at-a-time guards. The handle reaps finished turns.
-        let mut in_flight: Option<(String, CancellationToken, tokio::task::JoinHandle<()>)> =
-            None;
+        let mut in_flight: Option<(String, CancellationToken, tokio::task::JoinHandle<()>)> = None;
         while let Some(command) = rx.recv().await {
             // Reap a finished turn so its slot frees without a wakeup.
             if in_flight
@@ -598,9 +597,15 @@ fn run_hf_side(
                     let task_session_id = session_id.clone();
                     let plan_flag = Arc::clone(&client_plan);
                     let handle = tokio::task::spawn_local(async move {
-                        let result =
-                            run_prompt_session(&mut session, &out, &task_session_id, blocks, &text, plan_flag)
-                                .await;
+                        let result = run_prompt_session(
+                            &mut session,
+                            &out,
+                            &task_session_id,
+                            blocks,
+                            &text,
+                            plan_flag,
+                        )
+                        .await;
                         let _ = reply.send(result);
                         // The session goes back on the shelf whether the turn
                         // succeeded or failed; its transcript was saved inside.
@@ -1125,6 +1130,9 @@ pub(crate) async fn run_prompt_jsonl(
                     "type": map::names::DONE,
                     "seq": seq,
                     "stop_reason": if truncated { "max_tokens" } else { "end_turn" },
+                    // KI-015: which limit ended the turn, if any. `stop_reason`
+                    // cannot say: every limit maps to `max_tokens` there.
+                    "stop": crate::turn::stop_kind(summary.stop),
                     "text": text,
                     "session_id": storage::current_session_id(state),
                     "usage": {

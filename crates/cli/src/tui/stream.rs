@@ -450,6 +450,8 @@ where
                 prompter = Some(finished_prompter);
                 let mut mission_attention: Option<String> = None;
                 let mut timing_note = String::new();
+                // KI-015: set when a budget, not the model, ended the turn.
+                let mut budget_note: Option<String> = None;
                 // §26 P2.7: same brief digest as the REPL host, shared via the
                 // helper so the two surfaces cannot drift. Built before the
                 // outcome match consumes the summary.
@@ -464,6 +466,9 @@ where
                             crate::turn::fmt_duration(summary.duration_ms),
                             crate::turn::fmt_duration(summary.tool_time_ms)
                         );
+                        // Same notice as the REPL host, so the two surfaces
+                        // cannot disagree about what a budget stop looks like.
+                        budget_note = crate::turn::budget_stop_notice(summary.stop);
                         // Auto-account against the single active mission
                         // (§11.3): success only — a failed turn is not
                         // productive work and must not reset a blocked
@@ -559,6 +564,13 @@ where
                 // one turn each, instead of the old whole-queue merged
                 // injection.
                 app.model.end_turn();
+                // KI-015: the budget stop goes into the transcript at full
+                // strength and stays in the status bar, so a section that
+                // stopped on its budget is never mistaken for a finished one.
+                if let Some(notice) = budget_note.take() {
+                    app.push_line(stop_line(notice.clone()));
+                    app.status_note = notice;
+                }
                 if let Some(attention) = mission_attention.take() {
                     app.push_line(muted_line(format!("· {attention}")));
                 }

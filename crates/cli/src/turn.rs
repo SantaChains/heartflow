@@ -7,22 +7,62 @@
 //! in `main.rs` and are reached through the crate root.
 
 use std::io::{self, Write};
+use std::time::Duration;
 
 use crossterm::style::Stylize;
 use provider::StatusConfig;
 use runtime::{
     auto_record_turn_attributed, continue_nudge_mission_id, truncate_chars,
     turn_reminder_with_input, turn_token_budget, AgentEvent, ContentBlock, ConversationMessage,
-    ErrorKind, MessageRole, Mission, PermissionPrompter, TokenUsage,
+    ErrorKind, JobRegistry, MessageRole, Mission, PermissionPrompter, SteerMailbox, TokenUsage,
+    TurnStop,
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::core::HeartModel;
+use crate::keymap::Keymap;
 use crate::render::{ColorTheme, Spinner, TerminalRenderer};
 use crate::theme::glyphs;
+
+#[allow(clippy::wildcard_imports)]
+use crate::dock;
 use crate::{
     display_price, expand_attachments, fold_tool_output, humanize_tokens, mode_prompt_segment,
     save_session_async, AgentRuntime, SessionShared, FOLD_TOOL_OUTPUT_LINES,
 };
+
+/// Where a turn's output goes. `Plain` writes straight to the scrollback
+/// (the historical behavior, and the fallback for pipes and tests); `Dock`
+/// routes through the turn dock so output lands above the pinned input rows
+/// and the keyboard stays live (§35 P0).
+#[derive(Clone)]
+pub(crate) enum Sink {
+    Plain,
+    Dock(crate::dock::DockHandle),
+}
+
+/// What a caller hands the docked turn: the follow-up queue to submit into,
+/// the job registry behind the status row, and a scratch list for slash
+/// commands captured mid-turn (the REPL loop re-feeds them after settle).
+pub(crate) struct DockEnv<'a> {
+    pub(crate) model: Option<&'a mut HeartModel>,
+    pub(crate) jobs: Option<&'a JobRegistry>,
+    pub(crate) captured: Option<&'a mut Vec<String>>,
+}
+
+impl DockEnv<'_> {
+    /// No queue, no jobs, no capture: turns that run outside the REPL loop
+    /// (autopilot nudges, one-shot prompts, queue deliveries) dock without
+    /// the follow-up surfaces.
+    #[must_use]
+    pub(crate) fn none() -> Self {
+        Self {
+            model: None,
+            jobs: None,
+            captured: None,
+        }
+    }
+}
 
 /// Aborts the wrapped task when the guard drops. tokio detaches a spawned task
 /// once its `JoinHandle` is dropped, so an early `?` return between the spawn
@@ -94,12 +134,22 @@ struct TurnRenderer {
     spinner: Spinner,
     theme: ColorTheme,
     renderer: TerminalRenderer,
+    /// Where output goes (scrollback or the dock above the pinned input).
+    sink: Sink,
+    /// The model window, for the dock's ctx readout on Usage events.
+    window: usize,
     spinner_active: bool,
     saw_text: bool,
     last_usage: Option<TokenUsage>,
+    /// §24 P2: the provider stopped this turn at the output ceiling, so the
+    /// usage line renders `out N/ceiling` for the final request.
+    hit_ceiling: bool,
     /// Number of tools started in this turn; shown in the spinner label so
     /// multi-tool turns give a sense of progress (tool 1 of N).
     tool_step: usize,
+    /// Streamed reasoning characters this turn (§35 thinking counter); the
+    /// dock shows the volume on its status row instead of the raw stream.
+    thinking_chars: usize,
     /// Accumulated assistant text for the current message segment; rendered
     /// as finished markdown on `MessageStop`.
     assistant_text: String,
@@ -108,7 +158,7 @@ struct TurnRenderer {
 }
 
 impl TurnRenderer {
-    fn new(state: SessionShared) -> Self {
+    fn with_sink(state: SessionShared, sink: Sink, window: usize) -> Self {
         let renderer = TerminalRenderer::new();
         let theme = *renderer.color_theme();
         Self {
@@ -116,21 +166,77 @@ impl TurnRenderer {
             spinner: Spinner::new(),
             theme,
             renderer,
+            sink,
+            window,
             spinner_active: true,
             saw_text: false,
             last_usage: None,
+            hit_ceiling: false,
             tool_step: 0,
+            thinking_chars: 0,
             assistant_text: String::new(),
             stream: StreamingMarkdown::default(),
         }
     }
 
-    fn render(&mut self, event: &AgentEvent) {
+    /// Progress label for the current activity. The plain sink renders the
+    /// sticky spinner line; the dock updates its status row instead.
+    fn phase_tick(&mut self, label: &str) {
+        if let Sink::Dock(handle) = &self.sink {
+            handle.set_phase(label);
+            return;
+        }
         let mut out = io::stdout();
+        self.spinner.tick(label, &self.theme, &mut out).ok();
+    }
+
+    /// Settle the spinner into a completed marker.
+    fn phase_finish(&mut self, label: &str) {
+        if let Sink::Dock(handle) = &self.sink {
+            handle.set_phase(label);
+            return;
+        }
+        let mut out = io::stdout();
+        self.spinner.finish(label, &self.theme, &mut out).ok();
+    }
+
+    /// Settle the spinner into an interrupt marker (operator cancelled).
+    fn phase_stop(&mut self, label: &str) {
+        if let Sink::Dock(handle) = &self.sink {
+            handle.set_phase(label);
+            return;
+        }
+        let mut out = io::stdout();
+        self.spinner.cancel(label, &self.theme, &mut out).ok();
+    }
+
+    /// Settle the spinner into a failure marker (the turn errored).
+    fn phase_fail(&mut self, label: &str) {
+        if let Sink::Dock(handle) = &self.sink {
+            handle.set_phase(label);
+            return;
+        }
+        let mut out = io::stdout();
+        self.spinner.fail(label, &self.theme, &mut out).ok();
+    }
+
+    /// Write finished output. The dock sink is line-buffered, so partial
+    /// writes (streaming deltas) wait for their newline.
+    fn write(&self, text: &str) {
+        match &self.sink {
+            Sink::Plain => {
+                print!("{text}");
+                io::stdout().flush().ok();
+            }
+            Sink::Dock(handle) => handle.print_above(text),
+        }
+    }
+
+    fn render(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::TextDelta(delta) => {
                 if self.spinner_active {
-                    self.spinner.finish("Response", &self.theme, &mut out).ok();
+                    self.phase_finish("Response");
                     self.spinner_active = false;
                 }
                 self.saw_text = true;
@@ -144,16 +250,34 @@ impl TurnRenderer {
                     // KI-006: settled chunks keep their trailing separator —
                     // trimming it here glued the next block onto the last line
                     // ("### 标题 3普通段落"). Tails still render trimmed.
-                    print!("{}", self.renderer.render_markdown_settled(&settled));
-                    out.flush().ok();
+                    self.write(&self.renderer.render_markdown_settled(&settled));
                 }
             }
             AgentEvent::ThinkingDelta(delta) => {
-                print!("{}", delta.as_str().with(self.theme.muted()).italic());
-                io::stdout().flush().ok();
+                if let Sink::Dock(handle) = &self.sink {
+                    // The dock hides the raw stream (the folded-by-default
+                    // posture) and shows the volume on the status row — a
+                    // long reasoning phase reads as progress, not silence.
+                    let chars = delta.as_str().chars().count();
+                    self.thinking_chars += chars;
+                    handle.add_thinking(chars);
+                    return;
+                }
+                self.write(&format!(
+                    "{}",
+                    delta.as_str().with(self.theme.muted()).italic()
+                ));
             }
             AgentEvent::ToolUse { name, .. } => {
                 self.tool_step += 1;
+                self.saw_text = false;
+                if let Sink::Dock(handle) = &self.sink {
+                    // The status row carries the progress with a live
+                    // elapsed clock (§39); no scrollback line.
+                    handle.set_tool(&format!("Tool {}: `{name}`", self.tool_step));
+                    return;
+                }
+                let mut out = io::stdout();
                 if self.spinner_active {
                     self.spinner
                         .tick(
@@ -185,17 +309,23 @@ impl TurnRenderer {
                     format!("`{name}` done{took}")
                 };
                 if self.spinner_active {
-                    self.spinner.finish(&label, &self.theme, &mut out).ok();
+                    self.phase_finish(&label);
                     self.spinner_active = false;
                 } else {
-                    println!("{}", format!("· {label}").with(self.theme.muted()));
+                    self.write(&format!(
+                        "{}\n",
+                        format!("· {label}").with(self.theme.muted())
+                    ));
                 }
                 let markdown = fold_tool_output(&self.state, name, output, FOLD_TOOL_OUTPUT_LINES);
-                writeln!(out, "{}", self.renderer.render_markdown(&markdown)).ok();
-                out.flush().ok();
+                self.write(&format!("{}\n", self.renderer.render_markdown(&markdown)));
             }
             AgentEvent::Usage(usage) => {
                 self.last_usage = Some(*usage);
+                // The dock's ctx readout tracks the latest charged prompt size.
+                if let Sink::Dock(handle) = &self.sink {
+                    handle.set_ctx(u64::from(usage.context_input_tokens()), self.window);
+                }
             }
             AgentEvent::MessageStop => {
                 // Only the still-live tail renders here — settled blocks were
@@ -204,8 +334,7 @@ impl TurnRenderer {
                 let tail = self.stream.live_tail().to_string();
                 self.stream.clear();
                 if !tail.is_empty() {
-                    print!("{}", self.renderer.render_markdown(&tail));
-                    out.flush().ok();
+                    self.write(&self.renderer.render_markdown(&tail));
                 }
                 self.assistant_text.clear();
             }
@@ -213,34 +342,30 @@ impl TurnRenderer {
                 // Flush the live tail first: an iteration-limit stop can arrive
                 // mid-paragraph, and the streamed-but-unsettled text must not
                 // vanish behind the truncation note.
+                self.hit_ceiling = provider::adapter::hit_output_ceiling(reason);
                 let tail = self.stream.live_tail().to_string();
                 self.stream.clear();
                 if !tail.is_empty() {
-                    print!("{}", self.renderer.render_markdown(&tail));
+                    self.write(&self.renderer.render_markdown(&tail));
                     self.assistant_text.clear();
                 }
                 if self.spinner_active {
-                    self.spinner.finish("Truncated", &self.theme, &mut out).ok();
+                    self.phase_finish("Truncated");
                     self.spinner_active = false;
                 }
-                writeln!(
-                    out,
-                    "{}",
+                self.write(&format!(
+                    "{}\n",
                     format!("· turn truncated ({reason})").with(self.theme.muted())
-                )
-                .ok();
-                out.flush().ok();
+                ));
             }
-            // Steered only reaches a turn that armed a steer mailbox; the
-            // blocking REPL cannot type mid-turn, so this arm stays dead —
-            // kept exhaustive so adding the variant cannot slip by silently.
+            // Steered reaches a turn that armed a steer mailbox (the dock and
+            // the TUI); the blocking plain REPL cannot type mid-turn, so it
+            // stays silent there.
             AgentEvent::Steered(text) => {
-                writeln!(
-                    out,
-                    "{}",
+                self.write(&format!(
+                    "{}\n",
                     format!("· steered: {text}").with(self.theme.muted())
-                )
-                .ok();
+                ));
             }
             AgentEvent::Error { .. } => {}
         }
@@ -264,15 +389,16 @@ impl TurnRenderer {
         if tail.is_empty() {
             return;
         }
-        let mut out = io::stdout();
-        writeln!(out).ok();
+        self.write("\n");
         let label = "· incomplete response";
-        writeln!(out, "{}", label.with(self.theme.muted()).italic()).ok();
+        self.write(&format!("{}\n", label.with(self.theme.muted()).italic()));
         let trimmed = tail.trim_end_matches('\n');
         for line in trimmed.lines() {
-            writeln!(out, "{}", format!("  {line}").with(self.theme.muted())).ok();
+            self.write(&format!(
+                "{}\n",
+                format!("  {line}").with(self.theme.muted())
+            ));
         }
-        out.flush().ok();
     }
 }
 
@@ -346,6 +472,10 @@ pub(crate) struct TurnTiming {
 /// `status` carries the `[status]` segment toggles: a switched-off segment
 /// drops out (the ctx segment keeps its absolute counts without the bar), and
 /// every toggle off yields an empty string so the caller can skip the line.
+///
+/// `ceiling` is `Some` only when the provider stopped the answer at the output
+/// ceiling (§24 P2): the out segment then renders `out N/ceiling` so "how short
+/// of the cap" is readable at a glance. `None` keeps the plain `out N`.
 #[must_use]
 pub(crate) fn usage_line(
     current: &TokenUsage,
@@ -354,6 +484,7 @@ pub(crate) fn usage_line(
     price: Option<(f64, f64)>,
     status: StatusConfig,
     timing: TurnTiming,
+    ceiling: Option<u32>,
 ) -> String {
     if !status.any_on() {
         return String::new();
@@ -388,12 +519,13 @@ pub(crate) fn usage_line(
             humanize_tokens(window_tokens as u64)
         )
     };
+    let out_part = match ceiling {
+        Some(cap) => format!("out {}/{}", current.output_tokens, cap),
+        None => format!("out {}", current.output_tokens),
+    };
     let mut segments = vec![
         ctx_part,
-        format!(
-            "in {} / out {}",
-            current.input_tokens, current.output_tokens
-        ),
+        format!("in {} / {out_part}", current.input_tokens),
     ];
     if status.cache_hit_on() {
         segments.push(format!("cache {hit}%"));
@@ -697,8 +829,45 @@ fn workspace_drift_note(state: &SessionShared) -> Option<String> {
     note
 }
 
+/// The notice for a turn stopped by a budget (KI-015): `None` when the turn
+/// ended on its own. Loud on purpose — three real sessions ended this way and
+/// were read as a hang, because the only sign was a muted line.
+#[must_use]
+pub(crate) fn budget_stop_notice(stop: TurnStop) -> Option<String> {
+    match stop {
+        TurnStop::Completed => None,
+        TurnStop::StepBudget { max } => Some(format!(
+            "{} step budget used up ({max}/{max}): the turn stopped here. Finished work is saved, \
+             the task may be unfinished. Reply \"continue\" to resume from this point, or raise \
+             the budget with [turn] max_iterations.",
+            glyphs::STOPPED
+        )),
+        TurnStop::TokenBudget { budget } => Some(format!(
+            "{} turn token budget used up ({budget} tokens): the turn stopped here. Finished \
+             work is saved, the task may be unfinished. Send a follow-up, or raise the mission \
+             budget.",
+            glyphs::STOPPED
+        )),
+    }
+}
+
+/// The stable machine-readable name for how a turn ended, carried on the
+/// JSONL `done` event as `stop` (KI-015). `stop_reason` there keeps its ACP
+/// vocabulary, where every limit maps to `max_tokens`; `stop` says which one.
+#[must_use]
+pub(crate) fn stop_kind(stop: TurnStop) -> &'static str {
+    match stop {
+        TurnStop::Completed => "completed",
+        TurnStop::StepBudget { .. } => "step_budget",
+        TurnStop::TokenBudget { .. } => "token_budget",
+    }
+}
+
 /// Run one interactive turn: stream events to the terminal, abort on Ctrl+C,
-/// and auto-save the session afterwards.
+/// and auto-save the session afterwards. On a real terminal the turn runs
+/// docked (§35 P0): a pinned three-row viewport keeps input, queue, and
+/// status alive while output scrolls above it. Pipes and tests take the
+/// plain renderer.
 ///
 /// Returns a [`TurnOutcome`] the task loop verifies against; the failure is
 /// rendered here so callers can keep running.
@@ -707,22 +876,202 @@ pub(crate) async fn run_turn_interactive(
     runtime: &mut AgentRuntime,
     input_text: &str,
     prompter: Option<&mut dyn PermissionPrompter>,
+    env: DockEnv<'_>,
 ) -> io::Result<TurnOutcome> {
+    // The dock needs a real terminal AND the user's consent: the
+    // `[settings] dock_enabled` knob turns it off and restores the plain
+    // scrolling renderer.
+    let settings =
+        crate::settings::Settings::load(&crate::slash::cwd_dir(), &crate::storage::home_dir());
+    if crate::dock::dock_available() && settings.dock_enabled {
+        return run_turn_docked(state, runtime, input_text, prompter, env).await;
+    }
+    run_turn_interactive_in(state, runtime, input_text, prompter, Sink::Plain, None).await
+}
+
+/// The docked turn: own the terminal for the duration, keep the keyboard
+/// live, and route output through the dock.
+async fn run_turn_docked(
+    state: &SessionShared,
+    runtime: &mut AgentRuntime,
+    input_text: &str,
+    prompter: Option<&mut dyn PermissionPrompter>,
+    mut env: DockEnv<'_>,
+) -> io::Result<TurnOutcome> {
+    let window = runtime.compaction().context_window_tokens;
+    let status = crate::dock::initial_status(state, window);
+    let keymap = Keymap::load(&crate::slash::cwd_dir(), &crate::storage::home_dir());
+    // The `[settings]` dock knobs (dock_hints / dock_status) shape the
+    // layout; `dock_enabled = false` never reaches this fn (the dispatcher
+    // above falls back to plain).
+    let settings =
+        crate::settings::Settings::load(&crate::slash::cwd_dir(), &crate::storage::home_dir());
+    let layout = dock::DockLayout {
+        status: settings.dock_status,
+        hints: settings.dock_hints,
+    };
+    let mut session = match dock::DockSession::begin(status, keymap, layout) {
+        Ok(session) => session,
+        // The dock could not take the terminal (setup race); the plain
+        // renderer with its own SIGINT listener is the fallback. The note
+        // matters: a silent fallback reads as "the dock is broken" from the
+        // outside.
+        Err(_) => {
+            eprintln!("· dock unavailable this turn; plain renderer");
+            return run_turn_interactive_in(
+                state,
+                runtime,
+                input_text,
+                prompter,
+                Sink::Plain,
+                None,
+            )
+            .await;
+        }
+    };
+    let handle = session.handle();
+    // ask_user's questioner is baked into the runtime at build time; the
+    // active-dock slot lets it suspend/resume without a runtime rebuild.
+    let _active = dock::ActiveDock::set(handle.clone());
     let cancel = CancellationToken::new();
-    // Bound to a name (not `_`) so it lives until the function returns; the
-    // guard then aborts the listener on every exit path, including the `?`
-    // early-returns below that would otherwise skip an explicit abort.
-    let _listener = AbortGuard(tokio::spawn({
+    // SIGINT still fires while the dock is suspended around a cooked prompt.
+    let _sigint = AbortGuard(tokio::spawn({
         let cancel = cancel.clone();
         async move {
             let _ = tokio::signal::ctrl_c().await;
             cancel.cancel();
         }
     }));
+    let mailbox = SteerMailbox::default();
+    runtime.set_steer_mailbox(mailbox.clone());
+    if let Some(model) = env.model.as_deref_mut() {
+        model.begin_turn();
+    }
+    // Permission prompts and ask_user questions read stdin in cooked mode;
+    // the wrapper suspends the dock around each one so nothing competes for
+    // keystrokes.
+    let mut prompter_cell = prompter;
+    let mut wrapped = prompter_cell.take().map(|inner| dock::DockedPrompter {
+        inner,
+        handle: handle.clone(),
+    });
+    let prompter_ref: Option<&mut dyn PermissionPrompter> = wrapped
+        .as_mut()
+        .map(|wrapper| wrapper as &mut dyn PermissionPrompter);
+    let mut turn_future = Box::pin(run_turn_interactive_in(
+        state,
+        runtime,
+        input_text,
+        prompter_ref,
+        Sink::Dock(handle.clone()),
+        Some(cancel.clone()),
+    ));
+    let mut ticker = tokio::time::interval(Duration::from_millis(150));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            maybe_event = session.recv() => {
+                let Some(event) = maybe_event else {
+                    // The reader died (stdin closed): interrupt like Ctrl+C.
+                    cancel.cancel();
+                    continue;
+                };
+                match handle.handle_event(event) {
+                    dock::DockKey::Edit => handle.redraw(),
+                    dock::DockKey::Cancel => {
+                        handle.set_note("interrupting…");
+                        cancel.cancel();
+                    }
+                    dock::DockKey::Queue => {
+                        let draft = handle.draft();
+                        match env.model.as_deref_mut() {
+                            Some(model) => {
+                                if model.enqueue(&draft) {
+                                    handle.take_draft();
+                                    let waiting = model.queue().len();
+                                    handle.set_note(&format!("queued · {waiting} waiting"));
+                                } else {
+                                    handle.set_note("follow-up queue is full");
+                                }
+                            }
+                            None => handle.set_note("no follow-up queue in this context"),
+                        }
+                    }
+                    dock::DockKey::Held => {
+                        let draft = handle.take_draft();
+                        match env.captured.as_deref_mut() {
+                            Some(captured) => {
+                                captured.push(draft);
+                                handle.set_note("command runs after the turn");
+                            }
+                            None => handle.set_note("commands cannot be captured here"),
+                        }
+                    }
+                    dock::DockKey::Steer => {
+                        let draft = handle.take_draft();
+                        mailbox.push(draft);
+                        handle.add_steered();
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                handle.refresh(|status| {
+                    dock::pull_status(status, state, env.model.as_deref(), env.jobs);
+                });
+            }
+            res = &mut turn_future => break res,
+        }
+    };
+    // The pinned future holds the runtime borrow; drop it before touching
+    // the runtime again.
+    drop(turn_future);
+    if let Some(model) = env.model.as_deref_mut() {
+        model.end_turn();
+        // Steers the turn never consumed join the follow-up queue (TUI
+        // parity: pi's "child completed before consuming steering" recovery).
+        for text in mailbox.drain() {
+            model.enqueue(&text);
+        }
+    }
+    runtime.set_steer_mailbox(SteerMailbox::default());
+    session.end();
+    outcome
+}
 
-    let mut turn = TurnRenderer::new(state.clone());
-    let mut stdout = io::stdout();
-    turn.spinner.tick("Thinking", &turn.theme, &mut stdout)?;
+/// The turn body: stream events through `sink`, auto-save, and produce the
+/// outcome. `cancel` comes from the dock's key loop; `None` arms the
+/// historical SIGINT listener (cooked mode, plain renderer).
+async fn run_turn_interactive_in(
+    state: &SessionShared,
+    runtime: &mut AgentRuntime,
+    input_text: &str,
+    prompter: Option<&mut dyn PermissionPrompter>,
+    sink: Sink,
+    cancel: Option<CancellationToken>,
+) -> io::Result<TurnOutcome> {
+    let mut _listener_guard: Option<AbortGuard> = None;
+    let cancel = match cancel {
+        Some(token) => token,
+        None => {
+            let token = CancellationToken::new();
+            // Bound to a name (not `_`) so it lives until the function returns; the
+            // guard then aborts the listener on every exit path, including the `?`
+            // early-returns below that would otherwise skip an explicit abort.
+            _listener_guard = Some(AbortGuard(tokio::spawn({
+                let cancel = token.clone();
+                async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    cancel.cancel();
+                }
+            })));
+            token
+        }
+    };
+
+    let window = runtime.compaction().context_window_tokens;
+    let mut turn = TurnRenderer::with_sink(state.clone(), sink, window);
+    turn.phase_tick("Thinking");
 
     // D1.3 mission reminder: projected onto this turn by
     // [`arm_turn_context`] (§26 P1, one assembly for every host). The
@@ -759,7 +1108,10 @@ pub(crate) async fn run_turn_interactive(
         if let Some(attention) =
             auto_record_turn_attributed(&missions_root, tokens, nudge_mission_id)
         {
-            println!("{}", format!("· {attention}").with(turn.theme.muted()));
+            turn.write(&format!(
+                "{}\n",
+                format!("· {attention}").with(turn.theme.muted())
+            ));
         }
     }
 
@@ -776,9 +1128,9 @@ pub(crate) async fn run_turn_interactive(
                 session_ms: runtime.session().runtime_ms,
             };
             if turn.saw_text {
-                writeln!(stdout)?;
+                turn.write("\n");
             } else {
-                turn.spinner.finish("Done", &turn.theme, &mut stdout)?;
+                turn.phase_finish("Done");
             }
             if let Some(usage) = turn.last_usage {
                 let cumulative = runtime.usage().cumulative_usage();
@@ -788,16 +1140,34 @@ pub(crate) async fn run_turn_interactive(
                 // turn boundary: no in-process cache of ProviderSettings exists,
                 // and one stat+parse per finished turn is negligible next to
                 // the round trip.
-                let status = provider::config::load_merged_settings(
+                let settings = provider::config::load_merged_settings(
                     &crate::slash::cwd_dir(),
                     &crate::storage::home_dir(),
-                )
-                .status;
-                let line = usage_line(&usage, &cumulative, window, price, status, timing);
+                );
+                // §24 P2: the ceiling shows only when the provider actually
+                // stopped at it, so the plain `out N` stays quiet otherwise.
+                let ceiling = turn
+                    .hit_ceiling
+                    .then(|| provider::config::configured_output_ceiling(&settings))
+                    .flatten();
+                let line = usage_line(
+                    &usage,
+                    &cumulative,
+                    window,
+                    price,
+                    settings.status,
+                    timing,
+                    ceiling,
+                );
                 // All segments toggled off renders nothing, not a bare pair.
                 if !line.is_empty() {
-                    println!("{}", line.with(turn.theme.muted()));
+                    turn.write(&format!("{}\n", line.with(turn.theme.muted())));
                 }
+            }
+            // KI-015: a budget stop is a state of its own. It used to be one
+            // muted line, which read as the program going quiet.
+            if let Some(notice) = budget_stop_notice(summary.stop) {
+                turn.write(&format!("{}\n", notice.with(turn.theme.error())));
             }
             TurnOutcome {
                 ok: true,
@@ -814,49 +1184,51 @@ pub(crate) async fn run_turn_interactive(
             turn.render_incomplete();
             if turn.spinner_active {
                 if interrupted {
-                    turn.spinner
-                        .cancel("Interrupted", &turn.theme, &mut stdout)?;
+                    turn.phase_stop("Interrupted");
                 } else {
-                    turn.spinner.fail("Turn failed", &turn.theme, &mut stdout)?;
+                    turn.phase_fail("Turn failed");
                 }
             } else {
-                writeln!(stdout)?;
+                turn.write("\n");
             }
             if interrupted {
-                println!(
-                    "{}",
+                turn.write(&format!(
+                    "{}\n",
                     "turn interrupted; the transcript stays consistent - give the next instruction or /exit to quit"
                         .with(turn.theme.muted())
-                );
+                ));
             } else {
-                println!(
-                    "{}",
+                turn.write(&format!(
+                    "{}\n",
                     format!("{} {error}", glyphs::FAILED).with(turn.theme.error())
-                );
+                ));
                 // If the error carries a human-readable suggestion (common
                 // failure modes like auth errors, rate limits, connection
                 // issues), surface it as a muted hint so users know what to
                 // try next without having to parse a raw status code.
                 if let Some(hint) = error.hint() {
-                    println!("{}", format!("  hint: {hint}").with(turn.theme.muted()));
+                    turn.write(&format!(
+                        "{}\n",
+                        format!("  hint: {hint}").with(turn.theme.muted())
+                    ));
                 } else {
                     // No specific suggestion attached: fall back to the generic
                     // triage line so a failure never dead-ends.
-                    println!(
-                        "{}",
+                    turn.write(&format!(
+                        "{}\n",
                         "  hint: check the API key / proxy (hf doctor), or switch endpoint: /provider NAME [MODEL]"
                             .with(turn.theme.muted())
-                    );
+                    ));
                 }
             }
             // Archive the compaction's dropped region before the snapshot
             // overwrites the transcript (the snapshot is the only other copy).
             crate::storage::archive_pending(state, runtime);
             if let Ok(path) = save_session_async(state, runtime.session()).await {
-                println!(
-                    "{}",
+                turn.write(&format!(
+                    "{}\n",
                     format!("· session saved to {}", path.display()).with(turn.theme.muted())
-                );
+                ));
             }
             return Ok(TurnOutcome {
                 ok: false,
@@ -880,10 +1252,10 @@ pub(crate) async fn run_turn_interactive(
     // path is knowable via /status, /sessions and the exit resume hint); only
     // a failed save earns a warning, because that is the anomaly.
     if let Err(error) = save_session_async(state, runtime.session()).await {
-        println!(
-            "{}",
+        turn.write(&format!(
+            "{}\n",
             format!("· session save failed: {error}").with(turn.theme.error())
-        );
+        ));
     }
     Ok(outcome)
 }
@@ -954,7 +1326,9 @@ mod tests {
         assert!(context.contains("fix the parser bug"), "{context}");
         let next = build_turn_context(&state, &[], true, "");
         assert!(
-            !next.as_deref().is_some_and(|text| text.contains("fix the parser bug")),
+            !next
+                .as_deref()
+                .is_some_and(|text| text.contains("fix the parser bug")),
             "recent work must not re-inject: {next:?}"
         );
 

@@ -153,9 +153,14 @@ pub(crate) async fn run_loop_autopilot(
             Err(_) => return Ok(()),
         }
 
-        let outcome =
-            run_turn_interactive(state, runtime, &continue_nudge(mission_id), Some(prompter))
-                .await?;
+        let outcome = run_turn_interactive(
+            state,
+            runtime,
+            &continue_nudge(mission_id),
+            Some(prompter),
+            crate::turn::DockEnv::none(),
+        )
+        .await?;
 
         if outcome.interrupted {
             println!("loop: interrupted by the operator - auto-continue paused.");
@@ -219,9 +224,7 @@ pub(crate) async fn run_loop_autopilot(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        budget_stop, continue_nudge, single_active_mission_id, wall_budget_low,
-    };
+    use super::{budget_stop, continue_nudge, single_active_mission_id, wall_budget_low};
     use runtime::{CompletionCriterion, MissionBudget, MissionLedger, MissionStatus};
 
     #[test]

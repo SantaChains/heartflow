@@ -631,7 +631,14 @@ pub(crate) async fn doctor_ai_repair(
         "\nasking the built-in assistant to analyze {} problem(s)...\n",
         problems.len()
     );
-    run_turn_interactive(state, &mut runtime, &doctor_repair_prompt(problems), None).await?;
+    run_turn_interactive(
+        state,
+        &mut runtime,
+        &doctor_repair_prompt(problems),
+        None,
+        crate::turn::DockEnv::none(),
+    )
+    .await?;
     Ok(())
 }
 

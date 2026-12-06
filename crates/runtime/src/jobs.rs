@@ -162,6 +162,10 @@ pub trait JobRunner: Send + 'static {
 struct JobHandle {
     record: Mutex<JobRecord>,
     stop: StopFlag,
+    /// When the job flipped from Queued to Running (in-memory only; the
+    /// persisted record stays schema-stable). Set once by the worker thread
+    /// at the Running flip, read by the dock's jobs segment.
+    started: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Error reasons for [`JobRegistry::spawn`].
@@ -445,6 +449,7 @@ impl JobRegistry {
         let handle = Arc::new(JobHandle {
             record: Mutex::new(record),
             stop: StopFlag::default(),
+            started: std::sync::Mutex::new(None),
         });
         jobs.insert(id, handle);
         drop(jobs);
@@ -483,6 +488,7 @@ impl JobRegistry {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
                 registry.set_status(id, JobStatus::Running);
+                registry.mark_started(id);
                 append_event(&jobs_root(), id, "running", "");
 
                 // Wall-clock watchdog (2026-10-21 research batch): a cap armed
@@ -782,6 +788,52 @@ impl JobRegistry {
         };
         handle.stop.stop();
         true
+    }
+
+    /// Stamp the Running flip time (§35 dock: the jobs segment shows each
+    /// running job with its elapsed clock). In-memory only.
+    fn mark_started(&self, id: u64) {
+        let jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = jobs.get(&id) {
+            let mut started = handle
+                .started
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if started.is_none() {
+                *started = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Running jobs as `(label, elapsed seconds)`, longest first — the REPL
+    /// dock's jobs segment. Queued jobs are not running yet and show nothing.
+    #[must_use]
+    pub fn running_elapsed(&self) -> Vec<(String, u64)> {
+        let jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut running = Vec::new();
+        for handle in jobs.values() {
+            let record = handle.record.lock().unwrap_or_else(PoisonError::into_inner);
+            if record.status != JobStatus::Running {
+                continue;
+            }
+            let elapsed = handle
+                .started
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .map(|at| at.elapsed().as_secs())
+                .unwrap_or(0);
+            running.push((record.label.clone(), elapsed));
+        }
+        running.sort_by_key(|(_, secs)| std::cmp::Reverse(*secs));
+        running
     }
 
     /// All jobs: non-terminal first (id ascending), then terminal

@@ -675,6 +675,10 @@ pub mod glyphs {
     pub const FAILED: &str = "✘";
     /// User-cancelled (neutral, non-alarming) state.
     pub const CANCELLED: &str = "◌";
+    /// Stopped by a limit before the work was done: not failed, not finished.
+    pub const STOPPED: &str = "■";
+    /// Heading level-2 left bar (§39 document-style ladder).
+    pub const HEADING_BAR: &str = "▌ ";
     /// Table grid, light box drawing: corners, tees, cross and the two edges.
     /// Kept here so the grid is one typographic decision alongside the code
     /// fence and rule marks above.

@@ -111,6 +111,29 @@ impl UserQuestioner for InteractiveQuestioner {
         options: &[QuestionOption],
         multi: bool,
     ) -> Result<String, String> {
+        // §35 P0: when the turn dock owns the terminal, suspend it for the
+        // question — inquire needs raw mode and the keys itself, and the dock
+        // is erased and cooked for the duration. No live dock (plain REPL,
+        // TUI, pipes) means nothing to suspend.
+        let dock = crate::dock::active_dock();
+        if let Some(handle) = &dock {
+            handle.suspend();
+        }
+        let result = self.ask_inner(question, options, multi);
+        if let Some(handle) = &dock {
+            handle.resume();
+        }
+        result
+    }
+}
+
+impl InteractiveQuestioner {
+    fn ask_inner(
+        &self,
+        question: &str,
+        options: &[QuestionOption],
+        multi: bool,
+    ) -> Result<String, String> {
         let answers = if stdin_is_terminal() {
             Self::ask_inquire(question, options, multi)?
         } else {

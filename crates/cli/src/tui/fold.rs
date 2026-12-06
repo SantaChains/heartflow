@@ -210,6 +210,15 @@ pub(super) fn muted_line(text: impl Into<String>) -> Line<'static> {
     ))
 }
 
+/// A turn stopped by a budget (KI-015). The error colour at full strength,
+/// not dimmed: this line must not be mistaken for a notice.
+pub(super) fn stop_line(text: impl Into<String>) -> Line<'static> {
+    Line::from(Span::styled(
+        text.into(),
+        Style::default().fg(Theme::current().error().ratatui()),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

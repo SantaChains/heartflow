@@ -43,8 +43,9 @@ use crate::theme::{glyphs, Theme as AppTheme};
 /// Inline emphasis/strong flags, resolved at parse time and baked onto a text
 /// run. Link and block-quote context are *not* baked: they are carried by
 /// [`Node::LinkStart`]/[`Node::QuoteStart`] markers so each projector applies
-/// them with the same priority the streaming renderer always used
-/// (link > strong > emphasis > quote).
+/// them with the same priority the streaming renderer always used — with one
+/// §39 fix: `strong && emphasis` (from `***both***`) composes bold *and*
+/// italic instead of the strong branch swallowing the emphasis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TextStyle {
     pub emphasis: bool,
@@ -113,6 +114,11 @@ pub enum Node {
     SoftBreak,
     HardBreak,
     Rule,
+    /// Strikethrough span open (`~~text~~`); the ANSI projector toggles the
+    /// terminal's crossed-out SGR, which composes with whatever styling the
+    /// enclosed runs carry.
+    StrikeStart,
+    StrikeEnd,
     /// A fenced or indented code block. `language` is empty for a bare fence and
     /// `"text"` for an indented block; `code` is the raw body.
     ///
@@ -202,7 +208,9 @@ impl TableBuilder {
 /// images, rules, HTML passthrough) plus tables and task-list markers. Everything
 /// else is passed through as literal text — the honest rendering, since the
 /// reader then sees the syntax instead of a silently wrong interpretation of it.
-const RENDERED_OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_TASKLISTS);
+const RENDERED_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_STRIKETHROUGH);
 
 /// Horizontal-rule width in terminal cells. `---`, `***` and `___` alone on a
 /// line all arrive as one `Node::Rule`; the projectors have no width context
@@ -295,6 +303,8 @@ pub fn parse(markdown: &str) -> Vec<Node> {
                 text: html.to_string(),
             }),
             Event::TaskListMarker(done) => nodes.push(Node::TaskMarker { done }),
+            Event::Start(Tag::Strikethrough) => nodes.push(Node::StrikeStart),
+            Event::End(TagEnd::Strikethrough) => nodes.push(Node::StrikeEnd),
             // Footnotes and math need no arm: `RENDERED_OPTIONS` leaves both
             // grammars off, so the parser emits their syntax as ordinary text.
             // OSC-8 hyperlink: the label renders underlined in the link color
@@ -382,25 +392,22 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
     let mut link_depth = 0usize;
     let mut list_depth = 0usize;
     let mut quote_active = false;
-    // Inside a heading's text runs: the heading role bolds and colors the
-    // title itself, not just the `#`-marker (KI-006 upgrade). Links still win
-    // so a heading link keeps its OSC-8 target styling.
-    let mut heading_depth = 0usize;
+    // The current heading's level (0 = not inside one). The ladder is
+    // document-style (§39): no literal `#` markers — H1 bold + underlined,
+    // H2 behind a colored bar, H3 bold, H4+ bold italic — so a chat
+    // transcript reads as a document instead of source.
+    let mut heading_level = 0u8;
     for node in nodes {
         match node {
             Node::HeadingStart { level } => {
                 out.push('\n');
-                heading_depth += 1;
-                let prefix = match level {
-                    1 => "# ",
-                    2 => "## ",
-                    3 => "### ",
-                    _ => "#### ",
-                };
-                let _ = write!(out, "{}", prefix.bold().with(theme.heading()));
+                heading_level = *level;
+                if *level == 2 {
+                    let _ = write!(out, "{}", glyphs::HEADING_BAR.with(theme.heading()));
+                }
             }
             Node::HeadingEnd => {
-                heading_depth = heading_depth.saturating_sub(1);
+                heading_level = 0;
                 out.push_str("\n\n");
             }
             Node::ParagraphEnd => out.push_str("\n\n"),
@@ -419,7 +426,7 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
             }
             Node::ItemStart => {
                 out.push_str(&"  ".repeat(list_depth.saturating_sub(1)));
-                out.push_str(glyphs::BULLET);
+                out.push_str(bullet_for_depth(list_depth));
             }
             Node::Text { text, style } => {
                 write_styled(
@@ -427,13 +434,15 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
                     text,
                     *style,
                     link_depth > 0,
-                    heading_depth > 0,
+                    heading_level,
                     quote_active,
                     theme,
                 );
             }
             Node::InlineCode { text } => {
-                let _ = write!(out, "{}", format!("`{text}`").with(theme.inline_code()));
+                // §39: the color alone marks the span — the literal backticks
+                // are noise in a rendered document (the raw source keeps them).
+                let _ = write!(out, "{}", text.as_str().with(theme.inline_code()));
             }
             Node::LinkStart { url } => {
                 link_depth += 1;
@@ -449,9 +458,16 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
                 let _ = write!(out, "{}", format!("[image:{url}]").with(theme.link()));
             }
             Node::TaskMarker { done } => {
-                out.push_str(if *done { "[x] " } else { "[ ] " });
+                let (glyph, color) = if *done {
+                    (glyphs::DONE, theme.success())
+                } else {
+                    (glyphs::CANCELLED, theme.muted())
+                };
+                let _ = write!(out, "{} ", glyph.with(color));
             }
             Node::Html { text } => out.push_str(text),
+            Node::StrikeStart => out.push_str("\x1b[9m"),
+            Node::StrikeEnd => out.push_str("\x1b[29m"),
             Node::Rule => {
                 // One muted horizontal line across the pseudo-width; the glyph
                 // is the same `─` the table grid uses.
@@ -486,6 +502,18 @@ pub fn project_ansi(nodes: &[Node], theme: &ColorTheme) -> String {
 }
 
 // --- fenced-code highlighter -------------------------------------------------
+
+/// Nested-list bullet ladder: each depth reads a different glyph so three
+/// levels of indentation stay distinguishable at a glance. Depth 1 keeps the
+/// central [`glyphs::BULLET`]; the deeper marks are its shrinking siblings.
+#[must_use]
+pub(crate) fn bullet_for_depth(depth: usize) -> &'static str {
+    match depth {
+        0 | 1 => glyphs::BULLET,
+        2 => "◦ ",
+        _ => "▪ ",
+    }
+}
 
 /// Token kinds for the cheap highlighter, mapped one-to-one onto the theme's
 /// `syntax_*` roles.
@@ -732,14 +760,27 @@ fn write_styled(
     text: &str,
     style: TextStyle,
     in_link: bool,
-    in_heading: bool,
+    heading_level: u8,
     quote_active: bool,
     theme: &ColorTheme,
 ) {
     if in_link {
         let _ = write!(out, "{}", text.underlined().with(theme.link()));
-    } else if in_heading {
-        let _ = write!(out, "{}", text.bold().with(theme.heading()));
+    } else if heading_level > 0 {
+        // The document ladder, mirroring `RtProjector::heading_text_style`:
+        // H1 underlines like a document header, H4+ italicizes, all bold in
+        // the heading role (KI-006).
+        if heading_level == 1 {
+            let _ = write!(out, "{}", text.bold().underlined().with(theme.heading()));
+        } else if heading_level >= 4 {
+            let _ = write!(out, "{}", text.bold().italic().with(theme.heading()));
+        } else {
+            let _ = write!(out, "{}", text.bold().with(theme.heading()));
+        }
+    } else if style.strong && style.emphasis {
+        // ***both*** composes: bold *and* italic (§39 — the old ladder took
+        // the strong branch and the italic never showed).
+        let _ = write!(out, "{}", text.bold().italic().with(theme.strong()));
     } else if style.strong {
         let _ = write!(out, "{}", text.bold().with(theme.strong()));
     } else if style.emphasis {
@@ -783,8 +824,12 @@ struct RtProjector {
     link_depth: usize,
     list_depth: usize,
     quote_active: bool,
-    /// Inside a heading's text runs (KI-006): bold heading role on the title.
-    heading_depth: usize,
+    /// The current heading's level (0 = not inside one); the style ladder
+    /// mirrors [`write_styled`] so both backends read as one document.
+    heading_level: u8,
+    /// Inside a `~~strike~~` span: enclosed runs gain the crossed-out
+    /// modifier, composing with whatever else they carry.
+    strike_depth: usize,
 }
 
 impl RtProjector {
@@ -796,7 +841,8 @@ impl RtProjector {
             link_depth: 0,
             list_depth: 0,
             quote_active: false,
-            heading_depth: 0,
+            heading_level: 0,
+            strike_depth: 0,
         }
     }
 
@@ -822,6 +868,12 @@ impl RtProjector {
     fn quote_style(&self) -> RtStyle {
         RtStyle::default().fg(self.theme.quote().ratatui())
     }
+    fn success_style(&self) -> RtStyle {
+        RtStyle::default().fg(self.theme.success().ratatui())
+    }
+    fn muted_style(&self) -> RtStyle {
+        RtStyle::default().fg(self.theme.muted().ratatui())
+    }
     fn inline_code_style(&self) -> RtStyle {
         RtStyle::default().fg(self.theme.inline_code().ratatui())
     }
@@ -831,11 +883,31 @@ impl RtProjector {
             .add_modifier(Modifier::UNDERLINED)
     }
 
+    /// The heading text style for `level` (the ladder's document look):
+    /// H1 bold + underlined, H2–H3 bold, H4+ bold italic — all in the
+    /// heading role.
+    fn heading_text_style(&self, level: u8) -> RtStyle {
+        self.heading_style()
+            .add_modifier(Modifier::BOLD)
+            .add_modifier(if level == 1 {
+                Modifier::UNDERLINED
+            } else if level >= 4 {
+                Modifier::ITALIC
+            } else {
+                Modifier::empty()
+            })
+    }
+
     /// Resolve a text run's style with the same priority as [`write_styled`]:
-    /// link > strong > emphasis > (sticky) quote > plain.
+    /// link > strong > emphasis > (sticky) quote > plain. A live strike
+    /// composes the crossed-out modifier on top.
     fn text_style(&self, style: TextStyle) -> RtStyle {
-        if self.link_depth > 0 {
+        let mut resolved = if self.link_depth > 0 {
             self.link_style()
+        } else if style.strong && style.emphasis {
+            RtStyle::default()
+                .fg(self.theme.strong().ratatui())
+                .add_modifier(Modifier::BOLD | Modifier::ITALIC)
         } else if style.strong {
             RtStyle::default()
                 .fg(self.theme.strong().ratatui())
@@ -848,24 +920,24 @@ impl RtProjector {
             self.quote_style()
         } else {
             RtStyle::default()
+        };
+        if self.strike_depth > 0 {
+            resolved = resolved.add_modifier(Modifier::CROSSED_OUT);
         }
+        resolved
     }
 
     fn emit(&mut self, node: &Node) {
         match node {
             Node::HeadingStart { level } => {
                 self.newline();
-                self.heading_depth += 1;
-                let prefix = match level {
-                    1 => "# ",
-                    2 => "## ",
-                    3 => "### ",
-                    _ => "#### ",
-                };
-                self.span(prefix, self.heading_style().add_modifier(Modifier::BOLD));
+                self.heading_level = *level;
+                if *level == 2 {
+                    self.span(glyphs::HEADING_BAR, self.heading_style());
+                }
             }
             Node::HeadingEnd => {
-                self.heading_depth = self.heading_depth.saturating_sub(1);
+                self.heading_level = 0;
                 self.newline();
                 self.newline();
             }
@@ -886,21 +958,24 @@ impl RtProjector {
             }
             Node::ItemStart => {
                 let indent = "  ".repeat(self.list_depth.saturating_sub(1));
-                self.span(format!("{indent}{}", glyphs::BULLET), RtStyle::default());
+                self.span(
+                    format!("{indent}{}", bullet_for_depth(self.list_depth)),
+                    RtStyle::default(),
+                );
             }
             Node::Text { text, style } => {
-                // Heading text takes the heading role (bold), mirroring
+                // Heading text takes the level's ladder style, mirroring
                 // `project_ansi`; an active link still wins.
-                let resolved = if self.heading_depth > 0 && self.link_depth == 0 {
-                    self.heading_style().add_modifier(Modifier::BOLD)
+                let resolved = if self.heading_level > 0 && self.link_depth == 0 {
+                    self.heading_text_style(self.heading_level)
                 } else {
                     self.text_style(*style)
                 };
                 self.span(text.clone(), resolved);
             }
             Node::InlineCode { text } => {
-                let styled = self.inline_code_style();
-                self.span(format!("`{text}`"), styled);
+                // §39: color alone, no literal backticks (ANSI twin agrees).
+                self.span(text.clone(), self.inline_code_style());
             }
             // ratatui `Span`s carry no OSC-8 target, so a link renders as its
             // underlined label (the URL is not shown as text, matching the ANSI
@@ -912,11 +987,18 @@ impl RtProjector {
                 self.span(format!("[image:{url}]"), styled);
             }
             Node::TaskMarker { done } => {
-                self.span(if *done { "[x] " } else { "[ ] " }, RtStyle::default());
+                let (glyph, style) = if *done {
+                    (glyphs::DONE, self.success_style())
+                } else {
+                    (glyphs::CANCELLED, self.muted_style())
+                };
+                self.span(format!("{glyph} "), style);
             }
             Node::Html { text } => {
                 self.span(text.clone(), RtStyle::default());
             }
+            Node::StrikeStart => self.strike_depth += 1,
+            Node::StrikeEnd => self.strike_depth = self.strike_depth.saturating_sub(1),
             Node::Rule => {
                 let muted = RtStyle::default().fg(self.theme.muted().ratatui());
                 self.span(glyphs::TBL_H.repeat(HR_WIDTH), muted);
@@ -1531,28 +1613,60 @@ mod tests {
 
     /// The parser runs on the subset this renderer draws, so syntax outside it
     /// reaches the reader as literal text rather than being dropped or
-    /// reinterpreted. Pins the families `Options::all()` used to enable.
+    /// reinterpreted. Pins the families `Options::all()` used to enable —
+    /// strikethrough graduated *into* the subset (§39), the rest stay out.
     #[test]
     fn syntax_outside_the_rendered_subset_stays_literal() {
         let plain =
             |markdown: &str| strip_ansi(&project_ansi(&parse(markdown), &ColorTheme::default()));
-        assert_eq!(plain("~~gone~~").trim(), "~~gone~~", "strikethrough");
+        assert_eq!(
+            plain("~~gone~~").trim(),
+            "gone",
+            "strikethrough now renders"
+        );
         assert_eq!(plain("[^1]").trim(), "[^1]", "footnotes");
         assert_eq!(plain("$x^2$").trim(), "$x^2$", "math");
         assert_eq!(
             plain("# Title {#id}").trim(),
-            "# Title {#id}",
-            "heading attributes"
+            "Title {#id}",
+            "heading attributes stay literal after the marker strip"
         );
         // Losing `$` to a bogus math span would be worse than showing it raw.
         assert_eq!(plain("costs $5 to $9").trim(), "costs $5 to $9");
 
         // What *is* in the subset still renders.
-        assert_eq!(plain("- [ ] todo").trim(), "• [ ] todo", "task list");
+        assert_eq!(plain("- [ ] todo").trim(), "• ◌ todo", "task list");
         assert!(
             plain("| a | b |\n|---|---|\n| 1 | 2 |").contains(glyphs::TBL_TL),
             "tables"
         );
+    }
+
+    /// §39 fixes from the operator's screen review: `***both***` composes
+    /// bold *and* italic (the v1 ladder swallowed the italic), and inline
+    /// code renders in its color without the literal backticks.
+    #[test]
+    fn bold_italic_composes_and_inline_code_drops_backticks() {
+        let theme = ColorTheme::default();
+        let ansi = project_ansi(&parse("***both***"), &theme);
+        let expected = format!("{}", "both".bold().italic().with(theme.strong()));
+        assert!(ansi.contains(&expected), "bold+italic composes: {ansi}");
+
+        let ansi = project_ansi(&parse("a `code` b"), &theme);
+        assert!(!ansi.contains('`'), "no literal backticks: {ansi}");
+        let expected = format!("{}", "code".with(theme.inline_code()));
+        assert!(ansi.contains(&expected), "the span keeps its color: {ansi}");
+
+        // ratatui mirror: BOLD|ITALIC together, and no backtick span.
+        let lines = project_ratatui(&parse("***both***"), &AppTheme::default());
+        assert!(lines.iter().any(|line| line.spans.iter().any(|span| span
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::ITALIC))));
+        let lines = project_ratatui(&parse("a `code` b"), &AppTheme::default());
+        assert!(!lines
+            .iter()
+            .any(|line| line.spans.iter().any(|span| span.content.contains('`'))));
     }
 
     /// A table projects to a light box grid: a top rule, the bolded header row,
@@ -1630,34 +1744,85 @@ mod tests {
     }
 
     /// The ratatui projector mirrors the ANSI layout: a heading is a leading
-    /// blank row then its `#`-marker row, trailing blanks trimmed, and the
-    /// marker span carries the bold heading role.
+    /// blank row then the title row (no `#` markers — the §39 document
+    /// ladder), and the title span carries the bold heading role.
     #[test]
     fn projects_a_heading_to_ratatui_rows() {
         let nodes = parse("# Title");
         let lines = project_ratatui(&nodes, &AppTheme::default());
         let texts: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(texts, vec![String::new(), "# Title".to_string()]);
-        assert!(lines[1]
-            .spans
-            .first()
-            .is_some_and(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+        assert_eq!(texts, vec![String::new(), "Title".to_string()]);
+        let title = &lines[1];
+        assert!(
+            title.spans.iter().any(|span| span
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)),
+            "the H1 title is bold and underlined: {:?}",
+            title.spans
+        );
     }
 
-    /// KI-006: heading text itself takes the bold heading role, not just the
-    /// `#`-marker — the title is visually distinct at a glance. Both backends
-    /// land together (the ratatui twin asserts the same on `Title`).
+    /// The §39 ladder: each level reads differently — H1 underlined, H2
+    /// behind the colored bar, H3 plain-bold, H4 bold italic — and none of
+    /// them carries a literal `#` marker. Both backends asserted.
+    #[test]
+    fn heading_levels_form_a_visual_ladder() {
+        let nodes = parse("# One\n\n## Two\n\n### Three\n\n#### Four");
+        let ansi = strip_ansi(&project_ansi(&nodes, &ColorTheme::default()));
+        for marker in ["# ", "## ", "### ", "#### "] {
+            assert!(!ansi.contains(marker), "no literal markers: {ansi}");
+        }
+        assert!(ansi.contains("One") && ansi.contains("Two"), "{ansi}");
+
+        let lines = project_ratatui(&parse("## Two"), &AppTheme::default());
+        let bar_line = &lines[1];
+        assert!(
+            bar_line
+                .spans
+                .iter()
+                .any(|span| span.content.starts_with(glyphs::HEADING_BAR)),
+            "H2 sits behind the colored bar: {:?}",
+            bar_line.spans
+        );
+        assert!(
+            bar_line.spans.iter().any(|span| {
+                span.content.contains("Two")
+                    && span.style.add_modifier.contains(Modifier::BOLD)
+                    && !span.style.add_modifier.contains(Modifier::UNDERLINED)
+            }),
+            "the H2 title is bold without the underline: {:?}",
+            bar_line.spans
+        );
+
+        let h1 = project_ratatui(&parse("# One"), &AppTheme::default());
+        assert!(h1[1].spans.iter().any(|span| span
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::UNDERLINED)));
+        let h4 = project_ratatui(&parse("#### Four"), &AppTheme::default());
+        assert!(h4[1].spans.iter().any(|span| span
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::ITALIC)));
+    }
+
+    /// KI-006: heading text itself takes the heading role — the title is
+    /// visually distinct at a glance. Both backends land together.
     #[test]
     fn heading_text_carries_the_heading_role() {
         let nodes = parse("## Real Title");
         let ansi = project_ansi(&nodes, &ColorTheme::default());
-        // The styled title text is a separate escape span from the marker.
         assert!(ansi.contains("Real Title"), "{ansi}");
-        // Marker and text share the same bold+heading sequence prefix.
+        assert!(
+            ansi.contains(glyphs::HEADING_BAR),
+            "the H2 bar leads: {ansi}"
+        );
+        assert!(!ansi.contains("##"), "no literal markers: {ansi}");
+
+        // The title shares the bold+heading sequence (the bar span matches too).
         let theme = ColorTheme::default();
-        let marker = format!("{}", "## ".bold().with(theme.heading()));
         let title = format!("{}", "Real Title".bold().with(theme.heading()));
-        assert!(ansi.contains(&marker), "{ansi}");
         assert!(ansi.contains(&title), "{ansi}");
 
         // ratatui mirror: the title span carries BOLD too.

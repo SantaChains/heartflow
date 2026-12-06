@@ -90,6 +90,11 @@ impl ColorTheme {
     pub fn muted(&self) -> Color {
         self.muted
     }
+    /// Success color (task-list done marks, pass verdicts).
+    #[must_use]
+    pub fn success(&self) -> Color {
+        self.success
+    }
     /// Failure color, the spinner's failed hue.
     #[must_use]
     pub fn error(&self) -> Color {
@@ -396,13 +401,13 @@ mod tests {
     #[test]
     fn heading_layout_is_preserved() {
         let renderer = TerminalRenderer::new();
-        assert_eq!(
-            strip_ansi(&renderer.render_markdown("# Title")),
-            "\n# Title"
-        );
+        // §39 document ladder: no literal `#` markers; the H2 bar is the only
+        // prefix. Layout (leading blank row, blank line between levels) is
+        // unchanged.
+        assert_eq!(strip_ansi(&renderer.render_markdown("# Title")), "\nTitle");
         assert_eq!(
             strip_ansi(&renderer.render_markdown("# H1\n\n## H2")),
-            "\n# H1\n\n\n## H2"
+            "\nH1\n\n\n\u{258c} H2"
         );
     }
 

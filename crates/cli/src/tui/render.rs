@@ -3,10 +3,31 @@ use super::*;
 /// The input editor's border + title block. The hint lists the *bound* keys, so
 /// it stays truthful after a `keymap.toml` remap instead of naming dead keys.
 pub(super) fn input_block(keymap: &Keymap) -> Block<'static> {
+    input_block_inner(keymap, false)
+}
+
+/// While a slash dropdown is live the fold key is repurposed to *accept* the
+/// highlight, so the title must say `complete`, not `fold`. The reducer hard-
+/// codes Tab for that accept, matching the default ToggleFold binding that the
+/// hint reports; a remap that moves fold elsewhere leaves the accept on Tab.
+pub(super) fn input_block_with_completion(
+    keymap: &Keymap,
+    completion_active: bool,
+) -> Block<'static> {
+    input_block_inner(keymap, completion_active)
+}
+
+fn input_block_inner(keymap: &Keymap, completion_active: bool) -> Block<'static> {
+    let fold_hint = keymap.hint_for(Action::ToggleFold);
+    let tab_action = if completion_active {
+        format!("{fold_hint} complete")
+    } else {
+        format!("{fold_hint} fold")
+    };
     Block::default().borders(Borders::ALL).title(format!(
-        " input  ({} submit · shift+enter newline · {} fold · {}/{} scroll · {} keys · {} quit) ",
+        " input  ({} submit · shift+enter newline · {} · {}/{} scroll · {} keys · {} quit) ",
         keymap.hint_for(Action::Submit),
-        keymap.hint_for(Action::ToggleFold),
+        tab_action,
         keymap.hint_for(Action::ScrollUp),
         keymap.hint_for(Action::ScrollDown),
         keymap.hint_for(Action::Help),
@@ -68,6 +89,10 @@ pub(crate) struct Chrome {
     pub(crate) cwd: String,
     /// Context window in tokens; `0` disables the budget readout.
     pub(crate) context_window: usize,
+    /// §24 P2: the configured output ceiling (`[provider] max_tokens`);
+    /// `None` in env mode. Lets the status bar render `out N/ceiling` when a
+    /// turn was stopped at the cap.
+    pub(crate) output_ceiling: Option<u32>,
 }
 
 /// The multi-section shell: a list of independent conversation sections plus
@@ -231,7 +256,13 @@ impl Shell {
         } else {
             areas[1]
         };
-        view(section, body, frame, Some(self.chrome.context_window));
+        view(
+            section,
+            body,
+            frame,
+            Some(self.chrome.context_window),
+            self.chrome.output_ceiling,
+        );
     }
 
     /// The top context bar: identity (`heartflow · model · cwd`) on the left,
@@ -320,7 +351,13 @@ impl Shell {
 /// bar. The shell renders the tab bar above this and hands the active section
 /// the body below it, so a section never draws its own chrome. Overlays are
 /// modal and float over the whole frame.
-pub(super) fn view(app: &App, area: Rect, frame: &mut Frame, context_window: Option<usize>) {
+pub(super) fn view(
+    app: &App,
+    area: Rect,
+    frame: &mut Frame,
+    context_window: Option<usize>,
+    output_ceiling: Option<u32>,
+) {
     let theme = Theme::current();
     let areas = Layout::default()
         .direction(Direction::Vertical)
@@ -412,6 +449,80 @@ pub(super) fn view(app: &App, area: Rect, frame: &mut Frame, context_window: Opt
         );
     frame.render_widget(transcript, areas[0]);
 
+    // -- Slash completion dropdown, pinned above the input bar --------------
+    // Drawn over the transcript's last rows (Clear first) so it never steals
+    // height from the editor and the caret anchor stays on a stable row.
+    if let Some(completion) = &app.slash_completion {
+        const MAX_VISIBLE: usize = 8;
+        let inner = areas[0].inner(Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
+        let shown = completion
+            .candidates
+            .len()
+            .min(MAX_VISIBLE)
+            .min(usize::from(inner.height));
+        if shown > 0 && inner.width > 0 {
+            // Size to the widest row, capped by the transcript, so a two-item
+            // menu doesn't claim the whole screen. Commands/descriptions are
+            // ASCII, so `chars().count()` is the cell width here. Reserve one
+            // cell for the left accent rail and one trailing pad.
+            let content_w = completion
+                .candidates
+                .iter()
+                .take(shown)
+                .map(|(label, desc)| 2 + label.chars().count() + 2 + desc.chars().count())
+                .max()
+                .unwrap_or(0);
+            let width =
+                (u16::try_from(content_w.saturating_add(2)).unwrap_or(u16::MAX)).min(inner.width);
+            let height = u16::try_from(shown).unwrap_or(u16::MAX);
+            let top = inner.bottom().saturating_sub(height);
+            let rect = Rect {
+                x: inner.x,
+                y: top,
+                width,
+                height,
+            };
+            frame.render_widget(Clear, rect);
+            let rows: Vec<Line<'static>> = completion
+                .candidates
+                .iter()
+                .take(shown)
+                .enumerate()
+                .map(|(index, (label, desc))| {
+                    let selected = index == completion.selected;
+                    let prefix = if selected { "❯ " } else { "  " };
+                    let base = if selected {
+                        Style::default().fg(theme.accent().ratatui())
+                    } else {
+                        Style::default().fg(theme.strong().ratatui())
+                    };
+                    Line::from(vec![
+                        Span::styled(prefix.to_string(), base),
+                        Span::styled(label.clone(), base),
+                        Span::styled(
+                            format!("  {desc}"),
+                            Style::default().fg(theme.muted().ratatui()),
+                        ),
+                    ])
+                })
+                .collect();
+            // A single left rail instead of Borders::ALL: the menu floats over
+            // the transcript without a competing frame, and the rail carries
+            // the accent so the highlight reads at a glance.
+            frame.render_widget(
+                Paragraph::new(rows).block(
+                    Block::default()
+                        .borders(Borders::LEFT)
+                        .border_style(Style::default().fg(theme.accent().ratatui())),
+                ),
+                rect,
+            );
+        }
+    }
+
     // -- Bottom: input editor + status bar ----------------------------------
     frame.render_widget(&app.input, areas[1]);
     // Park the real cursor at the editor's caret so the terminal draws IME
@@ -419,7 +530,7 @@ pub(super) fn view(app: &App, area: Rect, frame: &mut Frame, context_window: Opt
     // The column is display cells, not char count — tui-textarea renders wide
     // glyphs two cells wide, so the raw char column drifts (see
     // `editor::display_col`).
-    let (row, col) = app.input.cursor();
+    let DataCursor(row, col) = app.input.cursor();
     let line = app.input.lines().get(row).map(String::as_str).unwrap_or("");
     let caret_x = areas[1]
         .x
@@ -442,10 +553,19 @@ pub(super) fn view(app: &App, area: Rect, frame: &mut Frame, context_window: Opt
         Style::default().fg(theme.muted().ratatui()),
     ));
     if let Some(usage) = app.last_usage {
+        // §24 P2: the ceiling shows only when the provider actually stopped at
+        // it — same rule as the plain host's usage line, so the shortfall is
+        // readable at a glance and the status bar stays quiet otherwise.
+        let out = match output_ceiling {
+            Some(cap) if app.hit_output_ceiling => {
+                format!("out {}/{}", usage.output_tokens, cap)
+            }
+            _ => format!("out {}", usage.output_tokens),
+        };
         status_spans.push(Span::styled(
             format!(
-                "  [in {} / out {} / cache {}]",
-                usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens
+                "  [in {} / {out} / cache {}]",
+                usage.input_tokens, usage.cache_read_input_tokens
             ),
             Style::default()
                 .fg(theme.muted().ratatui())

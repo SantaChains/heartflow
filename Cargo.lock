@@ -1312,6 +1312,7 @@ dependencies = [
  "os_info",
  "pulldown-cmark",
  "ratatui",
+ "ratatui-textarea",
  "ratatui-widgets",
  "serde",
  "serde_json",
@@ -1321,7 +1322,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "tui-textarea",
  "unicode-width",
  "winresource",
 ]
@@ -1427,6 +1427,8 @@ name = "heartflow-tools"
 version = "1.8.1"
 dependencies = [
  "base64 0.23.1",
+ "chardetng",
+ "encoding_rs",
  "heartflow-proxy",
  "heartflow-runtime",
  "heartflow-store",
@@ -3074,6 +3076,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratatui-textarea"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81f352556099c227d581a48fc7791c8f8569ad9a472a85fa8e4910c33fe1b19a"
+dependencies = [
+ "ratatui-core",
+ "ratatui-widgets",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "ratatui-widgets"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4131,15 +4145,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "tui-textarea"
-version = "0.7.0"
-source = "git+https://github.com/ketexon/tui-textarea?rev=0ce5d4b072167551bdaecd60344232d1aed4fb45#0ce5d4b072167551bdaecd60344232d1aed4fb45"
-dependencies = [
- "ratatui",
- "unicode-width",
-]
 
 [[package]]
 name = "typenum"

@@ -59,16 +59,12 @@ toml = "1.1"
 tools = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# tui-textarea 0.7 on crates.io still pins ratatui ^0.29 (would fork ratatui
-# into two copies inside one binary). Upstream main @0ce5d4b (2026-02-19,
-# "updated ratatui to 0.30", no later commits) declares ratatui 0.30 but still
-# carries its own `crossterm 0.28` conversion module — which would fork
-# crossterm instead. `no-backend` drops that module entirely; the small
-# crossterm 0.29 → `Input` mapping lives in `editor::tui_input`, mirroring
-# upstream semantics. Flip to the crates.io release when 0.7.1 ships.
-tui-textarea = { git = "https://github.com/ketexon/tui-textarea", rev = "0ce5d4b072167551bdaecd60344232d1aed4fb45", default-features = false, features = [
-    "no-backend",
-] }
+# ratatui-textarea is the Ratatui-maintained fork of the archived tui-textarea.
+# 0.9.x targets ratatui 0.30 (ratatui-core 0.1 / widgets 0.3) and ships from
+# crates.io, so no git pin is needed. `default-features = false` disables its
+# bundled crossterm conversion (which would fork crossterm 0.29); the small
+# mapping stays in `editor::tui_input`, now mirroring the maintained fork.
+ratatui-textarea = { version = "0.9.5", default-features = false }
 unicode-width = "0.2"
 
 [dev-dependencies]

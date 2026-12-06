@@ -2,6 +2,7 @@ mod acp;
 mod autopilot;
 mod config;
 mod core;
+mod dock;
 mod doctor;
 mod editor;
 mod interact;
@@ -11,6 +12,7 @@ mod mascot;
 mod permissions;
 mod plan;
 mod render;
+mod session_tools;
 mod settings;
 mod shell;
 mod slash;
@@ -28,7 +30,7 @@ mod viewport_term;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -247,7 +249,12 @@ fn perform_restart() -> ! {
     }
 }
 
-/// Logs go to stderr and stay silent unless `HEARTFLOW_LOG` opts in.
+/// Logs go to stderr and stay silent unless `HEARTFLOW_LOG` opts in. When a
+/// turn dock is live, log lines route through the dock instead — raw stderr
+/// would paint at the cursor and write straight through the pinned dock
+/// rows (observed: a `repair_tool_pairing` WARN landed mid-transcript).
+/// The dock sink is line-buffered, so the fmt layer's field-by-field writes
+/// still assemble into whole lines above the dock.
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     let filter = env::var("HEARTFLOW_LOG").unwrap_or_else(|_| "warn".to_string());
@@ -255,7 +262,7 @@ fn init_logging() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .with_writer(std::io::stderr)
+        .with_writer(crate::dock::LogWriter)
         .compact()
         .try_init();
 }
@@ -387,7 +394,8 @@ async fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     println!("{text}");
                 }
             } else {
-                run_turn_interactive(&state, &mut runtime, &prompt, None).await?;
+                run_turn_interactive(&state, &mut runtime, &prompt, None, turn::DockEnv::none())
+                    .await?;
             }
         }
         Action::Acp => return acp::run_acp().await,
@@ -1064,6 +1072,7 @@ async fn run_repl(
             model: selection.model().to_string(),
             cwd: cwd_display,
             context_window: resolve_context_window(&selection),
+            output_ceiling: selection.max_tokens(),
         };
         // Factory for each additional section: a fresh state handle (its own
         // session id + redaction cache) plus a runtime over a new empty session
@@ -1208,8 +1217,13 @@ async fn run_repl(
     let mut restart = false;
     mascot::draw_banner(&theme::Theme::current(), &mut io::stdout())?;
     print_repl_preamble();
+    // §35 P0: slash commands captured by the turn dock run between turns, one
+    // per loop iteration, in the order they were typed; the loop drains the
+    // backlog past the editor read until it is empty.
+    let mut held_backlog: VecDeque<String> = VecDeque::new();
 
     loop {
+        let mut captured: Vec<String> = Vec::new();
         // Supervisor wake discipline (pi reason 三分法): worker Progress
         // messages never wake a turn (they live in /jobs log); a Result or a
         // NeedDecision lands in the queue as the next supervisor turn.
@@ -1301,33 +1315,36 @@ async fn run_repl(
         // so notices collect in `idle_notices` and surface right after the
         // read returns (turn boundary), before anything else touches stdout.
         let mut idle_notices: Vec<String> = Vec::new();
-        let line = {
-            let mut idle = || {
-                for message in jobs.poll() {
-                    match message.kind {
-                        runtime::MessageKind::Result | runtime::MessageKind::NeedDecision => {
-                            if message.kind == runtime::MessageKind::Result
-                                && schedule_links
-                                    .get(&message.job_id)
-                                    .is_some_and(|(_, _, quiet)| *quiet)
-                            {
-                                idle_notices.push(format!(
+        let line = if let Some(line) = held_backlog.pop_front() {
+            Some(line)
+        } else {
+            {
+                let mut idle = || {
+                    for message in jobs.poll() {
+                        match message.kind {
+                            runtime::MessageKind::Result | runtime::MessageKind::NeedDecision => {
+                                if message.kind == runtime::MessageKind::Result
+                                    && schedule_links
+                                        .get(&message.job_id)
+                                        .is_some_and(|(_, _, quiet)| *quiet)
+                                {
+                                    idle_notices.push(format!(
                                     "job #{} finished quietly (scheduled run); /jobs log {} to read it",
                                     message.job_id, message.job_id
                                 ));
-                                continue;
-                            }
-                            let text = format!(
-                                "[subagent job #{} {}]\n{}",
-                                message.job_id,
-                                if message.kind == runtime::MessageKind::Result {
-                                    "result"
-                                } else {
-                                    "needs decision"
-                                },
-                                message.text
-                            );
-                            match model.queue_mut().send(&text, core::QueueSource::Subagent) {
+                                    continue;
+                                }
+                                let text = format!(
+                                    "[subagent job #{} {}]\n{}",
+                                    message.job_id,
+                                    if message.kind == runtime::MessageKind::Result {
+                                        "result"
+                                    } else {
+                                        "needs decision"
+                                    },
+                                    message.text
+                                );
+                                match model.queue_mut().send(&text, core::QueueSource::Subagent) {
                                 Some(id) => idle_notices.push(format!(
                                     "job #{} finished; queued as queue entry #{id}",
                                     message.job_id
@@ -1337,28 +1354,29 @@ async fn run_repl(
                                     message.job_id, message.job_id
                                 )),
                             }
+                            }
+                            runtime::MessageKind::Progress => {}
                         }
-                        runtime::MessageKind::Progress => {}
                     }
-                }
-                reconcile_schedule_links(&schedules, &jobs, &mut schedule_links);
-                let mut spawn_idle_job = |name: &str, prompt: &str| {
-                    let runner = WorkerRunner {
-                        state: state.clone(),
-                        selection: selection.clone(),
-                        runtime_handle: runtime_handle.clone(),
-                        write: false,
+                    reconcile_schedule_links(&schedules, &jobs, &mut schedule_links);
+                    let mut spawn_idle_job = |name: &str, prompt: &str| {
+                        let runner = WorkerRunner {
+                            state: state.clone(),
+                            selection: selection.clone(),
+                            runtime_handle: runtime_handle.clone(),
+                            write: false,
+                        };
+                        jobs.spawn(name, prompt, Box::new(runner))
                     };
-                    jobs.spawn(name, prompt, Box::new(runner))
+                    idle_notices.extend(drain_due_schedules(
+                        &schedules,
+                        &mut schedule_links,
+                        &mut spawn_idle_job,
+                        runtime::DueReason::Timer,
+                    ));
                 };
-                idle_notices.extend(drain_due_schedules(
-                    &schedules,
-                    &mut schedule_links,
-                    &mut spawn_idle_job,
-                    runtime::DueReason::Timer,
-                ));
-            };
-            editor.read_line(&ctx, &mut idle)?
+                editor.read_line(&ctx, &mut idle)?
+            }
         };
         for notice in idle_notices {
             println!("{notice}");
@@ -1431,23 +1449,63 @@ async fn run_repl(
                 }
             } else {
                 let outcome = if plan.planning {
-                    run_turn_interactive(state, &mut runtime, trimmed, Some(&mut BlockPrompter))
-                        .await?
+                    run_turn_interactive(
+                        state,
+                        &mut runtime,
+                        trimmed,
+                        Some(&mut BlockPrompter),
+                        turn::DockEnv {
+                            model: Some(&mut model),
+                            jobs: Some(&jobs),
+                            captured: Some(&mut captured),
+                        },
+                    )
+                    .await?
                 } else if plan.speccing {
-                    run_turn_interactive(state, &mut runtime, trimmed, Some(&mut SpecPrompter))
-                        .await?
+                    run_turn_interactive(
+                        state,
+                        &mut runtime,
+                        trimmed,
+                        Some(&mut SpecPrompter),
+                        turn::DockEnv {
+                            model: Some(&mut model),
+                            jobs: Some(&jobs),
+                            captured: Some(&mut captured),
+                        },
+                    )
+                    .await?
                 } else {
-                    run_turn_interactive(state, &mut runtime, trimmed, Some(&mut prompter)).await?
+                    run_turn_interactive(
+                        state,
+                        &mut runtime,
+                        trimmed,
+                        Some(&mut prompter),
+                        turn::DockEnv {
+                            model: Some(&mut model),
+                            jobs: Some(&jobs),
+                            captured: Some(&mut captured),
+                        },
+                    )
+                    .await?
                 };
                 editor.note_turn(outcome.ok);
                 // Command-finish boundary, submission-grained: one B per
                 // submitted line (editor.rs) pairs with exactly one D here,
                 // no matter how many turns/requests that line produced.
                 editor::osc133(if outcome.ok { "D;0" } else { "D;1" });
-                // Loop mode: after a kickoff turn, drive the single active
-                // mission to a terminal state autonomously (criteria
-                // unsatisfied -> next turn; blocked 3-consecutive -> stop).
-                maybe_autopilot(state, &mut runtime, &mut prompter, &mode).await?;
+                // Slash commands the dock captured mid-turn run before
+                // anything else, including the autopilot's next turn: they
+                // are re-fed through this same dispatch path, one per
+                // iteration.
+                held_backlog.extend(captured.drain(..));
+                if held_backlog.is_empty() {
+                    // Loop mode: after a kickoff turn, drive the single active
+                    // mission to a terminal state autonomously (criteria
+                    // unsatisfied -> next turn; blocked 3-consecutive -> stop).
+                    // Held-back commands drain first: they run before the
+                    // autopilot's next turn.
+                    maybe_autopilot(state, &mut runtime, &mut prompter, &mode).await?;
+                }
             }
             maybe_auto_compact(state, &mut runtime);
             LoopControl::Continue
@@ -1518,11 +1576,32 @@ async fn deliver_queued_injection(
         };
         model.begin_turn();
         let delivery = if plan.planning {
-            run_turn_interactive(state, runtime, &injection, Some(&mut BlockPrompter)).await
+            run_turn_interactive(
+                state,
+                runtime,
+                &injection,
+                Some(&mut BlockPrompter),
+                turn::DockEnv::none(),
+            )
+            .await
         } else if plan.speccing {
-            run_turn_interactive(state, runtime, &injection, Some(&mut SpecPrompter)).await
+            run_turn_interactive(
+                state,
+                runtime,
+                &injection,
+                Some(&mut SpecPrompter),
+                turn::DockEnv::none(),
+            )
+            .await
         } else {
-            run_turn_interactive(state, runtime, &injection, Some(prompter)).await
+            run_turn_interactive(
+                state,
+                runtime,
+                &injection,
+                Some(prompter),
+                turn::DockEnv::none(),
+            )
+            .await
         };
         model.end_turn();
         match delivery {
@@ -1551,11 +1630,32 @@ async fn deliver_queued_injection(
     };
     model.begin_turn();
     let delivery = if plan.planning {
-        run_turn_interactive(state, runtime, &entry.text, Some(&mut BlockPrompter)).await
+        run_turn_interactive(
+            state,
+            runtime,
+            &entry.text,
+            Some(&mut BlockPrompter),
+            turn::DockEnv::none(),
+        )
+        .await
     } else if plan.speccing {
-        run_turn_interactive(state, runtime, &entry.text, Some(&mut SpecPrompter)).await
+        run_turn_interactive(
+            state,
+            runtime,
+            &entry.text,
+            Some(&mut SpecPrompter),
+            turn::DockEnv::none(),
+        )
+        .await
     } else {
-        run_turn_interactive(state, runtime, &entry.text, Some(prompter)).await
+        run_turn_interactive(
+            state,
+            runtime,
+            &entry.text,
+            Some(prompter),
+            turn::DockEnv::none(),
+        )
+        .await
     };
     model.end_turn();
     match delivery {
@@ -1953,6 +2053,29 @@ fn resolve_context_window(selection: &ProviderSelection) -> usize {
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
     };
     env_context_window().or_else(from_profile).unwrap_or(0)
+}
+
+/// Per-turn step budget (KI-015) from `HEARTFLOW_MAX_ITERATIONS`: an
+/// operator's override for one session. Unset, unparsable or zero means "not
+/// speaking", so `[turn] max_iterations` in config.toml supplies the value.
+fn env_max_iterations() -> Option<usize> {
+    env::var("HEARTFLOW_MAX_ITERATIONS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// Resolve the per-turn step budget: the env var beats `[turn] max_iterations`,
+/// with the same precedence as `HEARTFLOW_AUTO_COMPACT_TOKENS` and for the
+/// same reason (a per-session operator override). `None` leaves the runtime's
+/// own default in place.
+fn resolve_max_iterations(settings: &ProviderSettings) -> Option<usize> {
+    env_max_iterations().or_else(|| {
+        settings
+            .turn
+            .max_iterations
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    })
 }
 
 /// Provider-keyed compaction tuning: how many recent messages stay verbatim
@@ -2500,7 +2623,7 @@ fn build_runtime_with_mcp(
         guard.selection = Some(snapshot_provider);
         Arc::clone(&guard.todo)
     };
-    Ok(ConversationRuntime::new(
+    let runtime = ConversationRuntime::new(
         session,
         client,
         AgentToolExecutor::new(
@@ -2508,12 +2631,21 @@ fn build_runtime_with_mcp(
             questioner,
             std::sync::Arc::clone(&lock_state(state).web_access),
             todo,
+            state.clone(),
         ),
         permission_policy_for_mode(mode, &mcp_read_only),
         system_prompt,
     )
     .with_compaction(compaction)
-    .with_journal(journal))
+    .with_journal(journal);
+    // KI-015: every host gets the same step budget, since every host builds
+    // its runtime here.
+    let runtime =
+        match resolve_max_iterations(&provider::config::load_merged_settings(&cwd, &home_dir())) {
+            Some(max) => runtime.with_max_iterations(max),
+            None => runtime,
+        };
+    Ok(runtime)
 }
 
 /// The `(provider, model)` metadata a snapshot carries (§26 P1): the env
@@ -2547,11 +2679,48 @@ fn protocol_label(protocol: provider::ProviderProtocol) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        compose_prompt, current_date, expand_attachments, mention_paths, resume_cwd_decision,
-        write_agents_skeleton, Action, Cli, ResumeCwdChoice,
+        compose_prompt, current_date, expand_attachments, mention_paths, resolve_max_iterations,
+        resume_cwd_decision, write_agents_skeleton, Action, Cli, ResumeCwdChoice,
     };
     use clap::Parser;
+    use provider::ProviderSettings;
+    use runtime::TurnStop;
     use std::path::PathBuf;
+
+    /// KI-015: `[turn] max_iterations` reaches the runtime, and an untouched
+    /// config leaves the runtime's own default alone.
+    #[test]
+    fn step_budget_comes_from_the_turn_table() {
+        let mut settings = ProviderSettings::default();
+        if std::env::var("HEARTFLOW_MAX_ITERATIONS").is_err() {
+            assert_eq!(
+                resolve_max_iterations(&settings),
+                None,
+                "an untouched config keeps the built-in default"
+            );
+        }
+        settings.turn.max_iterations = Some(128);
+        if std::env::var("HEARTFLOW_MAX_ITERATIONS").is_err() {
+            assert_eq!(resolve_max_iterations(&settings), Some(128));
+        }
+    }
+
+    /// KI-015: the notice says what happened and how to go on.
+    #[test]
+    fn budget_stop_notice_names_the_way_forward() {
+        assert_eq!(crate::turn::budget_stop_notice(TurnStop::Completed), None);
+        let notice = crate::turn::budget_stop_notice(TurnStop::StepBudget { max: 64 })
+            .expect("a step budget stop is announced");
+        assert!(
+            notice.contains("64/64")
+                && notice.contains("continue")
+                && notice.contains("max_iterations"),
+            "{notice}"
+        );
+        let notice = crate::turn::budget_stop_notice(TurnStop::TokenBudget { budget: 5_000 })
+            .expect("a token budget stop is announced");
+        assert!(notice.contains("5000 tokens"), "{notice}");
+    }
 
     #[test]
     fn resume_cwd_decisions_cover_both_hosts() {
@@ -2707,6 +2876,7 @@ mod tests {
                 crate::tool_exec::WebAccess::On as u8,
             )),
             std::sync::Arc::new(tools::TodoLedger::new()),
+            crate::storage::new_session_state(),
         );
         // Pure reads/searches/fetches may overlap.
         for tool in [
@@ -2717,6 +2887,8 @@ mod tests {
             "verify_graphics",
             "web_fetch",
             "web_search",
+            "session_search",
+            "session_read",
         ] {
             assert!(
                 exec.is_concurrent_safe(tool),
@@ -3124,7 +3296,8 @@ mod tests {
                 0,
                 None,
                 StatusConfig::default(),
-                TurnTiming::default()
+                TurnTiming::default(),
+                None
             ),
             "[ctx 11K · in 2800 / out 120 · cache 75% · session 171100]"
         );
@@ -3142,10 +3315,49 @@ mod tests {
                 0,
                 None,
                 StatusConfig::default(),
-                TurnTiming::default()
+                TurnTiming::default(),
+                None
             ),
             "[ctx 0 · in 0 / out 0 · cache 0% · session 0]"
         );
+    }
+
+    /// §24 P2: a ceiling-capped turn renders `out N/ceiling` so the shortfall
+    /// is readable at a glance; `None` keeps the plain `out N`.
+    #[test]
+    fn usage_line_renders_the_output_ceiling_when_the_turn_was_capped() {
+        use super::{usage_line, TurnTiming};
+        use provider::StatusConfig;
+        use runtime::TokenUsage;
+        let current = TokenUsage {
+            input_tokens: 2_800,
+            output_tokens: 4_013,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        };
+        let session = TokenUsage::default();
+        let line = usage_line(
+            &current,
+            &session,
+            0,
+            None,
+            StatusConfig::default(),
+            TurnTiming::default(),
+            Some(4_096),
+        );
+        assert!(line.contains("in 2800 / out 4013/4096"), "{line}");
+        // No ceiling: the out segment keeps the bare count.
+        let plain = usage_line(
+            &current,
+            &session,
+            0,
+            None,
+            StatusConfig::default(),
+            TurnTiming::default(),
+            None,
+        );
+        assert!(plain.contains("in 2800 / out 4013"), "{plain}");
+        assert!(!plain.contains("4013/4096"), "{plain}");
     }
 
     #[test]
@@ -3168,6 +3380,7 @@ mod tests {
             None,
             StatusConfig::default(),
             TurnTiming::default(),
+            None,
         );
         assert!(line.contains("ctx ▯▯▯▯▯▯▯▯▯▯ 8% 11K/128K"), "{line}");
         // Over-occupancy clamps at 100% with a full bar.
@@ -3178,6 +3391,7 @@ mod tests {
             None,
             StatusConfig::default(),
             TurnTiming::default(),
+            None,
         );
         assert!(line.contains("ctx ▮▮▮▮▮▮▮▮▮▮ 100%"), "{line}");
     }
@@ -3202,6 +3416,7 @@ mod tests {
             Some((0.28, 1.10)),
             StatusConfig::default(),
             TurnTiming::default(),
+            None,
         );
         assert!(line.contains("$0.83 req / $0 session"), "{line}");
         // Sub-cent costs keep four decimals; unpriced models omit the segment.
@@ -3218,6 +3433,7 @@ mod tests {
             Some((0.28, 1.10)),
             StatusConfig::default(),
             TurnTiming::default(),
+            None,
         );
         assert!(line.contains("$0.0004 req / $0.0004 session"), "{line}");
         assert!(!usage_line(
@@ -3226,7 +3442,8 @@ mod tests {
             0,
             None,
             StatusConfig::default(),
-            TurnTiming::default()
+            TurnTiming::default(),
+            None
         )
         .contains('$'));
     }
@@ -3264,6 +3481,7 @@ mod tests {
             None,
             toggles(false, true, true, true),
             TurnTiming::default(),
+            None,
         );
         assert!(line.contains("ctx 11K/128K"), "{line}");
         // Bar off removes only the glyphs; cache toggle is independent, so the
@@ -3278,6 +3496,7 @@ mod tests {
             None,
             toggles(true, false, true, true),
             TurnTiming::default(),
+            None,
         );
         assert!(!line.contains("cache"), "{line}");
         assert!(line.contains("session 171100"), "{line}");
@@ -3290,6 +3509,7 @@ mod tests {
             None,
             toggles(true, true, true, false),
             TurnTiming::default(),
+            None,
         );
         assert!(!line.contains("session"), "{line}");
         assert!(line.contains("cache 75%"), "{line}");
@@ -3302,6 +3522,7 @@ mod tests {
             Some((0.28, 1.10)),
             toggles(true, true, false, true),
             TurnTiming::default(),
+            None,
         );
         assert!(!line.contains('$'), "{line}");
 
@@ -3313,6 +3534,7 @@ mod tests {
             Some((0.28, 1.10)),
             toggles(false, false, false, false),
             TurnTiming::default(),
+            None,
         );
         assert_eq!(line, "");
     }

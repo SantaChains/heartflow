@@ -44,6 +44,13 @@ pub struct Settings {
     /// shimmer, float effects) so the UI is static except for content
     /// updates. An accessibility / low-distraction knob.
     pub reduced_motion: bool,
+    /// Turn the turn dock off (§35): turns render through the plain
+    /// scrolling path again, terminal fully owned by the output.
+    pub dock_enabled: bool,
+    /// Hide the dock's hint row (the binding cheat-sheet line).
+    pub dock_hints: bool,
+    /// Hide the dock's status row (spinner phase, queue/todo/jobs/ctx).
+    pub dock_status: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +61,9 @@ impl Default for Settings {
             fold_thinking: true,
             frame_budget_ms: 80,
             reduced_motion: false,
+            dock_enabled: true,
+            dock_hints: true,
+            dock_status: true,
         }
     }
 }
@@ -77,8 +87,15 @@ impl Settings {
     #[must_use]
     pub fn to_toml_string(self) -> String {
         format!(
-            "[settings]\nscroll_step = {}\ntool_inline_lines = {}\nfold_thinking = {}\nframe_budget_ms = {}\nreduced_motion = {}\n",
-            self.scroll_step, self.tool_inline_lines, self.fold_thinking, self.frame_budget_ms, self.reduced_motion
+            "[settings]\nscroll_step = {}\ntool_inline_lines = {}\nfold_thinking = {}\nframe_budget_ms = {}\nreduced_motion = {}\ndock_enabled = {}\ndock_hints = {}\ndock_status = {}\n",
+            self.scroll_step,
+            self.tool_inline_lines,
+            self.fold_thinking,
+            self.frame_budget_ms,
+            self.reduced_motion,
+            self.dock_enabled,
+            self.dock_hints,
+            self.dock_status
         )
     }
 }
@@ -93,6 +110,9 @@ struct SettingsOverrides {
     fold_thinking: Option<bool>,
     frame_budget_ms: Option<u64>,
     reduced_motion: Option<bool>,
+    dock_enabled: Option<bool>,
+    dock_hints: Option<bool>,
+    dock_status: Option<bool>,
 }
 
 impl SettingsOverrides {
@@ -108,6 +128,9 @@ impl SettingsOverrides {
                     | "fold_thinking"
                     | "frame_budget_ms"
                     | "reduced_motion"
+                    | "dock_enabled"
+                    | "dock_hints"
+                    | "dock_status"
             ) {
                 tracing::debug!(file = %source, field = %key, "unknown setting; ignored");
             }
@@ -118,6 +141,9 @@ impl SettingsOverrides {
             fold_thinking: opt_bool(settings, "fold_thinking", source),
             frame_budget_ms: opt_u64(settings, "frame_budget_ms", source),
             reduced_motion: opt_bool(settings, "reduced_motion", source),
+            dock_enabled: opt_bool(settings, "dock_enabled", source),
+            dock_hints: opt_bool(settings, "dock_hints", source),
+            dock_status: opt_bool(settings, "dock_status", source),
         }
     }
 
@@ -137,6 +163,15 @@ impl SettingsOverrides {
         }
         if let Some(value) = self.reduced_motion {
             settings.reduced_motion = value;
+        }
+        if let Some(value) = self.dock_enabled {
+            settings.dock_enabled = value;
+        }
+        if let Some(value) = self.dock_hints {
+            settings.dock_hints = value;
+        }
+        if let Some(value) = self.dock_status {
+            settings.dock_status = value;
         }
     }
 }
@@ -342,6 +377,9 @@ mod tests {
             fold_thinking: false,
             frame_budget_ms: 120,
             reduced_motion: true,
+            dock_enabled: false,
+            dock_hints: false,
+            dock_status: true,
         };
         let exported = settings.to_toml_string();
         let table = toml::from_str::<toml::Table>(&exported).expect("export emits valid TOML");

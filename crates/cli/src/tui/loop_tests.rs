@@ -1002,7 +1002,10 @@ async fn schedule_tick_fires_due_schedules_into_the_transcript() {
         runtime::CatchUp::Latest,
         false,
     );
-    assert!(added.is_ok(), "fixture schedule must add cleanly: {added:?}");
+    assert!(
+        added.is_ok(),
+        "fixture schedule must add cleanly: {added:?}"
+    );
 
     let spawned: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let spawn_log = Arc::clone(&spawned);
@@ -1025,11 +1028,16 @@ async fn schedule_tick_fires_due_schedules_into_the_transcript() {
         controls
             .wait_for(|frame| frame.transcript_tail.contains("schedule `tui-tick`"))
             .await;
-        let spawns =
-            spawn_check.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let spawns = spawn_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         assert_eq!(
             spawns,
-            vec![(String::from("tui-tick"), String::from("check the renderer next"))],
+            vec![(
+                String::from("tui-tick"),
+                String::from("check the renderer next")
+            )],
             "the tick must hand the due schedule to the injected spawner"
         );
         // Idle: one interrupt quits.
