@@ -17,6 +17,9 @@ pub(crate) const MAX_RESPONSE_BYTES: u64 = 1_048_576; // 1 MiB
 /// Characters of extracted text handed back to the model.
 const MAX_TEXT_CHARS: usize = 20_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Redirect hops `web_fetch` follows by hand (KI-012), matching the old
+/// auto-follow's `Policy::limited(5)`.
+const MAX_REDIRECT_HOPS: usize = 5;
 /// Wall-clock ceiling for one search engine request. Shorter than a page
 /// fetch's: engines answer in about a second, and a hung one must not hold
 /// back the fused result.
@@ -56,12 +59,29 @@ fn client_builder() -> reqwest::blocking::ClientBuilder {
     )
 }
 
-/// Build a blocking client for `web_fetch`.
+/// Build a blocking client for `web_fetch`. Redirects are NOT auto-followed:
+/// `web_fetch` walks hops by hand so each one can be pre-checked (KI-012) —
+/// the reqwest redirect callback runs on the runtime thread and cannot do the
+/// blocking robots fetch a hop needs.
 fn blocking_client() -> Result<reqwest::blocking::Client, WebError> {
     client_builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|error| WebError::Http(error.to_string()))
+}
+
+/// The site-policy refusal for `url` (KI-009): `zhihu.com is on the
+/// blocked-site list (anti-bot wall); web_fetch cannot read it - look for the
+/// same content on another site or pass the link to the user`.
+fn policy_rejection(url: &reqwest::Url) -> Option<WebError> {
+    let host = url.host_str()?;
+    let (entry, reason) = crate::site_policy::blocked(host)?;
+    Some(WebError::BlockedHost(format!(
+        "{entry} is on the blocked-site list ({}); web_fetch cannot read it - look for the same \
+         content on another site or pass the link to the user",
+        reason.label()
+    )))
 }
 
 /// Build a blocking client for the search engines: the same proxy decision as
@@ -115,9 +135,7 @@ struct HostState {
 static HOST_STATE: OnceLock<Mutex<HashMap<String, HostState>>> = OnceLock::new();
 static ROBOTS_CACHE: OnceLock<Mutex<HashMap<String, RobotsRules>>> = OnceLock::new();
 
-fn shared_map<T>(
-    cell: &OnceLock<Mutex<HashMap<String, T>>>,
-) -> MutexGuard<'_, HashMap<String, T>> {
+fn shared_map<T>(cell: &OnceLock<Mutex<HashMap<String, T>>>) -> MutexGuard<'_, HashMap<String, T>> {
     cell.get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -128,7 +146,9 @@ fn shared_map<T>(
 /// then record now. First contact never waits.
 fn wait_turn_for_host(host: &str, crawl_delay: Option<Duration>) {
     let mut map = shared_map(&HOST_STATE);
-    let interval = crawl_delay.unwrap_or(MIN_HOST_INTERVAL).max(MIN_HOST_INTERVAL);
+    let interval = crawl_delay
+        .unwrap_or(MIN_HOST_INTERVAL)
+        .max(MIN_HOST_INTERVAL);
     let state = map.entry(host.to_string()).or_insert_with(|| HostState {
         last_request: Instant::now() - interval,
         min_interval: interval,
@@ -204,7 +224,8 @@ fn parse_robots(text: &str) -> RobotsRules {
                 saw_rule = true;
                 if let Ok(secs) = value.parse::<u64>() {
                     let delay = Duration::from_secs(secs).min(CRAWL_DELAY_CAP);
-                    current.rules.crawl_delay = Some(current.rules.crawl_delay.unwrap_or_default().max(delay));
+                    current.rules.crawl_delay =
+                        Some(current.rules.crawl_delay.unwrap_or_default().max(delay));
                 }
             }
             _ => {}
@@ -439,17 +460,35 @@ fn finalize_report(
     cached: bool,
     retries: u8,
     query: Option<&str>,
+    offset: usize,
 ) -> WebFetchReport {
     let mut text = entry.text;
     let mut truncated = entry.over_cap;
+    let mut next_offset = None;
     if text.chars().count() > MAX_TEXT_CHARS {
-        let (selected, omitted) = select_blocks_by_budget(&text, MAX_TEXT_CHARS, query);
+        let picked = select_blocks_by_budget(&text, MAX_TEXT_CHARS, query, offset);
         truncated = true;
-        text = if omitted > 0 {
-            format!("{selected}\n\n[… {omitted} blocks omitted; pass a query to bias which blocks survive …]")
-        } else {
-            selected
-        };
+        let mut assembled = picked.text;
+        next_offset = picked.next_offset;
+        if let Some(next) = next_offset {
+            assembled.push_str(&format!(
+                "\n\n[… {} of {} blocks omitted; fetch again with offset={next} for the next part …]",
+                picked.omitted, picked.total
+            ));
+        }
+        if picked.query_hit == Some(false) {
+            assembled.push_str(
+                "\n\n[… no block matched the query terms; different words may match, or page with offset …]",
+            );
+        }
+        text = assembled;
+    }
+    // KI-016: a repeat fetch must announce itself in the text the model reads,
+    // not only in a report field it may never look at.
+    if cached {
+        let age = unix_now().saturating_sub(entry.fetched_at);
+        text =
+            format!("[cached copy, fetched {age}s ago; pass refresh=true to re-fetch]\n\n{text}");
     }
     WebFetchReport {
         url: entry.url,
@@ -461,6 +500,10 @@ fn finalize_report(
         cookie_jar_warning: None,
         cached,
         retries,
+        next_offset,
+        // Cached entries were only ever stored for readable pages (KI-010),
+        // so the cache-hit path has nothing to report here.
+        unreadable: None,
     }
 }
 
@@ -477,6 +520,10 @@ pub struct WebFetchInput {
     /// §28 P1: bypass the local TTL cache and hit the wire even if a fresh
     /// cached copy exists.
     pub refresh: Option<bool>,
+    /// KI-016: continue a truncated fetch past its omitted blocks. Page one
+    /// biases by `query`; pages after it are contiguous windows of blocks.
+    /// The report's `nextOffset` names the value to pass.
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -495,6 +542,16 @@ pub struct WebFetchReport {
     /// `HEARTFLOW_COOKIE_JAR`.
     #[serde(rename = "cookieJarWarning", skip_serializing_if = "Option::is_none")]
     pub cookie_jar_warning: Option<String>,
+    /// KI-016: pass this as `offset` on the next fetch to continue past the
+    /// omitted blocks. Absent when the whole page was returned or the offset
+    /// was past the end.
+    #[serde(rename = "nextOffset", skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// KI-010: why this 2xx page still has no usable text — bot challenge,
+    /// login wall, JS-rendered empty shell, binary body. Absent when the page
+    /// read fine. Such a body is never cached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
     /// §28 P1: true when served from the local TTL cache instead of the wire.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cached: bool,
@@ -522,18 +579,26 @@ pub enum WebError {
 }
 
 /// Fetch `url` over HTTP(S) and return extracted text. Guards against SSRF by
-/// allowing only http/https, rejecting loopback/private/link-local/metadata
-/// addresses (by literal IP, DNS resolution, and final-redirect re-check), and
-/// capping body size and wall-clock time.
+/// allowing only http/https and rejecting loopback/private/link-local/metadata
+/// addresses (by literal IP and DNS resolution) — and because redirects are
+/// followed by hand (KI-012), every hop passes the site policy, the SSRF
+/// guard, and robots.txt before its request is sent, so no protected host
+/// ever receives a GET. Body size and wall-clock time are capped.
 ///
 /// # Errors
-/// Fails when the URL does not parse, the SSRF guard rejects the host
-/// (non-http(s) scheme, loopback/private/link-local/metadata address --
-/// re-checked after every redirect), or the client cannot be built, the
-/// request cannot be sent, or the body cannot be read.
+/// Fails when the URL does not parse, the site policy or the SSRF guard
+/// rejects a host on the way (including redirect hops), robots.txt disallows
+/// a hop's path, or the client cannot be built, the request cannot be sent,
+/// or the body cannot be read.
 pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
     let url =
         reqwest::Url::parse(&input.url).map_err(|error| WebError::InvalidUrl(error.to_string()))?;
+    // KI-009 site policy: refuse before the SSRF guard and the cache lookup.
+    // Before the cache, because a list entry added later must also kill the
+    // cached copy; before any request, because a blocked page must cost zero.
+    if let Some(error) = policy_rejection(&url) {
+        return Err(error);
+    }
     ensure_public(&url)?;
 
     let client = blocking_client()?;
@@ -546,9 +611,6 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
         .as_ref()
         .map(|path| load_cookie_jar(path))
         .unwrap_or_default();
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let is_secure = url.scheme() == "https";
-    let request_path = url.path();
     let now_secs = unix_now();
     let wants_raw = input.raw.unwrap_or(false);
     let refresh = input.refresh.unwrap_or(false);
@@ -558,78 +620,121 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
     // wire; the query-biased selection still reruns on the cached text.
     if !refresh {
         if let Some(dir) = cache_dir.as_deref() {
-            if let Some(entry) =
-                load_cached_fetch(dir, &cache_key(&input.url, wants_raw))
-            {
+            if let Some(entry) = load_cached_fetch(dir, &cache_key(&input.url, wants_raw)) {
                 let ttl = cache_ttl_secs(&url, &entry.content_type);
                 if now_secs - entry.fetched_at <= ttl {
-                    return Ok(finalize_report(entry, true, 0, input.query.as_deref()));
+                    return Ok(finalize_report(
+                        entry,
+                        true,
+                        0,
+                        input.query.as_deref(),
+                        input.offset.unwrap_or(0),
+                    ));
                 }
             }
         }
     }
 
-    // §28 P1: robots.txt compliance, then per-host pacing. Fail-open robots
-    // (missing/erroring file = allow) is the universal convention; a
-    // disallowed path is refused, not silently emptied.
-    let robots = robots_rules_for(&url);
-    if !robots_path_allowed(&robots, url.path()) {
-        return Err(WebError::BlockedHost(format!(
-            "robots.txt disallows {} on {host}",
-            url.path()
-        )));
-    }
-    wait_turn_for_host(&host, robots.crawl_delay);
-
-    // §28 P1: send with automatic backoff. Retryable statuses (429/502/503/504)
-    // get `FETCH_MAX_RETRIES` extra sends honoring `Retry-After` or the
-    // exponential curve; anything else surfaces as-is.
-    let mut response = None;
+    // KI-012: the client does not auto-follow, so this loop owns every hop.
+    // Each iteration re-derives the guards from `current`: a redirect onto an
+    // internal host, a blocked site, or a disallowed path is refused before
+    // that hop's request — the old auto-follow sent the GET first and only
+    // checked the endpoint afterwards.
+    let mut current = url.clone();
+    let mut hops = 0usize;
     let mut retries: u8 = 0;
-    for attempt in 0..=FETCH_MAX_RETRIES {
-        let mut request = client.get(url.clone());
-        if let Some(header) = build_cookie_header(&jar, &host, request_path, is_secure, now_secs) {
-            request = request.header(reqwest::header::COOKIE, header);
+    let mut set_cookies: Vec<String> = Vec::new();
+    let response = loop {
+        if let Some(error) = policy_rejection(&current) {
+            return Err(error);
         }
-        let sent = request
-            .send()
-            .map_err(|error| WebError::Http(error.to_string()))?;
-        let status = sent.status().as_u16();
-        let retry_after = sent
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        match retry_plan(status, attempt, retry_after) {
-            Some(delay) => {
-                retries += 1;
-                drop(sent);
-                std::thread::sleep(delay);
-            }
-            None => {
-                response = Some(sent);
-                break;
-            }
+        ensure_public(&current)?;
+        // §28 P1: robots.txt compliance, then per-host pacing. Fail-open
+        // robots (missing/erroring file = allow) is the universal convention;
+        // a disallowed path is refused, not silently emptied.
+        let robots = robots_rules_for(&current);
+        if !robots_path_allowed(&robots, current.path()) {
+            return Err(WebError::BlockedHost(format!(
+                "robots.txt disallows {} on {}",
+                current.path(),
+                current.host_str().unwrap_or_default()
+            )));
         }
-    }
-    let Some(response) = response else {
-        return Err(WebError::Http(
-            "retry budget exhausted without a final response".to_string(),
-        ));
-    };
+        let host = current.host_str().unwrap_or_default().to_ascii_lowercase();
+        wait_turn_for_host(&host, robots.crawl_delay);
 
-    // A redirect can move an allowed host onto an internal one; re-check final URL.
-    let final_url = response.url().clone();
-    if final_url != url {
-        ensure_public(&final_url)?;
-    }
-    let set_cookies: Vec<String> = response
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .map(str::to_string)
-        .collect();
+        // §28 P1: send with automatic backoff. Retryable statuses
+        // (429/502/503/504) get `FETCH_MAX_RETRIES` extra sends honoring
+        // `Retry-After` or the exponential curve; anything else surfaces
+        // as-is.
+        let now = unix_now();
+        let is_secure = current.scheme() == "https";
+        let mut answered = None;
+        for attempt in 0..=FETCH_MAX_RETRIES {
+            let mut request = client.get(current.clone());
+            if let Some(header) = build_cookie_header(&jar, &host, current.path(), is_secure, now) {
+                request = request.header(reqwest::header::COOKIE, header);
+            }
+            let sent = request
+                .send()
+                .map_err(|error| WebError::Http(error.to_string()))?;
+            let status = sent.status().as_u16();
+            let retry_after = sent
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok());
+            match retry_plan(status, attempt, retry_after) {
+                Some(delay) => {
+                    retries += 1;
+                    drop(sent);
+                    std::thread::sleep(delay);
+                }
+                None => {
+                    answered = Some(sent);
+                    break;
+                }
+            }
+        }
+        let Some(response) = answered else {
+            return Err(WebError::Http(
+                "retry budget exhausted without a final response".to_string(),
+            ));
+        };
+        set_cookies.extend(
+            response
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .map(str::to_string),
+        );
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            drop(response);
+            let Some(location) = location else {
+                return Err(WebError::Http(format!(
+                    "redirect status without a Location header after {hops} hop(s)"
+                )));
+            };
+            hops += 1;
+            if hops > MAX_REDIRECT_HOPS {
+                return Err(WebError::Http(format!(
+                    "more than {MAX_REDIRECT_HOPS} redirects"
+                )));
+            }
+            current = current.join(&location).map_err(|error| {
+                WebError::Http(format!("bad redirect location {location:?}: {error}"))
+            })?;
+            continue;
+        }
+        break response;
+    };
+    let final_url = current;
     let status = response.status().as_u16();
     let ok_status = response.status().is_success();
     let content_type = response
@@ -648,7 +753,7 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
     if over_cap {
         buf.truncate(usize::try_from(MAX_RESPONSE_BYTES).unwrap_or(usize::MAX));
     }
-    let body = String::from_utf8_lossy(&buf).into_owned();
+    let body = decode_body(&buf, &content_type);
 
     let is_html = !wants_raw
         && (content_type.contains("html")
@@ -656,11 +761,14 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
             || body.trim_start().starts_with("<html"));
     let title = is_html.then(|| extract_title(&body)).flatten();
     // Cache stores the pre-selection text: selection is per-request (§34 P0).
-    let text = if is_html {
-        html_to_markdown(&body)
+    // `body` stays alive beside the text for the KI-010 sanity check, which
+    // reads the raw markup (challenge markers live in attributes, not text).
+    let (text, raw) = if is_html {
+        (html_to_markdown(&body), body)
     } else {
-        body
+        (body.clone(), body)
     };
+    let unreadable = body_sanity(&content_type, &raw, &text, is_html);
 
     let entry = CachedFetch {
         url: final_url.to_string(),
@@ -672,14 +780,23 @@ pub fn web_fetch(input: &WebFetchInput) -> Result<WebFetchReport, WebError> {
         over_cap,
         text: text.clone(),
     };
-    // §28 P1: only successful, within-cap, non-empty extracts are cached.
-    if ok_status && !over_cap {
+    // §28 P1: only successful, within-cap extracts are cached. KI-010 adds
+    // readable: a cached challenge page would poison every retry for the
+    // whole TTL.
+    if ok_status && !over_cap && unreadable.is_none() {
         if let Some(dir) = cache_dir.as_deref() {
             store_cached_fetch(dir, &cache_key(&input.url, wants_raw), &entry);
         }
     }
 
-    let mut report = finalize_report(entry, false, retries, input.query.as_deref());
+    let mut report = finalize_report(
+        entry,
+        false,
+        retries,
+        input.query.as_deref(),
+        input.offset.unwrap_or(0),
+    );
+    report.unreadable = unreadable;
 
     let mut cookie_jar_warning = None;
     if let (Some(path), Some(final_host)) = (jar_path.as_deref(), final_url.host_str()) {
@@ -1006,24 +1123,23 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
 }
 
 /// Extract the first `<title>` text from an HTML document.
-/// §34 P0 block selection: split text into blank-line blocks, keep the first
-/// and last always (document opening + conclusions), fill the rest of the
-/// char budget with blocks ranked by term overlap with `query` (when given)
-/// or by even stride sampling (when not), preserving document order in the
-/// assembled output. Returns `(selected_text, omitted_block_count)`.
+/// §34 P0 block selection with KI-016 granularity. Selection units are
+/// blank-line blocks; an oversized block is first split at its heading lines
+/// (`#`–`######`), then at line boundaries, then hard-split — so no unit
+/// exceeds [`UNIT_MAX_CHARS`] and one huge block can no longer eat the whole
+/// budget (the KI-016 repro: neovim.io's first+last blocks alone passed the
+/// 20K cap and nothing middle survived any query). The first unit always
+/// survives; the last only while it is small (a giant tail is footer more
+/// often than conclusion). `offset > 0` pages: the window is then the
+/// contiguous units from that index, ends no longer forced.
 fn select_blocks_by_budget(
     text: &str,
     max_chars: usize,
     query: Option<&str>,
-) -> (String, usize) {
-    let blocks: Vec<&str> = text.split("\n\n").filter(|b| !b.trim().is_empty()).collect();
-    if blocks.len() <= 2 {
-        return (text.to_string(), 0);
-    }
-    let total_chars: usize = blocks.iter().map(|b| b.chars().count() + 2).sum();
-    if total_chars <= max_chars {
-        return (text.to_string(), 0);
-    }
+    offset: usize,
+) -> Selection {
+    let units = split_units(text);
+    let total = units.len();
 
     // Score: term overlap with the query when present, else 1.0 (ties broken
     // by stride sampling below). Terms are split on non-alphanumeric runs.
@@ -1036,13 +1152,13 @@ fn select_blocks_by_budget(
                 .collect()
         })
         .unwrap_or_default();
-    let scores: Vec<f64> = blocks
+    let scores: Vec<f64> = units
         .iter()
-        .map(|block| {
+        .map(|unit| {
             if query_terms.is_empty() {
                 return 1.0;
             }
-            let lower = block.to_lowercase();
+            let lower = unit.to_lowercase();
             let hits = query_terms
                 .iter()
                 .filter(|term| lower.contains(term.as_str()))
@@ -1050,30 +1166,106 @@ fn select_blocks_by_budget(
             f64::from(u32::try_from(hits).unwrap_or(0)) / query_terms.len() as f64
         })
         .collect();
+    // KI-016: a query that matches nothing must say so, or the model reads a
+    // query-biased cut as if the words had steered it.
+    let query_hit = (!query_terms.is_empty()).then(|| scores.iter().any(|&score| score > 0.0));
 
-    // Keep order; selection = ends always + a ranked middle.
-    let mut chosen = vec![false; blocks.len()];
+    if total == 0 {
+        return Selection {
+            text: String::new(),
+            omitted: 0,
+            total,
+            next_offset: None,
+            query_hit,
+        };
+    }
+    if offset >= total {
+        return Selection {
+            text: format!(
+                "(offset {offset} is past the end; this page has {total} blocks - fetch a smaller offset)"
+            ),
+            omitted: 0,
+            total,
+            next_offset: None,
+            query_hit,
+        };
+    }
+
+    // Everything fits: pass the text through unchanged, like the old
+    // short-page fast path.
+    let total_chars: usize = units.iter().map(|unit| unit.chars().count() + 2).sum();
+    if offset == 0 && total_chars <= max_chars {
+        return Selection {
+            text: text.to_string(),
+            omitted: 0,
+            total,
+            next_offset: None,
+            query_hit,
+        };
+    }
+
+    // Pagination window: contiguous units from `offset` while the budget
+    // lasts. Units are capped, so at least one always fits the fresh budget.
+    if offset > 0 {
+        let mut budget = max_chars;
+        let mut end = offset;
+        while end < total {
+            let cost = units[end].chars().count() + 2;
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            end += 1;
+        }
+        let mut out = units[offset..end].join("\n\n");
+        let next_offset = (end < total).then_some(end);
+        if let Some(next) = next_offset {
+            out.push_str(&format!(
+                "\n\n[… blocks {next} to {} follow; fetch again with offset={next} …]",
+                total - 1
+            ));
+        }
+        return Selection {
+            text: out,
+            omitted: total - end,
+            total,
+            next_offset,
+            query_hit,
+        };
+    }
+
+    // Page one: ends always (last only while small) + a ranked middle.
+    let last = total - 1;
+    let keep_last = last > 0 && units[last].chars().count() <= LAST_UNIT_KEEP_CHARS;
+    let mut chosen = vec![false; total];
     chosen[0] = true;
-    let last = blocks.len() - 1;
-    chosen[last] = true;
+    if keep_last {
+        chosen[last] = true;
+    }
     let mut budget = max_chars
-        .saturating_sub(blocks[0].chars().count() + blocks[last].chars().count() + 4);
-    let middle: Vec<usize> = (1..last).collect();
+        .saturating_sub(units[0].chars().count() + 2)
+        .saturating_sub(if keep_last {
+            units[last].chars().count() + 2
+        } else {
+            0
+        });
+    let middle: Vec<usize> = if keep_last {
+        (1..last).collect()
+    } else {
+        (1..=last).collect()
+    };
     if query_terms.is_empty() {
         // No query: even-stride sampling across the middle — keeps spread
         // instead of greedy-filling from one region. Stride is derived from
-        // the middle's average block size vs the remaining budget.
-        let middle_chars: usize = middle
-            .iter()
-            .map(|&i| blocks[i].chars().count() + 2)
-            .sum();
+        // the middle's average unit size vs the remaining budget.
+        let middle_chars: usize = middle.iter().map(|&i| units[i].chars().count() + 2).sum();
         let stride = if middle_chars > budget && budget > 0 {
             (middle_chars / budget).max(1)
         } else {
             1
         };
         for &index in middle.iter().step_by(stride) {
-            let cost = blocks[index].chars().count() + 2;
+            let cost = units[index].chars().count() + 2;
             if cost > budget {
                 continue;
             }
@@ -1090,7 +1282,7 @@ fn select_blocks_by_budget(
                 .then(a.cmp(&b))
         });
         for &index in &candidates {
-            let cost = blocks[index].chars().count() + 2;
+            let cost = units[index].chars().count() + 2;
             if cost > budget {
                 break;
             }
@@ -1098,22 +1290,288 @@ fn select_blocks_by_budget(
             budget -= cost;
         }
     }
-    let omitted = chosen.iter().filter(|c| !**c).count();
+    let omitted = chosen.iter().filter(|keep| !**keep).count();
     let mut out = String::new();
     let mut gap = false;
     for (index, keep) in chosen.iter().enumerate() {
         if *keep {
             if gap {
-                out.push_str("[… omitted …]\n\n");
+                out.push_str(GAP_MARKER);
                 gap = false;
             }
-            out.push_str(blocks[index]);
+            out.push_str(units[index]);
             out.push_str("\n\n");
         } else {
             gap = true;
         }
     }
-    (out.trim_end().to_string(), omitted)
+    let text = out.trim_end().to_string();
+    // Paging resumes at the first skipped unit; a contiguous window from there
+    // may re-show already-seen units later in the document (a kept tail), which
+    // is the acceptable direction of overlap — nothing is skipped twice.
+    let next_offset = chosen
+        .iter()
+        .position(|keep| !*keep)
+        .filter(|_| omitted > 0);
+    Selection {
+        text,
+        omitted,
+        total,
+        next_offset,
+        query_hit,
+    }
+}
+
+/// Longest unit the selector treats as atomic.
+const UNIT_MAX_CHARS: usize = 1200;
+/// The last unit is kept unconditionally only up to this size.
+const LAST_UNIT_KEEP_CHARS: usize = 400;
+/// Gap marker inserted where units were skipped.
+const GAP_MARKER: &str = "[… omitted …]\n\n";
+
+/// What a selection produced: the assembled text plus what the caller needs to
+/// page on and to know whether the query steered anything.
+#[derive(Debug)]
+struct Selection {
+    text: String,
+    omitted: usize,
+    total: usize,
+    /// Offset that continues past the omitted region, when one exists.
+    next_offset: Option<usize>,
+    /// Whether any unit in the whole page matched at least one query term;
+    /// `None` when no query was given.
+    query_hit: Option<bool>,
+}
+
+/// Split extracted text into selection units: blank-line blocks, oversized
+/// blocks split at heading lines, then at line boundaries, then hard-split at
+/// [`UNIT_MAX_CHARS`] for a line with no boundaries at all. Every unit is a
+/// slice of the original, so assembly stays copy-free.
+fn split_units(text: &str) -> Vec<&str> {
+    let mut units = Vec::new();
+    for block in text.split("\n\n").filter(|block| !block.trim().is_empty()) {
+        if block.chars().count() <= UNIT_MAX_CHARS {
+            units.push(block);
+            continue;
+        }
+        // Oversized block: cut at heading lines first (a heading leads its
+        // section), then cap each piece at line boundaries.
+        let mut cuts: Vec<usize> = Vec::new();
+        let mut offset = 0usize;
+        for line in block.split_inclusive('\n') {
+            if offset > 0 && is_heading_line(line) {
+                cuts.push(offset);
+            }
+            offset += line.len();
+        }
+        if cuts.is_empty() {
+            push_line_capped(&mut units, block);
+        } else {
+            let mut begin = 0usize;
+            for cut in cuts {
+                push_line_capped(&mut units, &block[begin..cut]);
+                begin = cut;
+            }
+            push_line_capped(&mut units, &block[begin..]);
+        }
+    }
+    units
+}
+
+/// `#` through `######` followed by a space, at the start of a line.
+fn is_heading_line(line: &str) -> bool {
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    (1..=6).contains(&hashes) && line[hashes..].starts_with(' ')
+}
+
+/// Push `segment` as units of at most [`UNIT_MAX_CHARS`] chars, cutting at
+/// line boundaries; a line longer than the cap is hard-split by chars.
+fn push_line_capped<'a>(units: &mut Vec<&'a str>, segment: &'a str) {
+    let mut unit_start = 0usize;
+    let mut unit_chars = 0usize;
+    let mut offset = 0usize;
+    for line in segment.split_inclusive('\n') {
+        let line_end = offset + line.len();
+        let line_chars = line.chars().count();
+        if line_chars > UNIT_MAX_CHARS {
+            if unit_chars > 0 {
+                units.push(&segment[unit_start..offset]);
+            }
+            push_char_capped(units, line);
+            unit_start = line_end;
+            unit_chars = 0;
+        } else if unit_chars > 0 && unit_chars + line_chars > UNIT_MAX_CHARS {
+            units.push(&segment[unit_start..offset]);
+            unit_start = offset;
+            unit_chars = line_chars;
+        } else {
+            unit_chars += line_chars;
+        }
+        offset = line_end;
+    }
+    if offset > unit_start {
+        units.push(&segment[unit_start..offset]);
+    }
+}
+
+/// Split `text` into pieces of at most [`UNIT_MAX_CHARS`] chars at char
+/// boundaries. Always pushes at least one piece.
+fn push_char_capped<'a>(units: &mut Vec<&'a str>, text: &'a str) {
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (byte_index, _) in text.char_indices() {
+        if count == UNIT_MAX_CHARS {
+            units.push(&text[start..byte_index]);
+            start = byte_index;
+            count = 0;
+        }
+        count += 1;
+    }
+    units.push(&text[start..]);
+}
+
+/// Decode a response body to text (KI-013), in order of authority:
+/// Content-Type's `charset` parameter, a byte-order mark, `<meta charset>` in
+/// the first 1024 bytes, strict UTF-8, and finally chardetng's statistical
+/// guess decoded through encoding_rs. The lossy-UTF-8 fallback this replaces
+/// mojibake'd every GBK page on the way through.
+fn decode_body(bytes: &[u8], content_type: &str) -> String {
+    for part in content_type.split(';') {
+        if let Some(label) = part.trim().strip_prefix("charset=") {
+            let label = label.trim_matches(|c| c == '"' || c == '\'');
+            if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+                return encoding.decode(bytes).0.into_owned();
+            }
+        }
+    }
+    if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode(&bytes[bom_len..]).0.into_owned();
+    }
+    if let Some(encoding) = meta_charset(bytes) {
+        return encoding.decode(bytes).0.into_owned();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    // 1.0 renames the boolean flags into enums; `Deny` mirrors the old
+    // `allow_utf8: false` (the bytes are known non-UTF-8 here, so forcing a
+    // legacy candidate avoids re-emitting the same bytes lossily). Same idiom
+    // as runtime's `read_text`.
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+    detector.feed(bytes, true);
+    detector
+        .guess(None, chardetng::Utf8Detection::Deny)
+        .decode(bytes)
+        .0
+        .into_owned()
+}
+
+/// The `<meta charset>` / `<meta http-equiv content>` label in the first 1024
+/// bytes, as an encoding. The head is matched ASCII-lowercased and lossy —
+/// charset labels are ASCII, and the surrounding markup may be any encoding.
+fn meta_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(pos) = head[from..].find("charset=") {
+        let rest = &head[from + pos + "charset=".len()..];
+        let label: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            return Some(encoding);
+        }
+        from += pos + "charset=".len();
+    }
+    None
+}
+
+/// Short-body markers for the KI-010 challenge and login classes, from the
+/// pages actually observed (§38 定案四). Only checked under 600 visible chars,
+/// so a long page mentioning 登录 or a captcha is never misjudged.
+const CHALLENGE_MARKERS: [&str; 15] = [
+    "checking your browser",
+    "just a moment",
+    "verify you are human",
+    "enable javascript and cookies",
+    "ddos protection",
+    "challenge-platform",
+    "__ac_nonce",
+    "__ac_signature",
+    "人机验证",
+    "安全验证",
+    "滑块验证",
+    "正在验证您的浏览器",
+    "浏览器安全检查",
+    "访问过于频繁",
+    "请完成验证",
+];
+const LOGIN_MARKERS: [&str; 1] = ["登录后查看"];
+
+/// KI-010 body sanity: name why a 2xx body still is not readable text, `None`
+/// when it looks fine. Pure, no I/O. The caller refuses to cache a named
+/// body, so a challenge page can never poison the TTL cache.
+fn body_sanity(content_type: &str, raw: &str, extracted: &str, is_html: bool) -> Option<String> {
+    let lower_type = content_type.to_ascii_lowercase();
+    let binary = lower_type.starts_with("image/")
+        || lower_type.starts_with("audio/")
+        || lower_type.starts_with("video/")
+        || lower_type.starts_with("font/")
+        || lower_type.contains("octet-stream")
+        || lower_type.contains("application/pdf")
+        || lower_type.contains("application/zip");
+    if binary {
+        let note = if lower_type.contains("pdf") {
+            "; pdf is not supported - look for an HTML version"
+        } else {
+            ""
+        };
+        return Some(format!(
+            "binary body ({content_type}): web_fetch cannot extract text from it{note}"
+        ));
+    }
+    if raw.contains('\0') {
+        return Some(format!(
+            "binary body (NUL bytes under {content_type}): web_fetch cannot extract text from it"
+        ));
+    }
+    let total = raw.chars().count();
+    let replacements = raw.matches('\u{FFFD}').count();
+    if total > 0 && replacements * 20 > total {
+        return Some(format!(
+            "undecodable body: {replacements} of {total} characters are replacement characters after decoding"
+        ));
+    }
+    if is_html {
+        let visible: usize = extracted
+            .split_whitespace()
+            .map(|part| part.chars().count())
+            .sum();
+        // Challenge and login first: their visible text is usually under the
+        // empty threshold too, and the marker verdict is the actionable one.
+        if visible < 600 {
+            let lower = raw.to_lowercase();
+            if let Some(marker) = CHALLENGE_MARKERS
+                .iter()
+                .find(|marker| lower.contains(*marker))
+            {
+                return Some(format!(
+                    "bot-challenge page: the short body carries the marker {marker:?}; web_fetch cannot pass it - look for the same content elsewhere"
+                ));
+            }
+            if LOGIN_MARKERS.iter().any(|marker| raw.contains(marker)) {
+                return Some(String::from(
+                    "login wall: the short body asks for sign-in; web_fetch cannot pass it - look for the same content elsewhere",
+                ));
+            }
+        }
+        if visible < 80 {
+            return Some(String::from(
+                "empty body: 2xx but the HTML yields no text - the page renders by JavaScript and web_fetch sees nothing",
+            ));
+        }
+    }
+    None
 }
 
 fn extract_title(html: &str) -> Option<String> {
@@ -1587,6 +2045,11 @@ pub struct WebSearchReport {
     /// reported, never quietly replaced by another engine's results.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub failed: BTreeMap<String, String>,
+    /// KI-009: blocked-site entries and how many unique URLs each removed
+    /// before fusion. Absent when nothing was excluded. A link here cannot be
+    /// fetched either — look for the same content on another site.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub excluded: BTreeMap<String, usize>,
     /// Characters of title + URL + snippet this call was allowed to return.
     pub char_budget: usize,
     /// Whether lower-ranked hits were cut to stay within `char_budget`.
@@ -1719,7 +2182,7 @@ mod tests {
         decode_entity, decode_html_text, ensure_public, extract_title, hfproxy, host_matches,
         html_to_markdown, html_to_text, is_blocked_ip, load_cookie_jar, parse_duckduckgo,
         parse_set_cookie, path_matches, save_cookie_jar, search_client, select_blocks_by_budget,
-        store_set_cookies, CookieJar,
+        store_set_cookies, web_fetch, CookieJar, WebError, WebFetchInput,
     };
     use std::env;
     use std::net::IpAddr;
@@ -1734,11 +2197,27 @@ mod tests {
         let mut blocks = blocks;
         blocks[38] = "the benchmark table you asked for: 90% recall".to_string();
         let text = blocks.join("\n\n");
-        let (selected, omitted) = select_blocks_by_budget(&text, 300, Some("benchmark table"));
-        assert!(omitted > 0, "must have omitted some blocks: {omitted}");
-        assert!(selected.contains("benchmark table"), "query-biased block survives");
-        assert!(selected.starts_with("block 0"), "document opening kept");
-        assert!(selected.contains("second line 39"), "document tail kept");
+        let picked = select_blocks_by_budget(&text, 300, Some("benchmark table"), 0);
+        assert!(
+            picked.omitted > 0,
+            "must have omitted some blocks: {picked:?}"
+        );
+        assert!(
+            picked.text.contains("benchmark table"),
+            "query-biased block survives"
+        );
+        assert!(picked.text.starts_with("block 0"), "document opening kept");
+        assert!(picked.text.contains("second line 39"), "document tail kept");
+        // The omitted region is reachable: the report names where to resume,
+        // and paging from there returns a contiguous window from that point.
+        let next = picked
+            .next_offset
+            .expect("an omitted middle names its offset");
+        let page = select_blocks_by_budget(&text, 300, Some("benchmark table"), next);
+        assert!(
+            page.text.contains("benchmark table") || next < 38,
+            "the resume window reaches the planted block"
+        );
     }
 
     #[test]
@@ -1747,18 +2226,205 @@ mod tests {
             .map(|i| format!("para {i} ") + &"x".repeat(40))
             .collect();
         let text = blocks.join("\n\n");
-        let (selected, omitted) = select_blocks_by_budget(&text, 600, None);
-        assert!(omitted > 0);
-        assert!(selected.starts_with("para 0"));
-        assert!(selected.contains("para 29"), "tail kept");
-        assert!(selected.contains("[… omitted …]"), "gaps marked");
+        let picked = select_blocks_by_budget(&text, 600, None, 0);
+        assert!(picked.omitted > 0);
+        assert!(picked.text.starts_with("para 0"));
+        assert!(picked.text.contains("para 29"), "tail kept");
+        assert!(picked.text.contains("[… omitted …]"), "gaps marked");
+        assert!(picked.query_hit.is_none(), "no query, no hit verdict");
     }
 
     #[test]
     fn block_selection_short_text_passes_through() {
-        let (selected, omitted) = select_blocks_by_budget("one\n\ntwo\n\nthree", 10_000, None);
-        assert_eq!(omitted, 0);
-        assert!(selected.contains("three"));
+        let picked = select_blocks_by_budget("one\n\ntwo\n\nthree", 10_000, None, 0);
+        assert_eq!(picked.omitted, 0);
+        assert!(picked.text.contains("three"));
+        assert_eq!(picked.next_offset, None);
+    }
+
+    /// KI-016 repro shape: one giant block with no blank lines and no query
+    /// hits must still break into page-able units instead of returning whole.
+    #[test]
+    fn a_oversized_single_block_is_split_into_pageable_units() {
+        let section = |i: usize| format!("## Section {i}\nline {i} detail");
+        let text = (0..80).map(section).collect::<Vec<_>>().join("\n");
+        let picked = select_blocks_by_budget(&text, 2_000, Some("wumpus"), 0);
+        assert!(picked.omitted > 0, "the page is far over budget");
+        assert_eq!(picked.query_hit, Some(false), "no unit matched");
+        assert!(picked.text.starts_with("## Section 0"), "opening kept");
+        // Units are heading sections, so later pages start at real headings.
+        let next = picked.next_offset.expect("pages continue");
+        let page = select_blocks_by_budget(&text, 2_000, Some("wumpus"), next);
+        assert!(
+            page.text.contains("## Section"),
+            "a resumed page still shows sections"
+        );
+    }
+
+    /// The KI-016 budget starvation: first+last larger than the whole budget
+    /// must not starve the middle any more — units are capped, ends included.
+    #[test]
+    fn huge_end_blocks_no_longer_starve_the_middle() {
+        // Two ~10K ends and 40 small middles: the old code returned ends only.
+        let giant_head = format!("head\n{}", "x".repeat(10_000));
+        let giant_tail = format!("{}\ntail", "y".repeat(10_000));
+        let mut parts = vec![giant_head];
+        parts.extend((0..40).map(|i| format!("middle {i} content")));
+        parts.push(giant_tail);
+        let text = parts.join("\n\n");
+        let picked = select_blocks_by_budget(&text, 4_000, Some("middle 17"), 0);
+        assert!(
+            picked.text.contains("middle 17"),
+            "the queried middle survives: {}",
+            picked.omitted
+        );
+        // The assembled text stays within the budget plus marker slack.
+        assert!(
+            picked.text.chars().count() < 4_000 + picked.text.lines().count() * 40,
+            "assembled text approximates the budget"
+        );
+    }
+
+    /// An offset past the end is reported, not an empty success.
+    #[test]
+    fn offset_past_the_end_is_reported() {
+        let picked = select_blocks_by_budget("one\n\ntwo\n\nthree", 10_000, None, 99);
+        assert!(picked.text.contains("past the end"));
+        assert_eq!(picked.next_offset, None);
+        assert!(picked.omitted == 0);
+    }
+
+    // -- KI-013 decode chain --------------------------------------------------
+
+    #[test]
+    fn decode_prefers_the_content_type_charset() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("中文正文内容，包含常用标点。");
+        let decoded = super::decode_body(&gbk, "text/html; charset=GBK");
+        assert_eq!(decoded, "中文正文内容，包含常用标点。");
+    }
+
+    #[test]
+    fn decode_follows_a_meta_charset_when_the_header_is_silent() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("中文正文内容");
+        let mut page = b"<html><head><meta charset=\"gbk\"></head><body>".to_vec();
+        page.extend_from_slice(&gbk);
+        page.extend_from_slice(b"</body></html>");
+        let decoded = super::decode_body(&page, "text/html");
+        assert!(decoded.contains("中文正文内容"), "{decoded}");
+    }
+
+    #[test]
+    fn decode_honours_a_bom_over_everything_later() {
+        // UTF-16LE BOM + "中文" (2D 4E 87 65), hand-built so no encoder
+        // surprises us with its own BOM.
+        let bytes = [0xFF, 0xFE, 0x2D, 0x4E, 0x87, 0x65];
+        let decoded = super::decode_body(&bytes, "");
+        assert_eq!(decoded, "中文");
+    }
+
+    #[test]
+    fn decode_keeps_valid_utf8_byte_for_byte() {
+        let text = "plain utf-8 ✓ 中文";
+        let decoded = super::decode_body(text.as_bytes(), "application/json");
+        assert_eq!(decoded, text);
+    }
+
+    #[test]
+    fn decode_sniffs_undclared_legacy_encodings() {
+        // GBK bytes with no header, no meta, no BOM: the sniff recovers them
+        // instead of lossy-collapsing to replacement characters.
+        let (gbk, _, _) = encoding_rs::GBK.encode("中文测试输出内容，包含常用标点符号。");
+        let decoded = super::decode_body(&gbk, "application/octet-stream");
+        assert_eq!(decoded, "中文测试输出内容，包含常用标点符号。");
+    }
+
+    // -- KI-010 body sanity ---------------------------------------------------
+
+    #[test]
+    fn sanity_names_a_bot_challenge_on_a_short_body() {
+        let raw = String::from("<html><body>Checking your browser before accessing</body></html>");
+        let verdict = super::body_sanity("text/html", &raw, "Checking your browser", true);
+        assert!(
+            verdict
+                .as_deref()
+                .is_some_and(|v| v.contains("bot-challenge")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn sanity_names_a_login_wall() {
+        let raw = String::from("<html><body>专栏文章，登录后查看全文</body></html>");
+        let verdict = super::body_sanity("text/html", &raw, "专栏文章，登录后查看全文", true);
+        assert!(
+            verdict.as_deref().is_some_and(|v| v.contains("login wall")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn sanity_names_a_js_empty_shell() {
+        let raw = String::from("<html><head><title>app</title></head><body><div id=root></div><script src=app.js></script></body></html>");
+        let verdict = super::body_sanity("text/html", &raw, "", true);
+        assert!(
+            verdict.as_deref().is_some_and(|v| v.contains("empty body")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn sanity_names_binary_bodies() {
+        let verdict = super::body_sanity("image/png", "raw bytes here", "raw bytes here", false);
+        assert!(
+            verdict.as_deref().is_some_and(|v| v.contains("image/png")),
+            "{verdict:?}"
+        );
+        let verdict = super::body_sanity("application/pdf", "%PDF-1.7", "%PDF-1.7", false);
+        assert!(
+            verdict.as_deref().is_some_and(|v| v.contains("pdf")),
+            "{verdict:?}"
+        );
+        let verdict = super::body_sanity("text/html", "a\0b", "a b", true);
+        assert!(
+            verdict.as_deref().is_some_and(|v| v.contains("NUL")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn sanity_names_an_undecodable_body() {
+        // 10% replacement characters crosses the 5% line.
+        let mut raw = String::new();
+        for i in 0..100 {
+            raw.push(if i % 10 == 0 { '\u{FFFD}' } else { 'a' });
+        }
+        let verdict = super::body_sanity("text/plain", &raw, &raw, false);
+        assert!(
+            verdict
+                .as_deref()
+                .is_some_and(|v| v.contains("undecodable")),
+            "{verdict:?}"
+        );
+    }
+
+    /// A long page mentioning 登录 / 验证 wording must NOT be misjudged: the
+    /// short-body gate exists exactly for that.
+    #[test]
+    fn sanity_spares_a_long_page_that_mentions_login_words() {
+        let paragraph = "本文介绍登录与验证码的最佳实践，正文很长。";
+        let extracted = paragraph.repeat(200);
+        let raw = format!("<html><body>{}</body></html>", extracted);
+        let verdict = super::body_sanity("text/html", &raw, &extracted, true);
+        assert_eq!(verdict, None);
+    }
+
+    /// A readable page stays unmarked, so the cache keeps taking it.
+    #[test]
+    fn sanity_passes_a_readable_page() {
+        let extracted = "solid readable content. ".repeat(40);
+        let raw = format!("<html><body>{extracted}</body></html>");
+        let verdict = super::body_sanity("text/html; charset=utf-8", &raw, &extracted, true);
+        assert_eq!(verdict, None);
     }
 
     // §28 P1: politeness guards.
@@ -1782,9 +2448,7 @@ mod tests {
     #[test]
     fn longest_rule_wins_and_allow_breaks_ties() {
         use super::{parse_robots, robots_path_allowed};
-        let rules = parse_robots(
-            "User-agent: *\nDisallow: /admin\nAllow: /admin/public\n",
-        );
+        let rules = parse_robots("User-agent: *\nDisallow: /admin\nAllow: /admin/public\n");
         assert!(!robots_path_allowed(&rules, "/admin/keys"));
         assert!(robots_path_allowed(&rules, "/admin/public/data"));
         // Tie on length: Allow wins.
@@ -1866,18 +2530,25 @@ mod tests {
         // Fresh within TTL: loads back intact.
         assert!(load_cached_fetch(&dir, &key).is_some());
         // Key depends on the raw flag.
-        assert_ne!(cache_key(entry.url.as_str(), false), cache_key(entry.url.as_str(), true));
+        assert_ne!(
+            cache_key(entry.url.as_str(), false),
+            cache_key(entry.url.as_str(), true)
+        );
         // Empty text is never stored (§28: 空结果不缓存).
-        store_cached_fetch(&dir, "empty-key", &CachedFetch {
-            text: String::new(),
-            url: entry.url.clone(),
-            raw: false,
-            fetched_at: 1_000,
-            status: 200,
-            content_type: String::new(),
-            title: None,
-            over_cap: false,
-        });
+        store_cached_fetch(
+            &dir,
+            "empty-key",
+            &CachedFetch {
+                text: String::new(),
+                url: entry.url.clone(),
+                raw: false,
+                fetched_at: 1_000,
+                status: 200,
+                content_type: String::new(),
+                title: None,
+                over_cap: false,
+            },
+        );
         assert!(load_cached_fetch(&dir, "empty-key").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1938,6 +2609,34 @@ mod tests {
             let ip: IpAddr = ip.parse().expect("public ip");
             assert!(!is_blocked_ip(ip), "{ip} should be allowed");
         }
+    }
+
+    /// KI-009: a seed-listed site is refused before any request is spent, with
+    /// the next step in the message. This test needs no network: the refusal
+    /// happens before the client is even built.
+    #[test]
+    fn a_blocked_site_is_refused_before_anything_is_sent() {
+        let input = WebFetchInput {
+            url: String::from("https://www.zhihu.com/question/1"),
+            raw: None,
+            query: None,
+            refresh: None,
+            offset: None,
+        };
+        let error = web_fetch(&input).expect_err("a blocked site cannot be fetched");
+        assert!(
+            matches!(error, WebError::BlockedHost(ref message) if message.contains("blocked-site list") && message.contains("zhihu.com") && message.contains("another site")),
+            "{error}"
+        );
+        // A subdomain of a blocked entry hits the same wall.
+        let input = WebFetchInput {
+            url: String::from("https://zhuanlan.zhihu.com/p/2"),
+            raw: None,
+            query: None,
+            refresh: None,
+            offset: None,
+        };
+        assert!(web_fetch(&input).is_err());
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod graphics;
 mod image;
 mod memory;
 mod search;
+mod site_policy;
 mod todo;
 mod web;
 
@@ -362,7 +363,7 @@ pub fn web_fetch_tool_spec() -> ToolSpec {
 pub fn web_search_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "web_search",
-        description: "Search the web with a text query and return ranked results as (title, URL, snippet) references, not page bodies. Use it to discover which page answers a question, then web_fetch the URL you want. Asks several keyless engines at once and merges them: each hit lists its engines and rank in each, so a URL several engines agree on is the safer pick. Engines that fail are named in `failed`, never silently replaced. Default engines are ddg and bing; HEARTFLOW_SEARCH_ENGINES may add structured site adapters (arxiv, github, crossref, wayback, wikipedia[:lang], searxng:<instance>) that query official keyless endpoints instead of scraping HTML. max_results defaults to 8, capped at 25.",
+        description: "Search the web with a text query and return ranked results as (title, URL, snippet) references, not page bodies. Use it to discover which page answers a question, then web_fetch the URL you want. Asks several keyless engines at once and merges them: each hit lists its engines and rank in each, so a URL several engines agree on is the safer pick. Engines that fail are named in `failed`, never silently replaced; an engine that answered off-topic (at most half of the query's terms in its results) stands aside into `failed` too when another engine is on-topic, and every engine off-topic keeps the results with a note. Links on the blocked-site list (anti-bot walls, JS-only shells — web_fetch cannot read them) are removed before ranking and counted in `excluded`; do not try to fetch those. Default engines are ddg and bing; HEARTFLOW_SEARCH_ENGINES may add structured site adapters (arxiv, github, crossref, wayback, wikipedia[:lang], searxng:<instance>) that query official keyless endpoints instead of scraping HTML. max_results defaults to 8, capped at 25.",
         input_schema: json!({
             "type": "object",
             "properties": {

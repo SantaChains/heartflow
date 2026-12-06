@@ -19,9 +19,6 @@ use crate::web::{
 /// not.
 const DEFAULT_SPEC: &str = "ddg,bing";
 const ENGINE_ENV: &str = "HEARTFLOW_SEARCH_ENGINES";
-/// Bing's `count` must stay within what one results page holds.
-const BING_MIN_COUNT: usize = 10;
-const BING_MAX_COUNT: usize = 50;
 
 /// Engines named by `HEARTFLOW_SEARCH_ENGINES`, plus one problem for every
 /// entry that could not be used.
@@ -79,24 +76,18 @@ fn build(entry: &str) -> Result<Box<dyn SearchEngine>, String> {
         "github" => Ok(Box::new(super::sites::Github)),
         "crossref" => Ok(Box::new(super::sites::Crossref)),
         "wayback" => Ok(Box::new(super::sites::Wayback)),
-        _ => entry
-            .strip_prefix("wikipedia:")
-            .map_or_else(
-                || {
-                    entry
-                        .strip_prefix("searxng:")
-                        .map_or_else(
-                            || Err(format!("unknown engine '{entry}'")),
-                            |instance| {
-                                Searxng::new(instance)
-                                    .map(|engine| Box::new(engine) as Box<dyn SearchEngine>)
-                            },
-                        )
-                },
-                |lang| {
-                    Ok(Box::new(super::sites::Wikipedia::new(lang)) as Box<dyn SearchEngine>)
-                },
-            ),
+        _ => entry.strip_prefix("wikipedia:").map_or_else(
+            || {
+                entry.strip_prefix("searxng:").map_or_else(
+                    || Err(format!("unknown engine '{entry}'")),
+                    |instance| {
+                        Searxng::new(instance)
+                            .map(|engine| Box::new(engine) as Box<dyn SearchEngine>)
+                    },
+                )
+            },
+            |lang| Ok(Box::new(super::sites::Wikipedia::new(lang)) as Box<dyn SearchEngine>),
+        ),
     }
 }
 
@@ -115,7 +106,21 @@ fn get(
     url: Url,
     on_status: impl FnOnce(u16) -> EngineFailure,
 ) -> Result<Page, EngineFailure> {
-    let response = client.get(url).send().map_err(transport)?;
+    get_with(client, url, &[], on_status)
+}
+
+/// [`get`] with extra request headers.
+fn get_with(
+    client: &Client,
+    url: Url,
+    headers: &[(&str, &str)],
+    on_status: impl FnOnce(u16) -> EngineFailure,
+) -> Result<Page, EngineFailure> {
+    let mut request = client.get(url);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().map_err(transport)?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(on_status(status));
@@ -171,8 +176,17 @@ fn builtin(raw: &str, query: &str) -> Result<Url, EngineFailure> {
 /// `web_fetch` guards a page, fetch, then guard wherever redirects landed.
 /// The §28 P2 site adapters (search/sites.rs) share it.
 pub(crate) fn fetch_hosted(client: &Client, endpoint: Url) -> Result<Page, EngineFailure> {
+    fetch_hosted_with(client, endpoint, &[])
+}
+
+/// [`fetch_hosted`] with extra request headers (Bing's Accept-Language).
+pub(crate) fn fetch_hosted_with(
+    client: &Client,
+    endpoint: Url,
+    headers: &[(&str, &str)],
+) -> Result<Page, EngineFailure> {
     ensure_public(&endpoint).map_err(refused)?;
-    let page = get(client, endpoint, status_failure)?;
+    let page = get_with(client, endpoint, headers, status_failure)?;
     ensure_public(&page.final_url).map_err(refused)?;
     Ok(page)
 }
@@ -221,14 +235,32 @@ impl SearchEngine for Bing {
         &self,
         client: &Client,
         query: &str,
-        count: usize,
+        _count: usize,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
-        let count = count.clamp(BING_MIN_COUNT, BING_MAX_COUNT).to_string();
+        // §38 定案五: `count` is dropped (ignored for cookieless clients, one
+        // page either way), `adlt` pins the safe level, and Accept-Language
+        // follows the query's script — without it a proxy exit decides the
+        // locale and Chinese queries get results for the exit's market.
+        let language = if query.chars().any(is_cjk_char) {
+            "zh-CN,zh;q=0.9,en;q=0.5"
+        } else {
+            "en-US,en;q=0.9"
+        };
         let mut endpoint = builtin("https://www.bing.com/search", query)?;
-        endpoint.query_pairs_mut().append_pair("count", &count);
-        let page = fetch_hosted(client, endpoint)?;
+        endpoint.query_pairs_mut().append_pair("adlt", "moderate");
+        let page = fetch_hosted_with(client, endpoint, &[("Accept-Language", language)])?;
         parse_bing(&page.body)
     }
+}
+
+/// CJK unified ideographs plus kana and hangul — anything a zh/en split
+/// should treat as Chinese-script.
+fn is_cjk_char(c: char) -> bool {
+    let code = c as u32;
+    (0x3400..=0x4DBF).contains(&code)
+        || (0x4E00..=0x9FFF).contains(&code)
+        || (0x3040..=0x30FF).contains(&code)
+        || (0xAC00..=0xD7AF).contains(&code)
 }
 
 /// Parse Bing's organic results: one `<li class="b_algo">` per hit, the title
@@ -264,6 +296,7 @@ fn parse_bing(html: &str) -> Result<Vec<WebSearchHit>, EngineFailure> {
         let Some((anchor_end, url)) = bing_anchor(block, block_lower) else {
             continue;
         };
+        let url = unwrap_bing_link(&url);
         let title_end = block_lower[anchor_end..]
             .find("</h2>")
             .or_else(|| block_lower[anchor_end..].find("</a>"))
@@ -310,6 +343,38 @@ fn bing_anchor(block: &str, block_lower: &str) -> Option<(usize, String)> {
         }
     }
     None
+}
+
+/// Bing wraps organic results in a click tracker:
+/// `https://www.bing.com/ck/a?...&u=a1<base64url of the target>` (no padding),
+/// on both the www and cn hosts. Unwrap to the real target — the model wants
+/// the page URL, and the tracker is exactly the kind of link a later
+/// `web_fetch` would waste a request on. Anything that does not decode
+/// comes back unchanged; no cookies are forged and no challenge is solved.
+fn unwrap_bing_link(url: &str) -> String {
+    use base64::Engine as _;
+    let Ok(parsed) = Url::parse(url) else {
+        return url.to_string();
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    if host != "www.bing.com" && host != "cn.bing.com" || parsed.path() != "/ck/a" {
+        return url.to_string();
+    }
+    let Some(encoded) = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "u")
+        .map(|(_, value)| value.to_string())
+        .and_then(|value| value.strip_prefix("a1").map(str::to_string))
+    else {
+        return url.to_string();
+    };
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&encoded))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|target| Url::parse(target).is_ok())
+        .unwrap_or_else(|| url.to_string())
 }
 
 /// Offset of the next `<name` tag at or after `from`, where the name ends at
@@ -708,5 +773,32 @@ mod tests {
         let (engines, _) = from_spec("google");
         assert!(engines.is_empty(), "an unusable entry yields no engine");
         assert!(build("searxng").is_err(), "an instance needs a URL");
+    }
+
+    /// KI-011: the click-tracker wrapper unwraps to the real target, both
+    /// hosts, and passes anything else through unchanged.
+    #[test]
+    fn bing_click_tracker_links_unwrap_to_their_target() {
+        use base64::Engine as _;
+        let target = "https://doc.rust-lang.org/book/";
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target);
+        let wrapped = format!("https://www.bing.com/ck/a?!&&&u=a1{encoded}&ntb=1");
+        assert_eq!(super::unwrap_bing_link(&wrapped), target);
+        let wrapped = format!("https://cn.bing.com/ck/a?!&&&u=a1{encoded}");
+        assert_eq!(super::unwrap_bing_link(&wrapped), target);
+        assert_eq!(
+            super::unwrap_bing_link("https://example.org/page"),
+            "https://example.org/page"
+        );
+        assert_eq!(
+            super::unwrap_bing_link("https://www.bing.com/search?q=x"),
+            "https://www.bing.com/search?q=x",
+            "a bing URL that is not a tracker stays"
+        );
+        assert_eq!(
+            super::unwrap_bing_link("https://www.bing.com/ck/a?u=a1%%%not-base64"),
+            "https://www.bing.com/ck/a?u=a1%%%not-base64",
+            "an undecodable payload stays"
+        );
     }
 }

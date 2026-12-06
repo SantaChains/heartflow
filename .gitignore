@@ -42,4 +42,5 @@ heartflow-ui-optimization.design
 # 进入 system prompt,破坏 replay 的严格相等校验
 fixtures/node_modules/
 node_modules/
-
+# 根锚定:只忽略根级录制产物目录,不吞 crates/provider/tests/fixtures/ 的新夹具
+/fixtures/

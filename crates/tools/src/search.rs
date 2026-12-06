@@ -12,7 +12,7 @@ mod health;
 mod normalize;
 mod sites;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use std::time::Duration;
 
@@ -138,6 +138,79 @@ fn search_with(
         )));
     }
 
+    // KI-009: drop links the fetch side refuses, before fusion. Ranks then
+    // count only surviving URLs — the same discipline as an unparseable URL
+    // not occupying a rank slot — and each removed link is accounted in
+    // `excluded` instead of vanishing.
+    let mut excluded_urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, hits) in answered.iter_mut() {
+        hits.retain(|hit| {
+            let host = reqwest::Url::parse(&hit.url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string));
+            let blocked = host.and_then(|host| {
+                crate::site_policy::blocked(&host).map(|(entry, _)| (entry, hit.url.clone()))
+            });
+            match blocked {
+                Some((entry, url)) => {
+                    excluded_urls.entry(entry).or_default().insert(url);
+                    false
+                }
+                None => true,
+            }
+        });
+    }
+
+    // KI-011 relevance guard: an engine whose result set carries at most half
+    // of the query's terms is answering something else. With an on-topic
+    // engine available it does not get to vote at all — its hits stay out of
+    // the fusion and the reason lands in `failed` (no cooldown: this is
+    // off-topic, not a refusal, and cooling it would punish the next query).
+    // When every answering engine looks off-topic the results go out
+    // unfiltered, with the caveat up front in the note.
+    let terms = relevance_terms(query);
+    if !terms.is_empty() {
+        let rates: Vec<(usize, usize)> = answered
+            .iter()
+            .map(|(_, hits)| engine_hit_rate(&terms, hits))
+            .collect();
+        // An engine with no results says "no results", not "off-topic": an
+        // empty set carries no evidence either way.
+        let verdicts: Vec<bool> = rates
+            .iter()
+            .zip(answered.iter())
+            .map(|((found, total), (_, hits))| hits.is_empty() || found * 2 > *total)
+            .collect();
+        let any_on_topic = verdicts.iter().any(|on_topic| *on_topic);
+        if any_on_topic {
+            let mut kept = Vec::new();
+            for (index, (id, hits)) in answered.drain(..).enumerate() {
+                if verdicts[index] {
+                    kept.push((id, hits));
+                } else {
+                    let (found, total) = rates[index];
+                    failed.insert(
+                        id,
+                        format!(
+                            "answered off-topic: {found} of {total} query terms found in its {} results",
+                            hits.len()
+                        ),
+                    );
+                }
+            }
+            answered = kept;
+        } else {
+            notes.insert(
+                0,
+                format!(
+                    "every answering engine looks off-topic (at most half of {} query terms in \
+                     each result set); results are shown unfiltered",
+                    terms.len()
+                ),
+            );
+        }
+    }
+
     let provider = answered
         .iter()
         .map(|(id, _)| id.as_str())
@@ -156,16 +229,73 @@ fn search_with(
             )
         });
     }
+    // KI-009 accounting and operator-entry hygiene: what the list removed,
+    // and which env entries could not even be parsed.
+    if !excluded_urls.is_empty() {
+        let summary: Vec<String> = excluded_urls
+            .iter()
+            .map(|(entry, urls)| format!("{entry} ({})", urls.len()))
+            .collect();
+        notes.push(format!(
+            "excluded by the blocked-site list: {} — those pages cannot be read, look for the \
+             same content elsewhere",
+            summary.join(", ")
+        ));
+    }
+    let (_, invalid_env_entries) = crate::site_policy::env_entries();
+    if !invalid_env_entries.is_empty() {
+        notes.push(format!(
+            "ignored invalid {} entries: {}",
+            crate::site_policy::ENV,
+            invalid_env_entries.join(", ")
+        ));
+    }
 
+    let excluded: BTreeMap<String, usize> = excluded_urls
+        .into_iter()
+        .map(|(entry, urls)| (entry, urls.len()))
+        .collect();
     Ok(WebSearchReport {
         query: query.to_string(),
         provider,
         hits,
         note: (!notes.is_empty()).then(|| notes.join("; ")),
         failed,
+        excluded,
         char_budget,
         truncated,
     })
+}
+
+/// The query's terms for the relevance guard, lowercased.
+fn relevance_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
+/// How many of `terms` appear in at least one hit's title, snippet, or URL
+/// (§38 定案五). A latin term matches by its first five letters, tolerating
+/// word forms and spelling fixes; anything else matches as a whole substring.
+fn engine_hit_rate(terms: &[String], hits: &[WebSearchHit]) -> (usize, usize) {
+    let haystacks: Vec<String> = hits
+        .iter()
+        .map(|hit| format!("{} {} {}", hit.title, hit.snippet, hit.url).to_lowercase())
+        .collect();
+    let found = terms
+        .iter()
+        .filter(|term| {
+            let needle: String = if term.is_ascii() && term.chars().count() > 5 {
+                term.chars().take(5).collect()
+            } else {
+                (*term).clone()
+            };
+            haystacks.iter().any(|haystack| haystack.contains(&needle))
+        })
+        .count();
+    (found, terms.len())
 }
 
 /// Ask every engine at once. Each engine is a different host, so this keeps
@@ -306,7 +436,9 @@ mod tests {
     }
 
     fn run(engines: &[Box<dyn SearchEngine>], budget: usize) -> Result<WebSearchReport, WebError> {
-        search_with(engines, Vec::new(), "query", 25, budget)
+        // "example" matches the scripted URLs, so the KI-011 relevance guard
+        // reads the fixtures as on-topic and stays out of the way here.
+        search_with(engines, Vec::new(), "example", 25, budget)
     }
 
     #[test]
@@ -424,6 +556,102 @@ mod tests {
         );
     }
 
+    /// KI-009: seed-listed links are dropped before fusion, counted per entry
+    /// in `excluded`, and named in the note — the model learns in one read
+    /// that those pages cannot be fetched either.
+    #[test]
+    fn blocked_site_links_leave_before_the_fusion() {
+        let report = run(
+            &[
+                listing(
+                    "ok",
+                    &[
+                        "https://www.zhihu.com/question/1",
+                        "https://one.example/",
+                        "https://zhuanlan.zhihu.com/p/2",
+                    ],
+                ),
+                listing("beta", &["https://www.zhihu.com/question/1"]),
+            ],
+            ROOMY,
+        )
+        .expect("answers");
+        // Only the readable link survives. Beta answered, but its only link
+        // was removed before fusion, so nothing carries its mark.
+        assert_eq!(report.hits.len(), 1);
+        assert_eq!(report.hits[0].url, "https://one.example/");
+        assert_eq!(report.hits[0].engines, ["ok"]);
+        assert_eq!(
+            report.provider, "ok+beta",
+            "an excluded link is not a failure"
+        );
+        assert!(report.failed.is_empty());
+        assert_eq!(report.excluded.get("zhihu.com"), Some(&2), "unique URLs");
+        assert!(
+            report
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("blocked-site list: zhihu.com (2)")),
+            "{:?}",
+            report.note
+        );
+    }
+
+    /// KI-011: an off-topic engine stands down when an on-topic one spoke.
+    /// No cooldown: it answers again on the next query.
+    #[test]
+    fn an_offtopic_engine_stands_aside_but_keeps_its_cool() {
+        let report = run(
+            &[
+                listing("ok", &["https://learn.example.com/ownership"]),
+                listing(
+                    "junk",
+                    &["https://shop.test/item/1", "https://shop.test/item/2"],
+                ),
+            ],
+            ROOMY,
+        )
+        .expect("answers");
+        assert_eq!(report.provider, "ok", "the off-topic engine does not join");
+        assert!(report.hits.iter().all(|hit| hit.engines == ["ok"]));
+        assert_eq!(
+            report.failed.get("junk").map(String::as_str),
+            Some("answered off-topic: 0 of 1 query terms found in its 2 results")
+        );
+        // Not the all-off-topic note.
+        assert!(
+            report
+                .note
+                .as_ref()
+                .is_none_or(|note| !note.contains("off-topic")),
+            "{:?}",
+            report.note
+        );
+    }
+
+    /// KI-011: with no on-topic engine, results go out unfiltered, saying so
+    /// up front.
+    #[test]
+    fn every_engine_offtopic_keeps_the_results_with_a_note() {
+        let report = run(
+            &[listing(
+                "a",
+                &["https://shop.test/item/1", "https://shop.test/item/2"],
+            )],
+            ROOMY,
+        )
+        .expect("answers");
+        assert_eq!(report.hits.len(), 2, "unfiltered");
+        assert!(
+            report
+                .note
+                .as_deref()
+                .is_some_and(|note| note.starts_with("every answering engine looks off-topic")),
+            "{:?}",
+            report.note
+        );
+    }
+
     #[test]
     fn char_budget_cuts_the_worst_hits_first() {
         let engines = [listing(
@@ -474,7 +702,7 @@ mod tests {
         let report = search_with(
             &[listing("ok", &["https://one.example/"])],
             vec!["HEARTFLOW_SEARCH_ENGINES: unknown engine 'google'".to_string()],
-            "query",
+            "example",
             25,
             ROOMY,
         )
@@ -499,7 +727,7 @@ mod tests {
         assert_eq!(
             value,
             json!({
-                "query": "query",
+                "query": "example",
                 "provider": "ok",
                 "hits": [{
                     "title": "t0",

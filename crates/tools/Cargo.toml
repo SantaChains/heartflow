@@ -14,6 +14,8 @@ name = "tools"
 
 [dependencies]
 base64 = "0.23"
+chardetng = "1.0"
+encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 imagesize = "0.15"
 proxy = { workspace = true }
