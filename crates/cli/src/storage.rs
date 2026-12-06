@@ -51,10 +51,43 @@ pub(crate) fn unix_millis() -> u128 {
 /// beside it. A segment that cannot be placed on the snapshot never fails the
 /// restore — the snapshot is complete on its own — so it is dropped with a note
 /// on stderr. See `Session::load_with_segment`.
+///
+/// A conversation whose snapshot was never written (every save failed, or the
+/// process died before the first turn ended) survives as its journal only.
+/// `path` may name the snapshot or the journal; both resolve to the same stem.
+/// The rebuilt session is written back to the snapshot path at once: until
+/// then the journal is the only copy, and reopening it against the rebuilt
+/// length would reset it.
 pub(crate) fn load_saved_session(path: &Path) -> Result<Session, String> {
-    let (session, segment) = Session::load_with_segment(path).map_err(|error| error.to_string())?;
+    let snapshot = path.with_extension("json");
+    if !snapshot.exists() {
+        let segment = snapshot.with_extension("jsonl");
+        if !segment.exists() {
+            return Err(format!("session snapshot {} not found", snapshot.display()));
+        }
+        let (session, read) = Session::from_segment_alone(&snapshot).map_err(|error| {
+            format!("cannot rebuild from journal {}: {error}", segment.display())
+        })?;
+        session.save_to_path(&snapshot).map_err(|error| {
+            format!(
+                "rebuilt {} messages from the journal but the snapshot write failed ({error}); the journal at {} is still the only copy",
+                session.messages.len(),
+                segment.display()
+            )
+        })?;
+        let note = read
+            .warning()
+            .unwrap_or_else(|| format!("recovered {} messages", session.messages.len()));
+        eprintln!(
+            "{}: journal-only session recovered, snapshot written ({note})",
+            snapshot.display()
+        );
+        return Ok(session);
+    }
+    let (session, segment) =
+        Session::load_with_segment(&snapshot).map_err(|error| error.to_string())?;
     if let Some(warning) = segment.warning() {
-        eprintln!("{}: {warning}", path.display());
+        eprintln!("{}: {warning}", snapshot.display());
     }
     Ok(session)
 }
@@ -64,8 +97,18 @@ pub(crate) fn load_saved_session(path: &Path) -> Result<Session, String> {
 /// path is unreadable as a list entry) and `/sessions FILTER` + `/open TOPIC`
 /// matching. Read/parse failures degrade to `None` — a listing row just shows
 /// the path; a broken segment never fails the whole listing.
+///
+/// Journal-only conversations (no snapshot) show their topic too, via the same
+/// rebuild [`load_saved_session`] uses — without materializing: a listing must
+/// not write.
 pub(crate) fn session_topic(path: &Path) -> Option<String> {
-    let (session, _) = Session::load_with_segment(path).ok()?;
+    let snapshot = path.with_extension("json");
+    let loaded = Session::load_with_segment(&snapshot).ok();
+    let session = match loaded {
+        Some((session, _)) => session,
+        None if !snapshot.exists() => Session::from_segment_alone(&snapshot).ok()?.0,
+        None => return None,
+    };
     let text = session
         .messages
         .iter()
@@ -181,6 +224,62 @@ impl Default for SessionState {
 /// Shared handle to one conversation's mutable state.
 pub(crate) type SessionShared = Arc<Mutex<SessionState>>;
 
+// Debug-build bookkeeping for `StateGuard`: which session states the thread
+// holds and how many times.
+#[cfg(debug_assertions)]
+thread_local! {
+    static HELD_STATES: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The session state lock. Constructed only by [`lock_state`]; derefs to
+/// [`SessionState`], so every former `MutexGuard` use is unchanged.
+///
+/// Debug builds also make it the tripwire for the one mistake nothing else can
+/// see: the mutex is not reentrant, so a second [`lock_state`] on the thread
+/// that already holds it never returns. KI-014 was exactly that, a named guard
+/// kept alive across a helper that locked again, and it hung every turn end in
+/// silence. The guard records what the thread holds and the second lock fails
+/// loudly instead. Release builds carry none of that bookkeeping.
+#[must_use = "dropping the guard at once releases the lock it just took"]
+pub(crate) struct StateGuard<'a> {
+    inner: std::sync::MutexGuard<'a, SessionState>,
+    #[cfg(debug_assertions)]
+    address: usize,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = SessionState;
+
+    fn deref(&self) -> &SessionState {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut SessionState {
+        &mut self.inner
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        HELD_STATES.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(index) = held
+                .iter()
+                .position(|(address, _)| *address == self.address)
+            {
+                held[index].1 -= 1;
+                if held[index].1 == 0 {
+                    held.swap_remove(index);
+                }
+            }
+        });
+    }
+}
+
 /// Lock the shared session state, recovering a poisoned guard instead of
 /// surrendering the work.
 ///
@@ -196,10 +295,38 @@ pub(crate) type SessionShared = Arc<Mutex<SessionState>>;
 /// The two sites that genuinely have a safer fallback keep their explicit `Err`
 /// arm and say why: [`redact_for_save`] redoes the always-correct full scrub,
 /// and the folded-output renderer prints the whole output rather than nothing.
-pub(crate) fn lock_state(state: &SessionShared) -> std::sync::MutexGuard<'_, SessionState> {
-    state
+pub(crate) fn lock_state(state: &SessionShared) -> StateGuard<'_> {
+    #[cfg(debug_assertions)]
+    let address = Arc::as_ptr(state) as usize;
+    // The check has to come first: once the second lock begins it never
+    // returns, and a hang is the one failure this guard exists to rule out.
+    #[cfg(debug_assertions)]
+    HELD_STATES.with(|held| {
+        let held = held.borrow();
+        assert!(
+            !held.iter().any(|(held_address, _)| *held_address == address),
+            "session state locked again on the thread that holds it: the mutex is not reentrant, so this call would never return"
+        );
+    });
+    let inner = state
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(debug_assertions)]
+    HELD_STATES.with(|held| {
+        let mut held = held.borrow_mut();
+        match held
+            .iter_mut()
+            .find(|(held_address, _)| *held_address == address)
+        {
+            Some((_, times)) => *times += 1,
+            None => held.push((address, 1)),
+        }
+    });
+    StateGuard {
+        inner,
+        #[cfg(debug_assertions)]
+        address,
+    }
 }
 
 /// A fresh, empty state handle for one conversation/section.
@@ -220,11 +347,18 @@ pub(crate) fn display_price(state: &SessionShared) -> Option<(f64, f64)> {
 }
 
 pub(crate) fn save_session(state: &SessionShared, session: &Session) -> io::Result<PathBuf> {
-    let dir = sessions_dir();
-    fs::create_dir_all(&dir)?;
+    save_session_in(state, session, &sessions_dir())
+}
+
+/// [`save_session`] with the sessions directory given, so a test can point it
+/// at a scratch directory. Every read of the shared state is a single-statement
+/// guard: the state mutex is not reentrant, and a named guard held across a
+/// helper that locks again deadlocks the save (KI-014).
+fn save_session_in(state: &SessionShared, session: &Session, dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
     // Owner-only traversal (security.dev.md D9): covers the snapshots plus
     // missions/schedules/queue siblings under the same root. Best effort.
-    runtime::harden_dir(&dir);
+    runtime::harden_dir(dir);
     // Never persist a live credential: scrub the transcript that reaches disk
     // (both the authoritative JSON and the SQLite mirror) on a clone, so the
     // in-memory session that talks to the provider is left verbatim.
@@ -236,18 +370,28 @@ pub(crate) fn save_session(state: &SessionShared, session: &Session) -> io::Resu
     // §26 P1 metadata: where the session lives, what it runs on, and the todo
     // ledger's current projection, so a resume can restore the task panel and
     // flag a directory change instead of silently mixing projects.
-    redacted.cwd = Some(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    redacted.provider_model = lock_state(state).selection.clone();
-    redacted.tasks = lock_state(state).todo.export_state();
+    // All state reads must be single-statement guards to avoid deadlock.
+    let session_id = {
+        let guard = lock_state(state);
+        redacted.cwd = Some(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        redacted.provider_model = guard.selection.clone();
+        redacted.tasks = guard.todo.export_state();
+        guard.session_id.clone()
+    };
     // §26 P2: the deterministic summaries travel with the snapshot, so a
     // restart can inject "already done, do not redo" into a fresh context.
-    let guard = lock_state(state);
-    redacted.turn_summaries =
-        (!guard.turn_summaries.is_empty()).then(|| guard.turn_summaries.clone());
+    let turn_summaries = {
+        let guard = lock_state(state);
+        (!guard.turn_summaries.is_empty()).then_some(guard.turn_summaries.clone())
+    };
+    redacted.turn_summaries = turn_summaries;
     // One file per conversation, keyed by the stable id (see current_session_id):
     // each turn overwrites it via the atomic temp+rename in `save_to_path`, so a
     // crash keeps the last complete snapshot rather than a truncated tail.
-    let path = dir.join(format!("{}.json", current_session_id(state)));
+    let path = dir.join(format!(
+        "{}.json",
+        session_id.unwrap_or_else(new_session_id)
+    ));
     redacted
         .save_to_path(&path)
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -1046,23 +1190,46 @@ fn is_snapshot_stem(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".json") else {
         return false;
     };
+    is_session_id_stem(stem)
+}
+
+/// `<millis>-<pid>`, the conversation id a snapshot or journal is named after.
+fn is_session_id_stem(stem: &str) -> bool {
     let Some((millis, pid)) = stem.split_once('-') else {
         return false;
     };
     millis.parse::<u64>().is_ok() && pid.parse::<u32>().is_ok()
 }
 
+/// Snapshots newest-first, with journal-only conversations (snapshot never
+/// written, the segment beside nothing is all there is) listed in the same
+/// ordering, so `/open N` and the resume selector reach them like any session.
 pub(crate) fn list_sessions() -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(sessions_dir())
+    let entries: Vec<PathBuf> = fs::read_dir(sessions_dir())
         .into_iter()
         .flatten()
         .filter_map(std::result::Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
+            let Some(name) = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                return false;
+            };
+            match path.extension().and_then(|extension| extension.to_str()) {
+                Some("json") => is_snapshot_stem(&name),
+                // A segment whose snapshot exists is already listed as that
+                // snapshot; listing it twice would double every row.
+                Some("jsonl") => {
+                    is_session_id_stem(name.strip_suffix(".jsonl").unwrap_or(&name))
+                        && !path.with_extension("json").exists()
+                }
+                _ => false,
+            }
         })
         .collect();
+    let mut entries = entries;
     entries.sort_by_key(|path| {
         std::cmp::Reverse(
             fs::metadata(path)
@@ -1071,4 +1238,160 @@ pub(crate) fn list_sessions() -> Vec<PathBuf> {
         )
     });
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_saved_session, lock_state, new_session_state, save_session_in};
+    use runtime::{Session, TurnSummaryRecord};
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// KI-014: the save once held a named state guard across a helper that
+    /// locks the same (non-reentrant) mutex, so every turn-end save hung
+    /// forever and nothing reached disk. The save runs on its own thread under
+    /// a deadline, so a regression fails this test instead of hanging the suite.
+    #[test]
+    fn saving_a_session_completes_without_deadlocking() {
+        let state = new_session_state();
+        {
+            // No history mirror here: mark the open as already attempted with
+            // no handle, so the test never touches the real history database.
+            // A summary record exercises the field the deadlocking guard read.
+            let mut guard = lock_state(&state);
+            guard.store_opened = true;
+            guard.turn_summaries.push(TurnSummaryRecord {
+                at: 1,
+                goal: String::from("goal"),
+                changed: Vec::new(),
+                commands: Vec::new(),
+                open: Vec::new(),
+                next: String::from("next"),
+            });
+        }
+        let dir =
+            std::env::temp_dir().join(format!("hf-save-test-{}-{}", std::process::id(), line!()));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let state = state.clone();
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(save_session_in(&state, &Session::new(), &dir));
+            })
+        };
+        let path = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("save_session_in must return: a hang here is the KI-014 deadlock")
+            .expect("the save succeeds");
+        assert!(
+            path.is_file() && path.parent() == Some(dir.as_path()),
+            "the snapshot lands in the given directory: {}",
+            path.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        worker.join().expect("the saving thread ends");
+    }
+
+    /// The tripwire itself: a second lock on the state this thread already
+    /// holds must fail at once and name the cause. A different state held at
+    /// the same time, and a lock taken after the previous one is dropped, stay
+    /// allowed, so the check has nothing to report on correct code.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn relocking_the_held_state_trips_instead_of_hanging() {
+        let first = new_session_state();
+        let second = new_session_state();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let held = lock_state(&first);
+            drop(lock_state(&second));
+            let _other = lock_state(&second);
+            let _again = lock_state(&first);
+            drop(held);
+        }));
+        let payload = outcome.expect_err("the second lock on the held state must trip");
+        // A literal assert message is a `&'static str` payload; one with
+        // arguments is a `String`.
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("not reentrant"),
+            "the panic names the cause, got: {message}"
+        );
+        // The unwind dropped the guards, so the bookkeeping is clean again.
+        drop(lock_state(&first));
+        drop(lock_state(&second));
+    }
+
+    /// A journal-only conversation (snapshot never written) rebuilds from its
+    /// segment and materializes the snapshot in the same call — the segment is
+    /// the only copy until then. Both the `.json` and the `.jsonl` spelling of
+    /// the path reach it, and the second load goes through the snapshot.
+    #[test]
+    fn journal_only_session_recovers_and_materializes_the_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "hf-recover-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        fs::create_dir_all(&dir).expect("scratch directory");
+        let snapshot = dir.join("1796435803014-6688.json");
+        let segment = snapshot.with_extension("jsonl");
+        let mut body = String::from("{\"base\": 0, \"version\": 2}\n");
+        for text in ["first", "second"] {
+            let message = runtime::ConversationMessage::user_text(text);
+            body.push_str(&format!(
+                "{{\"ts\": 1, \"message\": {}}}\n",
+                serde_json::to_string(&message).expect("message serializes")
+            ));
+        }
+        fs::write(&segment, &body).expect("segment should write");
+
+        // The `.jsonl` spelling is what `list_sessions` hands out; the `.json`
+        // spelling is what older callers and `--resume=` pass.
+        for path in [segment.clone(), snapshot.clone()] {
+            let session = load_saved_session(&path).expect("the journal rebuilds");
+            assert_eq!(
+                session.messages.len(),
+                2,
+                "both records came back via {path:?}"
+            );
+            assert!(
+                snapshot.is_file(),
+                "the snapshot is materialized after the load via {path:?}"
+            );
+        }
+        // The materialized snapshot loads on its own, segment reset or not.
+        let again = load_saved_session(&snapshot).expect("snapshot loads");
+        assert_eq!(again.messages.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A journal that cannot stand alone (it extends a snapshot nobody has)
+    /// fails the load instead of silently recovering a wrong conversation.
+    #[test]
+    fn a_journal_that_extends_no_snapshot_is_reported_not_loaded() {
+        let dir = std::env::temp_dir().join(format!(
+            "hf-recover-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        fs::create_dir_all(&dir).expect("scratch directory");
+        let snapshot = dir.join("1796435803015-6689.json");
+        fs::write(
+            snapshot.with_extension("jsonl"),
+            "{\"base\": 5, \"version\": 2}\n",
+        )
+        .expect("segment should write");
+        let error = load_saved_session(&snapshot).expect_err("base 5 cannot be placed");
+        assert!(error.contains("cannot rebuild"), "{error}");
+        assert!(
+            !snapshot.exists(),
+            "nothing was materialized from a bad journal"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

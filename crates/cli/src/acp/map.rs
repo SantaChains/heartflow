@@ -165,8 +165,8 @@ fn first_input_line(input: &str) -> String {
 pub(crate) fn tool_category(name: &str) -> ToolCategory {
     match name {
         "read_file" | "glob_search" | "search_files" | "search_documents" | "verify_graphics"
-        | "web_fetch" => ToolCategory::Read,
-        "grep_search" | "web_search" => ToolCategory::Search,
+        | "web_fetch" | "session_read" => ToolCategory::Read,
+        "grep_search" | "web_search" | "session_search" => ToolCategory::Search,
         "write_file" | "edit_file" | "apply_patch" | "generate_image" => ToolCategory::Edit,
         "bash" => ToolCategory::Execute,
         _ => ToolCategory::Other,
@@ -216,10 +216,7 @@ pub(crate) fn prompt_blocks(blocks: &[acp::ContentBlock]) -> Vec<runtime::Conten
             acp::ContentBlock::Resource(resource) => match &resource.resource {
                 acp::EmbeddedResourceResource::TextResourceContents(text) => {
                     Some(runtime::ContentBlock::Text {
-                        text: format!(
-                            "<context ref=\"{}\">\n{}\n</context>",
-                            text.uri, text.text
-                        ),
+                        text: format!("<context ref=\"{}\">\n{}\n</context>", text.uri, text.text),
                     })
                 }
                 // Binary blobs cannot ride as text (the model would see
@@ -392,10 +389,9 @@ mod tests {
                 acp::ResourceLink::new("spec.md", "file:///w/spec.md").title("The spec"),
             ),
             acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                acp::EmbeddedResourceResource::TextResourceContents(acp::TextResourceContents::new(
-                    "embedded body",
-                    "file:///w/notes.md",
-                )),
+                acp::EmbeddedResourceResource::TextResourceContents(
+                    acp::TextResourceContents::new("embedded body", "file:///w/notes.md"),
+                ),
             )),
             acp::ContentBlock::Resource(acp::EmbeddedResource::new(
                 acp::EmbeddedResourceResource::BlobResourceContents(
@@ -405,7 +401,9 @@ mod tests {
         ];
         let mapped = super::prompt_blocks(&blocks);
         assert_eq!(mapped.len(), 4, "the binary blob is skipped");
-        assert!(matches!(&mapped[0], runtime::ContentBlock::Text { text } if text == "look at this"));
+        assert!(
+            matches!(&mapped[0], runtime::ContentBlock::Text { text } if text == "look at this")
+        );
         assert!(
             matches!(&mapped[1], runtime::ContentBlock::Image { media_type, data }
                 if media_type == "image/png" && data == "zzz"),
@@ -449,7 +447,10 @@ mod tests {
             plan.entries[0].status,
             acp::PlanEntryStatus::InProgress
         ));
-        assert!(matches!(plan.entries[1].status, acp::PlanEntryStatus::Pending));
+        assert!(matches!(
+            plan.entries[1].status,
+            acp::PlanEntryStatus::Pending
+        ));
         assert!(matches!(
             plan.entries[2].status,
             acp::PlanEntryStatus::Completed

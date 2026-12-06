@@ -76,6 +76,8 @@ pub(crate) fn permission_policy_for_mode_in(
             .with_tool_mode("grep_search", PermissionMode::Allow)
             .with_tool_mode("search_files", PermissionMode::Allow)
             .with_tool_mode("search_documents", PermissionMode::Allow)
+            .with_tool_mode("session_search", PermissionMode::Allow)
+            .with_tool_mode("session_read", PermissionMode::Allow)
             .with_tool_mode("todo_write", PermissionMode::Allow)
             .with_tool_mode("verify_graphics", PermissionMode::Allow)
             .with_tool_mode("ask_user", PermissionMode::Allow),
@@ -93,6 +95,8 @@ pub(crate) fn permission_policy_for_mode_in(
             .with_tool_mode("search_documents", PermissionMode::Allow)
             .with_tool_mode("web_fetch", PermissionMode::Allow)
             .with_tool_mode("web_search", PermissionMode::Allow)
+            .with_tool_mode("session_search", PermissionMode::Allow)
+            .with_tool_mode("session_read", PermissionMode::Allow)
             .with_tool_mode("todo_write", PermissionMode::Allow)
             .with_tool_mode("verify_graphics", PermissionMode::Allow)
             .with_tool_mode("ask_user", PermissionMode::Allow)
@@ -111,6 +115,8 @@ pub(crate) fn permission_policy_for_mode_in(
             .with_tool_mode("search_documents", PermissionMode::Allow)
             .with_tool_mode("web_fetch", PermissionMode::Allow)
             .with_tool_mode("web_search", PermissionMode::Allow)
+            .with_tool_mode("session_search", PermissionMode::Allow)
+            .with_tool_mode("session_read", PermissionMode::Allow)
             .with_tool_mode("todo_write", PermissionMode::Allow)
             .with_tool_mode("verify_graphics", PermissionMode::Allow)
             .with_tool_mode("ask_user", PermissionMode::Allow)
@@ -134,6 +140,8 @@ pub(crate) fn permission_policy_for_mode_in(
             .with_tool_mode("grep_search", PermissionMode::Allow)
             .with_tool_mode("search_files", PermissionMode::Allow)
             .with_tool_mode("search_documents", PermissionMode::Allow)
+            .with_tool_mode("session_search", PermissionMode::Allow)
+            .with_tool_mode("session_read", PermissionMode::Allow)
             .with_tool_mode("todo_write", PermissionMode::Allow)
             .with_tool_mode("verify_graphics", PermissionMode::Allow)
             .with_tool_mode("write_file", PermissionMode::Prompt)
@@ -470,7 +478,11 @@ mod risk_invariant_tests {
     #[tokio::test]
     async fn catastrophic_denies_in_loop_mode() {
         let outcome = policy("loop")
-            .authorize("bash", r#"{"command":"remove-item -recurse -force C:\\"}"#, None)
+            .authorize(
+                "bash",
+                r#"{"command":"remove-item -recurse -force C:\\"}"#,
+                None,
+            )
             .await;
         assert!(matches!(outcome, PermissionOutcome::Deny { .. }));
     }
@@ -480,7 +492,11 @@ mod risk_invariant_tests {
     #[tokio::test]
     async fn ambiguous_commands_prompt_even_in_full_mode() {
         let outcome = policy("full")
-            .authorize("bash", r#"{"command":"git clean -fd"}"#, Some(&mut RejectingPrompter))
+            .authorize(
+                "bash",
+                r#"{"command":"git clean -fd"}"#,
+                Some(&mut RejectingPrompter),
+            )
             .await;
         assert!(matches!(outcome, PermissionOutcome::Deny { .. }));
     }
@@ -561,5 +577,27 @@ mod invariant_tests {
         let acp = permission_policy_for_mode_in("acp", &[], workspace);
         assert_eq!(acp.mode_for("read_file"), PermissionMode::Allow);
         assert_eq!(acp.mode_for("bash"), PermissionMode::Prompt);
+    }
+
+    /// §18 S1: the session-recall tools only read saved history, so every
+    /// Deny-default mode keeps them available next to the other research
+    /// tools — an unknown tool would otherwise fall to the `Deny` default
+    /// and the model could not recall earlier work in `read-only`/`plan`.
+    #[test]
+    fn session_recall_tools_stay_available_in_every_deny_default_mode() {
+        let workspace = std::path::Path::new("/work/project");
+        for mode in ["read-only", "plan", "spec", "acp"] {
+            let policy = permission_policy_for_mode_in(mode, &[], workspace);
+            assert_eq!(
+                policy.mode_for("session_search"),
+                PermissionMode::Allow,
+                "session_search under {mode}"
+            );
+            assert_eq!(
+                policy.mode_for("session_read"),
+                PermissionMode::Allow,
+                "session_read under {mode}"
+            );
+        }
     }
 }

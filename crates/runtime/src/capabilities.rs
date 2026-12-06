@@ -74,6 +74,11 @@ pub const CAPABILITIES: &[Capability] = &[
         enforced_by: "model proposes (memory_append/memory_replace/memory_delete into persona|human|project sections, §33 P0/P1 four-op set), permission-gate user-approves, applied mutations audit into heartflow.db memory_history; /remember stays operator-owned; turn summaries are system-written and never touch MEMORY.md",
     },
     Capability {
+        name: "Recall of past sessions and of compacted-out history",
+        owner: CapabilityOwner::Shared,
+        enforced_by: "cli/storage.rs archive_compaction writes what a compaction drops before the snapshot moves (§19 P0); cli/session_tools.rs session_search/session_read read it back on a read-only handle with bounded output (§18 S1); agent decides when to look back",
+    },
+    Capability {
         name: "Secure coding (injection, escaping)",
         owner: CapabilityOwner::Shared,
         enforced_by: "runtime/bash.rs is_dangerous_command gate + prompt criteria; neither alone is sufficient",

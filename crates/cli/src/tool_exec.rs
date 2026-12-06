@@ -24,6 +24,8 @@ use tools::{todo_tool_spec, TodoLedger};
 
 use crate::config::{load_merged_mcp, McpServerConfig};
 use crate::interact::{QuestionOption, UserQuestioner};
+use crate::session_tools::{self, HistoryScope};
+use crate::SessionShared;
 
 /// Network-research availability for the web tools (roadmap C-1 联网三态):
 /// `On` = normal; `Off` = web tools removed from the advertisement and
@@ -125,7 +127,14 @@ impl ReadLedger {
             start_line,
             num_lines,
         };
-        let mut records = self.records.lock().expect("read ledger poisoned");
+        let mut records = self
+            .records
+            .lock()
+            // Poison recovery, not `expect`: the ledger's entries are mutually
+            // independent (the 工具入参校验缓存 family), so a panicked sibling
+            // cannot make a recovered guard lie — same idiom as
+            // `storage.rs::lock_state`.
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match records.get_mut(&key) {
             Some(record) if record.mtime == mtime && record.size == size => {
                 record.times += 1;
@@ -138,7 +147,14 @@ impl ReadLedger {
                 None
             }
             None => {
-                records.insert(key, ReadRecord { mtime, size, times: 1 });
+                records.insert(
+                    key,
+                    ReadRecord {
+                        mtime,
+                        size,
+                        times: 1,
+                    },
+                );
                 None
             }
         }
@@ -154,6 +170,10 @@ pub(crate) struct NativeToolExecutor {
     /// command or TUI keybind) without a runtime rebuild: the model sees the
     /// new tool advertisement on its very next request.
     web_access: Arc<AtomicU8>,
+    /// §18 S1: the active conversation's state, read by the session-recall
+    /// tools for the current conversation's id (the `session_read` default)
+    /// and archive location. Nothing is written through it here.
+    state: SessionShared,
 }
 
 impl NativeToolExecutor {
@@ -161,6 +181,7 @@ impl NativeToolExecutor {
         questioner: Option<Arc<dyn UserQuestioner>>,
         web_access_arc: Arc<AtomicU8>,
         todo: Arc<TodoLedger>,
+        state: SessionShared,
     ) -> Self {
         Self {
             // §26 P1: the ledger lives in `SessionState`, so the save path can
@@ -169,11 +190,19 @@ impl NativeToolExecutor {
             reads: ReadLedger::default(),
             web_access: web_access_arc,
             questioner,
+            state,
         }
     }
 
     fn web_enabled(&self) -> bool {
         WebAccess::from_u8(self.web_access.load(Ordering::Relaxed)).web_enabled()
+    }
+
+    /// `session_search` / `session_read` (§18 S1). The two identity fields are
+    /// copied off the shared state in one short lock; the history is then read
+    /// without holding it, so a concurrent save is never held up by a search.
+    fn run_session_tool(&self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+        session_tools::run(tool_name, input, &HistoryScope::of(&self.state))
     }
 
     fn run_ask_user(&self, input: &str) -> Result<String, ToolError> {
@@ -261,6 +290,9 @@ impl ToolExecutor for NativeToolExecutor {
         if tool_name == "read_file" {
             return self.run_read_file_ledgered(input);
         }
+        if matches!(tool_name, "session_search" | "session_read") {
+            return self.run_session_tool(tool_name, input);
+        }
         if !self.web_enabled() && matches!(tool_name, "web_search" | "web_fetch") {
             return Err(ToolError::new(format!(
                 "web access is {} for this session; use /web on to re-enable",
@@ -280,6 +312,10 @@ impl ToolExecutor for NativeToolExecutor {
         let mut tool_specs = tools::mvp_tool_specs();
         tool_specs.push(todo_tool_spec());
         tool_specs.push(tools::ask_user_tool_spec());
+        // §18 S1: recall over saved conversations. Read-only and local, so
+        // they are always advertised.
+        tool_specs.push(tools::session_search_tool_spec());
+        tool_specs.push(tools::session_read_tool_spec());
         tool_specs.push(tools::verify_graphics_tool_spec());
         // The web pair rides the 联网三态 switch: filtered out entirely when
         // the session runs with web access off/local.
@@ -319,7 +355,8 @@ impl ToolExecutor for NativeToolExecutor {
         // Pure reads, searches and a network fetch mutate no workspace state, so
         // several may overlap. bash and write/edit/patch/generate_image touch the
         // workspace, todo_write mutates the shared ledger, and ask_user needs the
-        // terminal; each must run alone.
+        // terminal; each must run alone. The session-recall tools only read the
+        // saved history (§18 S1).
         matches!(
             tool_name,
             "read_file"
@@ -330,6 +367,8 @@ impl ToolExecutor for NativeToolExecutor {
                 | "verify_graphics"
                 | "web_fetch"
                 | "web_search"
+                | "session_search"
+                | "session_read"
         )
     }
 
@@ -390,9 +429,10 @@ impl AgentToolExecutor {
         questioner: Option<Arc<dyn UserQuestioner>>,
         web_access_arc: Arc<AtomicU8>,
         todo: Arc<TodoLedger>,
+        state: SessionShared,
     ) -> Self {
         Self {
-            native: NativeToolExecutor::new(questioner, web_access_arc, todo),
+            native: NativeToolExecutor::new(questioner, web_access_arc, todo, state),
             mcp,
         }
     }
@@ -863,15 +903,17 @@ mod read_ledger_tests {
     use std::sync::Arc;
 
     fn executor() -> NativeToolExecutor {
-        NativeToolExecutor::new(None, Arc::new(AtomicU8::new(0)), Arc::new(tools::TodoLedger::new()))
+        NativeToolExecutor::new(
+            None,
+            Arc::new(AtomicU8::new(0)),
+            Arc::new(tools::TodoLedger::new()),
+            crate::storage::new_session_state(),
+        )
     }
 
     fn temp_file(tag: &str, content: &str) -> String {
-        let path = std::env::temp_dir().join(format!(
-            "hf_read_ledger_{}_{}.txt",
-            std::process::id(),
-            tag
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hf_read_ledger_{}_{}.txt", std::process::id(), tag));
         std::fs::write(&path, content).expect("write temp file");
         path.to_string_lossy().into_owned()
     }

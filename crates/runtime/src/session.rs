@@ -313,6 +313,48 @@ impl Session {
         Ok((session, outcome))
     }
 
+    /// Rebuild a session from its segment alone. The snapshot was never written
+    /// — every save failed, or the process died before the first turn ended —
+    /// but a segment that starts at base 0 *is* the whole transcript. The
+    /// metadata a snapshot would carry (runtime, model, task ledger) is absent
+    /// and stays at its default.
+    ///
+    /// The caller must write the snapshot out before anything reopens the
+    /// segment: the segment is the only copy until then, and a writer opened
+    /// against the rebuilt length would reset it.
+    ///
+    /// # Errors
+    /// Fails when the segment is missing or unreadable, its header cannot be
+    /// parsed, or it does not start at base 0 (it extends a snapshot nobody
+    /// has, so its tail cannot be placed). A torn final record degrades to
+    /// [`SegmentRead::Truncated`] exactly as in [`Self::load_with_segment`].
+    pub fn from_segment_alone(path: impl AsRef<Path>) -> Result<(Self, SegmentRead), SessionError> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path.with_extension("jsonl"))?;
+        if text.trim().is_empty() {
+            return Err(SessionError::Format("session segment is empty".to_string()));
+        }
+        let (messages, dropped) = parse_segment(&text, 0).map_err(|reason| {
+            SessionError::Format(format!("segment cannot stand alone: {reason}"))
+        })?;
+        if messages.is_empty() {
+            return Err(SessionError::Format(
+                "session segment has no messages".to_string(),
+            ));
+        }
+        let mut session = Self::new();
+        let appended = messages.len();
+        session.messages = messages;
+        let outcome = match dropped {
+            Some(dropped_bytes) => SegmentRead::Truncated {
+                appended,
+                dropped_bytes,
+            },
+            None => SegmentRead::Applied { appended },
+        };
+        Ok((session, outcome))
+    }
+
     /// Rebuild a session from a parsed JSON value: an object with a `version`
     /// and a `messages` array.
     ///
@@ -1331,5 +1373,75 @@ mod tests {
 
         assert_eq!(segment, SegmentRead::Absent);
         assert_eq!(loaded, session);
+    }
+
+    // -- journal-only recovery ------------------------------------------------
+
+    /// The snapshot was never written; a base-0 segment IS the transcript.
+    #[test]
+    fn segment_alone_rebuilds_a_journal_only_session() {
+        let path = unique_temp_path("alone");
+        write_segment(
+            &path,
+            0,
+            &[
+                ConversationMessage::user_text("one"),
+                ConversationMessage::assistant(vec![ContentBlock::Text {
+                    text: "two".to_string(),
+                }]),
+            ],
+        );
+        let (session, read) =
+            Session::from_segment_alone(&path).expect("a base-0 segment rebuilds whole");
+        cleanup(&path);
+
+        assert_eq!(read, SegmentRead::Applied { appended: 2 });
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0], ConversationMessage::user_text("one"));
+    }
+
+    #[test]
+    fn segment_alone_refuses_a_segment_that_extends_a_missing_snapshot() {
+        let path = unique_temp_path("alone-offset");
+        write_segment(&path, 3, &[ConversationMessage::user_text("tail")]);
+        let error =
+            Session::from_segment_alone(&path).expect_err("base 3 cannot be placed on nothing");
+        cleanup(&path);
+
+        assert!(
+            error.to_string().contains("cannot stand alone"),
+            "the error says why: {error}"
+        );
+    }
+
+    #[test]
+    fn segment_alone_errors_when_the_journal_is_missing() {
+        let path = unique_temp_path("alone-absent");
+        let error = Session::from_segment_alone(&path).expect_err("no journal, nothing to build");
+        assert!(matches!(error, SessionError::Io(_)));
+    }
+
+    /// A torn final record degrades exactly like `load_with_segment`: complete
+    /// records survive, only the unterminated tail is dropped.
+    #[test]
+    fn segment_alone_keeps_complete_records_of_a_torn_tail() {
+        let path = unique_temp_path("alone-torn");
+        let good = serde_json::to_string(&ConversationMessage::user_text("one"))
+            .expect("message should serialize");
+        let torn = r#"{"ts": 1, "message": {"role":"user""#;
+        let body =
+            format!("{{\"base\": 0, \"version\": 2}}\n{{\"ts\": 1, \"message\": {good}}}\n{torn}");
+        fs::write(segment_path(&path), body).expect("segment should write");
+        let (session, read) = Session::from_segment_alone(&path).expect("complete records build");
+        cleanup(&path);
+
+        assert_eq!(
+            read,
+            SegmentRead::Truncated {
+                appended: 1,
+                dropped_bytes: torn.len()
+            }
+        );
+        assert_eq!(session.messages.len(), 1);
     }
 }

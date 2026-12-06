@@ -318,6 +318,58 @@ pub fn ask_user_tool_spec() -> ToolSpec {
     }
 }
 
+/// Session-recall tools (roadmap §18 S1): the agent's read-only window onto
+/// the user's saved conversation history. Execution lives in the CLI layer —
+/// the history store and the compaction archive are CLI-owned storage — so
+/// this crate owns only the wire specs, the same split as `ask_user`.
+#[must_use]
+pub fn session_search_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "session_search",
+        description: "Search the user's saved conversation history and return matching snippets, each with the conversation it belongs to and its position there. Covers every heartflow session saved on this machine, including messages that were later compacted out of a session. Use it to recall what was discussed, decided or attempted before — in this or an earlier session — instead of guessing or asking again. The query is matched as one literal phrase, not as separate keywords, so search a distinctive word or short phrase. Hits are listed most recent conversation first and, inside one, oldest message first. Read the surrounding exchange afterwards with session_read.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                "session_id": {
+                    "type": "string",
+                    "description": "Restrict the search to one conversation. Omit to search every conversation."
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// `session_read` spec: one page of a saved conversation, oldest first.
+#[must_use]
+pub fn session_read_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "session_read",
+        description: "Read part of a saved conversation, oldest first: the user's messages, the assistant's replies, and each tool call with its result. With no session_id it reads the current conversation. A long conversation may have had its earlier part compacted out of the current transcript; that history is kept and is read with source=\"archive\", so work you can no longer see in your context can be recovered here. Set compact=true to skim many messages as one line each. Each page reports the offset to pass next.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Conversation to read; its id appears in session_search and session_read output. Omit for the current conversation."
+                },
+                "source": {
+                    "type": "string",
+                    "enum": ["live", "archive"],
+                    "description": "live (default) reads the conversation's current transcript; archive reads the earlier messages a compaction removed from it."
+                },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "compact": { "type": "boolean" }
+            },
+            "additionalProperties": false
+        }),
+    }
+}
+
 /// Structural check for model-generated graphic files: magic bytes for real
 /// images, XML parsing for SVG, tag balance for HTML.
 #[must_use]
@@ -342,14 +394,15 @@ pub fn verify_graphics_tool_spec() -> ToolSpec {
 pub fn web_fetch_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "web_fetch",
-        description: "Fetch a URL over HTTP(S) and return its text as lightweight markdown (headings, list items, and links preserved as [text](url), not one flattened line). Use to read documentation, APIs, or web pages when you need external information. Non-http(s) URLs and private/loopback/cloud-metadata hosts are refused for safety. Long pages are selected by blocks, not head-truncated: pass `query` (what you want from this page) so the surviving blocks are the ones that match it; the document's opening and ending always survive. Set raw=true for the untransformed body. Successful fetches are cached with a TTL (search pages 30 min, docs/API 7 days, others 6 hours) — pass refresh=true to force the wire; robots.txt is honoured, same-host requests are paced, and 429/502/503/504 back off automatically honouring Retry-After.",
+        description: "Fetch a URL over HTTP(S) and return its text as lightweight markdown (headings, list items, and links preserved as [text](url), not one flattened line). Use to read documentation, APIs, or web pages when you need external information. Non-http(s) URLs and private/loopback/cloud-metadata hosts are refused for safety; sites on the blocked list fail with their reason. Long pages are selected by blocks: pass `query` (what you want from this page) so the surviving blocks are the ones that match it — if nothing matched, the report says so instead of pretending the query steered it. A truncated report names `nextOffset`; fetch the same URL again with offset=<nextOffset> for the next part (query keeps biasing page one, later pages are plain windows). A cached reply says so in its text with its age; pass refresh=true to force the wire. Set raw=true for the untransformed body. Successful fetches are cached with a TTL (search pages 30 min, docs/API 7 days, others 6 hours); robots.txt is honoured, same-host requests are paced, and 429/502/503/504 back off automatically honouring Retry-After.",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "url": { "type": "string" },
                 "raw": { "type": "boolean" },
                 "query": { "type": "string" },
-                "refresh": { "type": "boolean" }
+                "refresh": { "type": "boolean" },
+                "offset": { "type": "integer", "minimum": 0, "description": "block to start from on a truncated page; use nextOffset from the previous report" }
             },
             "required": ["url"],
             "additionalProperties": false
