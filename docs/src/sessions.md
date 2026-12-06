@@ -8,6 +8,19 @@
 
 因为库是从 JSON 派生的缓存，`hf doctor` 会对其跑一次结构体检（只读、非破坏）：默认用完整的 `PRAGMA integrity_check`，仅当库超 64 MiB 才降级为 `quick_check`。检出损坏时不会静默改数据，而是提示"JSON 转录仍为权威，删除 `heartflow.db` 即会在下次保存时重建检索索引"。
 
+## 压缩归档与回溯工具（§19 P0、§18 S1）
+
+上下文压缩会把较早的消息移出工作上下文。移出之前，这些消息先脱敏写入 `~/.heartflow/sessions/archive/<id>/NNNN.json`（每次压缩一份，`manifest.jsonl` 是索引），只增不改；从会话树外恢复的快照，归档写在快照旁的 `archive/` 下。历史库镜像只保留会话的现行转录，压缩后整体重写，所以被压掉的消息只在归档里。
+
+agent 可以自己回溯这些历史，不必靠用户转述：
+
+- `session_search(query, limit?, session_id?)`：在全部已保存会话里按短语做字面检索，现行转录与压缩归档都覆盖。命中带会话 id、位置和匹配处的上下文。默认 10 条，最多 50 条，输出封顶 6000 字符。
+- `session_read(session_id?, source?, offset?, limit?, compact?)`：按会话从头分页读，每条带位置和角色，工具调用及其结果照原样呈现。省略 `session_id` 读当前会话。`source="archive"` 读被压缩掉的更早历史；`compact=true` 把每条压成一行，适合先略读再细读。默认 20 条，最多 100 条，输出封顶 12000 字符。
+
+两个来源的位置编号各自独立：`live` 沿用现行转录的消息序号，也就是检索命中给出的位置；`archive` 是归档内的序号。两个工具都只读，历史库按次以只读句柄打开，在 read-only、plan、spec 模式下同样可用。
+
+`session_search` 覆盖本机所有项目的会话，命中的历史内容会作为工具结果发给当前 provider。
+
 ## 恢复会话
 
 ```bash

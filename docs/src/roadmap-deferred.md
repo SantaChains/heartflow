@@ -350,3 +350,59 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 回退与迁移。GUI 是独立项目，回退不影响 heartflow。若 ACP 适配失败，可临时用 `hf prompt --jsonl` 做只读展示型 GUI，但不得绕过权限请求直接执行工具。无数据迁移。
 
 来源（2026-11-28 核实）。crates.io gpui 0.2.2 页面（发布日期、2024 edition、Apache-2.0、仓库链接）；gpui.rs 官网（"GPUI is tied to Zed" 声明、平台文档入口）；ACP 官网 protocol/v1/overview（基线方法、可选方法、`session/update` 覆盖内容、绝对路径与 1-based 行号约束）；§20 归档节的既有判决；heartflow 分层边界见根 AGENTS.md。本机 `gitmine` 目录枚举未发现 ferrous 仓库。
+
+### 37. 2026-12 外部项目扫描：未入册候选名录（2026-12-03 网络调研批次，只记录不执行）
+
+对 §10.9 CLI agent 全景研读（2026-10-24）的 2026-12 续篇：按 heartflow 活跃战线分组，扫出**此前从未入册**的项目与判据源。诚实声明：本节全部条目**未克隆、未源码核实**，除 LLMLingua（MIT，§34 批次已核实）外许可证均未核实；任何一条要升级为深研批次，先克隆再对 HEAD 核实行号与许可证（§33/§34 六仓的核实流程为范本），衍生代码须过根 NOTICE。本地 `gitmine/` 已有而本节未提的仓（SillyTavern、nvim 系、beat-ai 等）与本仓战线无直接映射，不记。
+
+#### 37.1 Windows agent 沙箱（对应 §10.9 的「Windows 侧对策另研」悬置项）
+
+- **Codex Windows sandbox**（OpenAI 官方博客《Building a safe, effective sandbox to enable Codex on Windows》）：**AppContainer**（Windows 原生能力隔离模型）落地 agent 沙箱的一手工程记录。codex 本就是本仓重点借鉴仓（archive + gitmine 双份），其 Windows 沙箱是 §10.9 记录的 macOS Seatbelt/Linux Landlock 之外的第三块拼图，恰好填 hf（Windows-first，bash 裸跑 + 风险分级器只是应用层防线）的空白。
+- **Microsoft Execution Containers (MXC)**（Windows Blog，2026-10-07）：微软官方「policy-driven containment for AI agents」——比 AppContainer 更高层的官方封装，2026-10 新事物，路线图此前完全未提。若立项，先读 MXC 是否可直接消费，再考虑裸 AppContainer。
+- **AgentPatterns.ai《Windows Sandboxing for Coding Agents》**：指出 AppContainer / Windows Sandbox / MIC 各自单独都不够的实操缺口，给出**合成 SID + write-restricted token** 组合模式（写访问检查 + 读兼容，正是编码工具「能读不能写」的语义）。
+- **Kilo Code issue #11542**（开源 agent 的 Windows 沙箱实现讨论）：开源同行在真实代码里的 SID 限制实操与坑名录。
+- 价值判断：若立项走「§29.1 风险分级器（应用层）→ 沙箱（内核层）」纵深防御批次，判据顺序 = MXC 文档 → Codex 博客 → Kilo 实操；Kilo 的 Apache 系许可证（待核实）对移植友好。
+
+#### 37.2 规格驱动开发（对应 C-1 `/spec` 模式的业界参照）
+
+- **GitHub spec-kit**：规格先行工具包，「constitution → specify → clarify → plan → tasks → implement」递进阶段 + 门控检查，企业级严格派。与 hf `/plan`//spec` 的「研究先行 → 三选确认 → approve 执行」任务环同构，差异在**constitution 层**（项目级不变量文件，带验证语义——比 AGENTS.md 祈使句硬）与「机器可读规格 + 契约测试闭环」。
+- **OpenSpec（Fission-AI）**：轻量派，`/opsx` 三步工作流，宣称适配 25+ AI 编码助手——多助手适配面（slash 命令投影）对 hf 的模式文档面有参照价值。
+- 生态提名（未深查）：BMAD-METHOD、Kiro Spec。
+- 价值判断：hf `/spec` 若升级（如加 constitution 档或机器可读 spec 格式），spec-kit 的阶段门控语义是首要判据源；不集成，判据借鉴。
+
+#### 37.3 网页抓取与正文提取（对应 §28 余项「有界 BFS crawl」与 §34 P1 DOM 判据）
+
+- **Crawl4AI**：开源自托管爬虫，LLM-ready Markdown 输出 + 结构化抽取，**原生 MCP 协议支持**（可直接当 hf 的远程 MCP 挂）；弱点是 JS 重站点。§28 余项的 BFS crawl 若做，其爬取纪律（深度/广度/预算/politeness 默认值）是现成判据。
+- **Firecrawl**：JS 重站点强项，同输出 Markdown。**许可证未核实且社区信息提示偏 copyleft（AGPL 系风险）——只可作外部服务或判据源，禁止移植代码**（NOTICE 纪律红线）。
+- 三方对比判据源：pkgpulse《Crawl4AI vs Firecrawl vs Apify》（2026），列 JS 渲染、代理轮换、RAG 管线适配。
+- 价值判断：hf 的 web_fetch 护栏（§28 P1）已自足；这两者是「若做站点级 crawl」时的判据与（Crawl4AI 的）可选 MCP 现成件，不是集成目标。
+
+#### 37.4 记忆系统对照名录（对应 §33 P2；§33 已裁决「不引向量库」，此处只作召回质量对标）
+
+- **cognee**（对话/文档 → 语义记忆节点+边的知识图谱派）、**Zep/Graphiti**（时序知识图谱层）、**Memobase**（跨工具记忆连续性，开源阵营里被评「架构上更有趣」）、**MemOS**（记忆操作系统派）、**Hindsight**（vectorize 2026 榜单高位）。
+- 学界动态：ICLR 2026 设 MemAgents 专场（LLM agentic systems 的 memory）；mem0 官方《State of AI Agent Memory 2026》与 LoCoMo 基准（dexto 对比文提及）可作 §33 P2 top-K 注入的召回质量对照基准。
+- 价值判断：全部**不集成**（§33 判决：FTS5 关键词候选 + 四操作已够用，embedding 待 C-2 实验结果）；记录用途 = §33 P2 落地后有对照物可比召回质量，避免自说自话。
+
+#### 37.5 压缩选型补遗（§34 P2 已引 LLMLingua/RECOMP 思想）
+
+- **LLMLingua-2**（microsoft/llmlingua，MIT——§34 批次已核实同仓许可证）：把压缩形式化为 **token 分类**（GPT-4 蒸馏到 BERT 级小模型），任务无关、有忠实度保证、2-5x 压缩——比 LLMLingua-1 的 perplexity 删除更适合「判断哪块该留」的判据借鉴；hf 的块级选择（§34 P0）是它的句子级粗粒度版。
+- 同族提名：selective-context（perplexity 过滤）、AAAI 2025 attention-based 压缩。
+- 价值判断：hf 不引 Python 模型运行时；只在 §34 P2「fallback 择优」需要第二判据时借鉴其「分类式保真」思想。
+
+#### 37.6 Agent harness 新面孔（§10.9 全景的 2026-12 增量）
+
+- **Crush**（charmbracelet 出品，Go/bubbletea——charm 系 TUI 视觉与 hf §36 视觉语言调研同源可对照）、**Plandex**（plandex-ai，终端大型多文件计划执行，与 hf /plan 任务环同赛道）、**gptme**、**Amp**（Sourcegraph）、**Kilo Code**（VS Code 系但 Windows 沙箱议题活跃，见 37.1）。
+- 目录与横评判据源：Bernstein（bernstein.run/compare，CLI agent adapter 全景）、dev.to《Coding CLIs in mid-2026》（约 30 工具横评，「the harness is everything」论点与 hf 定位同频）。
+- 价值判断：只记录。已深读八仓（codex/opencode/goose/pi/gemini/aider/kimi-code/jcode）的差异度覆盖已高；下一个克隆谁由「Rust/Go 源码可得性 × 与已读仓差异度」裁决，Crush 与 Plandex 排前。
+
+#### 37.7 本地未入册仓（gitmine 已有克隆，零成本可研）
+
+- **system-prompts-and-models-of-ai-tools**：各家 agent（Claude Code/Codex/Cursor 等）真实系统提示词合集——§25 系统提示词 v2 的一手参照，比二手转述可靠；本地已有克隆，是全名录里唯一零克隆成本的条目。**2026-12-05 已升级为实证**（四家样本对照 hf v1，全文见 designs-pending §25 末「同行提示词一手对照」）：该仓 **GPL-3.0**——只可提炼结构与原则，禁止逐句移植文字；快照停在 2026-01-21，现状结论须以各仓当前 HEAD 为准。
+- **browser-tools-mcp / chrome-mcp-server**：MCP 形态的浏览器工具面——C 组「Browser use / computer use」候选若立项，这两仓是现成判据源（工具面切分、截图/交互事件设计）。
+- **SillyTavern**：persona/角色卡生态——§33 persona 区弱相关，只提名不排期。
+
+#### 37.8 明确不做
+
+- **付费/需 key 检索 API**（Tavily、Brave Search API、Exa、Serper）：hf `web_search` 是免 key 路线（ddg/bing/searxng 已落地），需 key 引擎与定位不符——只在此留名录，不接线。
+- **记忆图谱集成**（cognee/Zep/MemOS 全家）：§33 裁决不变，37.4 只作对照。
+- **Firecrawl 代码移植**：copyleft 风险，见 37.3。

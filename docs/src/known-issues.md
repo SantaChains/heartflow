@@ -105,6 +105,107 @@
 - **登记日期**：2026-11-30
 - **状态**：✅ 已修复（2026-11-30，同日批次，用户准予）：`TodoLedger::status_of(id)` 改为 `task_status(id, content)` 双匹配——id 命中但内容不一致即视为未找到，完成校验保守失败而不复用模型重写清单的位置 id。plan 任务环（`plan.rs`）两处调用同步更新。代码级复现 = 单测 `a_rewritten_list_cannot_credit_another_task`（plan 种子 t1 后模型整体重写清单、无 id，位置 t1 落在别的已完成任务上——修复后 paired 查询返回 None，校验失败而非错判完成）。真机 plan 批次陪测待用户。
 
+## KI-009 · web_search 把 web_fetch 读不了的站点链接照常报给模型
+
+- **现象**：中文查询的搜索结果里知乎等站点占比高，`web_search` 原样融合输出；模型逐条 `web_fetch` 后才在 robots 层被拒。
+- **环境·复现**（2026-12-05，本机经 hf 自有路径）：临时集成测试直接调 `tools::web_search` 与 `tools::web_fetch`（已删）。3 条中文查询共 29 条命中，知乎 5 条（问答 3、专栏 2，17%）；另 2 条查询各 9 条命中里都有 2 条知乎；对题的「rust 所有权」结果页前 5 条里有 2 条知乎专栏。`web_fetch("https://www.zhihu.com/question/624623198")` 返回 `blocked host for safety: robots.txt disallows /question/624623198 on www.zhihu.com`。微信公众号、小红书、微博、www.linkedin.com 的 robots.txt 同为整站 Disallow。
+- **影响**：默认 8 条结果里约 1 到 3 条抓不了，每次搜索浪费 1 到 3 次工具调用；两个工具自相矛盾，一个给链接，一个拒绝。
+- **根因核实（2026-12-05，代码实证）**：`search.rs:90-169` 的 `search_with` 与 `fuse.rs:98` 的 `fuse` 没有任何主机级策略，结果集不感知抓取侧的可读性；抓取侧只有 robots 一道检查（`web.rs:574-580`）。
+- **修复（2026-12-06）**：新增 `crates/tools/src/site_policy.rs` 种子表（zhihu/mp.weixin/xiaohongshu/weibo/linkedin=Wall，douyin=Shell，toutiao=Wall），匹配「等于条目或以 `.条目` 结尾」；`HEARTFLOW_WEB_BLOCKED_SITES` 只增不减，非法条目进 note 不阻断。`search_with` 在融合前对每个引擎列表 retain（名次只对存活者递增），报告新增 `excluded`（条目→唯一 URL 数）与 note 说明；`web_fetch` 在解析之后、SSRF 与缓存查询之前拒绝，错误文案带下一步。离线测试：种子匹配/单主机条目/IP 拒绝/融合前剔除计数/抓取拒绝（不触网）。
+- **登记日期**：2026-12-05
+- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+
+---
+
+## KI-010 · web_fetch 对 JS 挑战页与空壳页返回假成功，检查页还被缓存
+
+- **现象**：status 200，正文为空或只有一句浏览器检查提示，报告照常成功返回，没有任何可读性标记。
+- **环境·复现**（2026-12-05，本机经 hf 自有路径）：`https://www.douyin.com/` 返回 200、正文 0 字符（curl 看到响应带 `Set-Cookie: __ac_nonce=…`，是抖音的 JS 挑战）；`https://www.toutiao.com/` 返回 200、标题「今日头条」、正文 0 字符；`https://juejin.cn/rust` 被 302 到 `/`，返回 200、标题「稀土掘金」、正文 0 字符；`https://linkedin.com/robots.txt` 返回 200、text/html、123 字符的「Checking your browser before accessing linkedin.com … Click here if you are not automatically redirected after 5 seconds.」。
+- **影响**：模型拿到「成功加空」无从判断是页面没内容还是被拦，容易报成「页面为空」。检查页正文非空，按成功写盘缓存 6 小时，`refresh` 之前一直返回同一张检查页。robots.txt 取到检查页时，`parse_robots` 读不出规则，按放行处理。
+- **根因核实（2026-12-05，代码实证）**：`web_fetch`（`web.rs:632-696`）只区分是否 2xx，不做正文体检；缓存条件只有 `ok_status && !over_cap` 加非空文本（`web.rs:425`、`:675`）。
+- **修复（2026-12-06）**：`body_sanity`（web.rs，纯函数）五类判定——binary（content-type 非文本类或正文含 NUL，PDF 点名未支持）、undecodable（替换符 >5%）、challenge/login（可见文本 <600 字符命中标记，挑战标记先于空壳判定）、empty（2xx HTML 可见文本 <80 字符判 JS 空壳）；落点 `WebFetchReport.unreadable`（None 不序列化），命中者一律不缓存。缓存命中回复正文前缀宣告 age 与 refresh 提示。测试：五类 fixture 各一，长页面含「登录/验证码」不误判，可读页面不标。
+- **登记日期**：2026-12-05
+- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+
+---
+
+## KI-011 · Bing 引擎离题应答没有护栏，无代理的境内网络下直接成为唯一结果
+
+- **现象**：SERP 标题回显的查询是完整的，结果却与查询无关，或只对应查询的第一个词。
+- **环境·复现**（2026-12-05，本机代理未生效、出口在境内，ddg 超时后只有 bing 应答；8 个不同查询，2 个对题）：`rust tokio` 在 `count=25`、`count=10`、不带 `count` 三种参数下分别拿到牛津 Bioinformatics 期刊页、拼多多开放平台登录页、通用 Rust 首页；`rust 所有权 借用检查器 原理`、`Rust异步编程教程`、`rust 所有权 生命周期` 拿到同一组通用 Rust 页；`如何系统学习分布式系统` 拿到「如何」的百科词条与歌词解析，并夹带一条成人内容的知乎问题；`大模型 agent 工具调用 是怎么实现的` 拿到「大」字词典。对题的是 `rust 所有权` 与 `分布式系统 学习路线`。
+- **影响**：模型拿到看似可信的无关链接并据此抓取作答。境内无代理的用户恒定走这条路径，因为 ddg 不可达。中性查询里出现成人内容，而 Bing 请求没有带安全搜索参数。
+- **疑点·待查位置（假设，未核实）**：Bing 侧为何降级没有查明，最可能的假设是对无 cookie 客户端的软性降级。已实测排除 hf 自己的两种嫌疑：去掉 `count` 后离题依旧；`mkt=zh-CN` 对对题查询的结果无差别。hf 侧的缺口是确定的：`parse_bing`（`engines.rs:232-289`）只校验 `id="b_results"` 容器存在，`search_with` 不做相关性判断。
+- **修复（2026-12-06）**：`search_with` 增相关性护栏——词项按空白切分小写，拉丁词项取前 5 字母前缀匹配、CJK 整串子串，命中率按「该引擎任一条的标题/摘要/URL 含词项」计，≤1/2 判离题；另有对题引擎时离题引擎不进融合、列入 `failed`（写明 n/m 命中），全部离题时结果照给、note 置顶说明，不进冷却闸门。Bing 请求形状对齐：`Accept-Language` 随查询脚本（CJK→zh-CN）、`adlt=moderate`、去掉 `count`；`bing.com/ck/a?u=a1<base64url>` 追踪链接解包为真实目标（www/cn 两主机）。不做会话 cookie 伪造。测试：离题让位/全部离题保结果/解包三例。
+- **登记日期**：2026-12-05
+- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+
+---
+
+## KI-012 · web_fetch 的重定向链不逐跳检查，内网跳转的请求先发出再被拒
+
+- **现象**：robots 只检查初始 URL，SSRF 只在最终 URL 上事后复检一次，中间跳转不检查。
+- **环境·复现**：纯代码审计（2026-12-05），未做真机复现。`web.rs:55` 的重定向策略是 `Policy::limited(5)`，跳转在 `send()` 内自动完成；`:574-580` 的 robots 检查用的是初始 URL；`:620-624` 只在响应返回后对 `final_url` 补一次 `ensure_public`。
+- **影响**：公开页面 302 到内网或云元数据地址时，hf 会先对内网地址发出 GET，再丢弃响应，属于盲 SSRF；链路若以内网为中间跳转、公网为终点，连报错都没有。robots 同理，跳到整站 Disallow 的主机时请求照发。designs-pending §28 的现状段写的是「每次重定向后复检」，与实现不符。
+- **根因核实（2026-12-05，代码实证）**：reqwest 自动跟随与检查时序错位，检查发生在请求之后。
+- **修复（2026-12-06）**：直接落地 P1——`web_fetch` 的客户端改 `redirect::Policy::none()`，自写逐跳循环（上限 5 跳，`Url::join` 支持相对 Location），每一跳在发送前过站点策略、`ensure_public`、robots 三道检查并按新主机限速；cookie 头按跳构建，Set-Cookie 逐跳收集。reqwest 回调跑在运行时线程做不了阻塞 robots 请求，故不走回调。「内网跳转先发出再被拒」的窗口就此关闭。逐跳行为由真机冒烟覆盖（离线无法起多跳服务）。
+- **登记日期**：2026-12-05
+- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；重定向逐跳真机冒烟待陪测）
+
+---
+
+## KI-013 · 非 UTF-8（GBK、GB2312）页面以乱码返回并缓存
+
+- **现象**：声明 GBK 的页面，正文与标题变成替换符，报告为成功。
+- **环境·复现**（2026-12-05，本机经 hf 自有路径）：`https://www.pconline.com.cn/` 的响应头是 `text/html` 不带 charset，页面 meta 声明 `charset=gbk`；hf 抓回 status 200、50,821 字符，其中 8,721 个是 U+FFFD（17.2%），标题乱码，并按成功缓存 6 小时。抽样 15 个主流中文站点：13 个 UTF-8、1 个 GBK、2 个不可达。发布版与测试构建是同一条解码路径，不受 reqwest 解压特性差异的影响。
+- **影响**：面向中文站点的抓取有一小部分稳定产出废文本，乱码进上下文还白耗 token。
+- **根因核实（2026-12-05，代码实证）**：`web.rs:650` 对响应字节一律 `String::from_utf8_lossy`，不读 Content-Type 的 charset，也不读 `<meta charset>`。`chardetng` 与 `encoding_rs` 是 runtime 的直接依赖，tools 没有用到。
+- **修复（2026-12-06）**：`decode_body`（web.rs）按权威序解码：Content-Type 的 charset 参数 → BOM → 前 1024 字节的 `<meta charset>` → 严格 UTF-8 → `chardetng` 嗅探 + `encoding_rs` 解码（与 runtime `read_text` 同惯例）；tools 把 chardetng/encoding_rs 声明为直接依赖（已在依赖图，零新增下载）。`raw=true` 同链。测试五个样本：header charset（GBK）、meta charset、BOM 压过一切、纯 UTF-8 逐字节、无声明 GBK 嗅探还原。
+- **登记日期**：2026-12-05
+- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+
+## KI-014 · 回合结束后的会话保存自锁，界面永久挂起且不落盘（2026-12-01 起）
+
+- **现象**：任一回合结束后（成功、撞步数上限或失败都一样），界面停在摘要行之后不再出现提示符，按键无反应，只能关终端；会话快照、历史库镜像、压缩归档都没有写入，磁盘上只剩 journal 追加段。
+- **环境·复现**（2026-12-05）：发布版 `hf.exe`（当日 09:50 构建），`hf prompt "Reply with the single word OK."`：模型 1.3 秒答完，usage 行与 brief 摘要行都已打印，随后进程不再退出，75 秒后被 timeout 终止（exit 124）；`~/.heartflow/sessions` 下只多出 journal，没有 `.json`。真实会话四例同型：`1796120202470-10116`、`1796137631050-10816`（12-01）与 `1796435803014-6688`、`1796440249166-10840`（12-05）都只有 `.jsonl` 没有 `.json`，`sessions` 表查不到，journal 段至今仍是完整正文而未被重置成头部。
+- **影响**：自 9f5b97b 起 REPL 与 TUI 每个回合结束后都挂起；一个回合的工作无法保存，无法 `/sessions` 找回，无法 `--resume`。`hf prompt --quiet/--json`、`/save`、ACP 的保存路径共用同一函数，同样受影响。此前把「每次到这就卡住」归因于模型长思考（designs-pending §35），属误判。
+- **根因核实（2026-12-05，代码实证）**：`storage.rs:244` 的 `let guard = lock_state(state)` 把会话锁持有到函数结束，`:250` 的 `current_session_id(state)` 内部再次 `lock_state(state)`（`:942-947`）。标准库 Mutex 不可重入，同线程重复加锁即永久阻塞。这两行由 9f5b97b（2026-12-01 13:11）引入，其下的 `current_session_id` 是 9 月的老代码；调用链上其余取锁都是单语句临时守卫，只有这一处跨语句持有。现有测试没有覆盖 `save_session`，否则套件会挂起。
+- **修复（2026-12-06）**：`save_session` 拆出可注入目录的 `save_session_in`，死锁守卫改单语句临时；回归测试 `saving_a_session_completes_without_deadlocking` 独立线程 20 秒 deadline（旧代码超时，新代码 0.01s 过）。同类审计两轮启发式扫描（具名守卫存活期对同 state 的任意调用 + match/if-let 审查对象），全仓仅此一处真问题。另加 debug 构建绊线：`lock_state` 返回的 `StateGuard` 在 debug 下记录本线程持有状态，二次取锁立即 panic 点名原因（release 零簿记），绊线本体有测试。**journal-only 会话恢复**同批落地：`Session::from_segment_alone`（base 0 段即全文）接入 `load_saved_session`（加载即物化快照）与 `list_sessions`（无快照的段进列表）；四个丢失会话（152+155+164+6=477 条消息）已真机找回并验证可再加载。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+
+---
+
+## KI-015 · 每回合 64 步上限静默叫停，长任务无任何交付
+
+- **现象**：模型连续调用工具、不输出正文的长回合，到第 64 次请求后被 hf 自己结束，没有答复、没有交付物，只有一行暗色提示；随后界面挂起（KI-014），提示里写的「send a follow-up to continue」无法执行。
+- **环境·复现**（2026-12-05 回溯三个真实会话）：`10116`、`10816`（12-01，「分析一下项目」）与 `6688`（12-05，「搜索总结一下最新的nvim操作和教程.做一个面向熟悉者精深操作的教程.」）的模型请求数都恰好是 64，工具调用分别为 87、90、99 次，assistant 正文合计 1 条（前两个会话为 0）。`6688` 历时 6 分 28 秒，读完了本地的 0.12 news、LSP、vim.pack 等文档，但一个字的教程都没写出来。
+- **影响**：调研类任务在默认配置下必然失败。模型不知道预算存在，无法安排收尾；用户看不到步数进度，判断不了还剩多少；上限触发后没有强制收尾，已有材料全部作废。
+- **根因核实（2026-12-05，代码实证）**：`conversation.rs:1186` 在第 65 次迭代开始时判断 `iterations > max_iterations`（默认 64，`:992`），发一条 `AgentEvent::Truncated` 后 `break`，按成功返回。REPL 把 `Truncated` 渲染成暗色的 `· turn truncated (…)`（`turn.rs:216-238`），与滚动中的 `· tool N` 行同一视觉权重。全程没有向模型注入任何预算信息。
+- **修复（2026-12-06）**：四件全落地。①模型侧预警：剩余 ≤8 步起每请求的系统提示追加独立一块（独立块保 prompt cache 前缀），末步明确要求不再调工具直接写收尾；②上限命中后多发一次**不带工具**的收尾请求（`wrap_up_after_step_budget`），回复作为普通助手消息落盘，只有 Ctrl+C 传播，失败保住软着陆；token 预算截停不加收尾（那是花费上限）；③界面一等状态：`TurnSummary.stop` 带类型，REPL 用 error 色 `■` 停止行（含 continue 与调大预算指引），TUI 全强度入转录+状态栏，JSONL `done` 事件新增 `stop` 字段，回合摘要 `next` 带 `[stopped by the step budget…]` 标记；④上限可配：`[turn] max_iterations`（坏值跳过、0 拒绝）+ `HEARTFLOW_MAX_ITERATIONS` env，解析在 `build_runtime_with_mcp` 四宿主共用。测试：runtime 4 例 + cli 2 例。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+
+---
+
+## KI-016 · web_fetch 的 query 偏置对长文档页无效且没有分页，模型陷入重复抓取
+
+- **现象**：同一 URL 带不同 `query` 反复抓取，返回逐字节相同的正文；结果标注 `truncated: true` 并提示「pass a query to bias which blocks survive」，但 query 不起作用，也没有任何参数能取到被省略的部分。
+- **环境·复现**（2026-12-05，会话 `6688` 实录）：`https://neovim.io/doc/user/lsp/` 用 4 个不同 query 抓 4 次，返回同一哈希的 25,273 字符；`news-0.12/` 3 次同一哈希的 22,891 字符；`pack/` 3 次、`news/` 3 次、`lua/` 2 次。该会话 34 次 web_fetch 里有 10 次是重复抓取，合计返回 599,601 字符。另：`https://neovim.io/doc/user/news.html` 与 `news-0.12.html` 返回 200 加 0 字符正文；3 个页面的结果被工具输出上限从中间切断，JSON 不完整。
+- **影响**：模型手里唯一的旋钮失效，只能换关键词重试；每次重试消耗 1 步预算（KI-015），并把约 25K 字符重复灌进上下文。这是 nvim 任务前 3 分钟一无所获的直接原因。
+- **根因核实（2026-12-05，代码实证）**：`web.rs:1013` 的 `select_blocks_by_budget` 按空行切块，两类页面都会让 query 失效。`lsp/` 转 markdown 后共 34 块，首尾两块无条件保留（`:1053-1058`），两块之和已超过 20,000 字符预算，中间 32 块一个都选不进，而 query 只能给中间块排序。`news-0.12/`、`news/`、`options/` 整页没有空行，只有 1 块，命中 `blocks.len() <= 2` 直接整页返回（`:1018-1020`），返回体超过 20K。`WebFetchInput` 没有 offset、分节或锚点参数。JSON 封装把换行转义成两个字符，20K 正文膨胀到约 30K，再撞上运行时 32,000 字符的工具输出上限（`conversation.rs:548`）被从中间切断。
+- **修复（2026-12-06）**：选块器重写。粒度加级：空行块 → 超大块按标题行（#–######）切 → 行边界切到 ≤1200 字符 → 无边界行按字符硬切，单一巨块不再吞掉预算（`news-0.12/` 类单块页变成可分页单元）；首块恒保，尾块只在 ≤400 字符时保底，query 失效的两条路径都消除。新增 `offset` 参数与报告 `nextOffset`：页一带偏置，后续页是从首个被省略单元起的连续窗口，省略提示改指 offset；query 全程零命中时正文明确说明；缓存命中在正文前缀宣告 age 与 refresh。预算饥饿用例（首尾 >20K）与分页用例入测。`.html` 空正文并入 KI-010 的 empty 类。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+
+---
+
+## KI-017 · `--resume` 恢复：保存目录与当前目录相同仍弹 O/c 二选一；base_url 警告疑似归一化误报
+
+- **现象**（同一次恢复实录，2026-12-06）：
+  1. 会话保存目录与当前目录**相同**（都是 `D:\...\heartflow\fixtures`），恢复时仍弹「Continue in the original project [O], or the current directory [c]?」——两个选项指向同一目录，询问无意义；
+  2. 选择后打印 `note: base_url is https://api.deepseek.com — not the builtin for deepseek; a project-layer config.toml or env override is still pinning the endpoint`——但内置 deepseek 的 base_url 是 `https://api.deepseek.com/v1`（AGENTS.md），警告口径只差一个 `/v1` 后缀。
+- **环境·复现**：`hf --resume="C:\Users\Jliu Pureey\.heartflow\sessions\1796542112813-32856.json"` 在会话记录的保存目录（`heartflow\fixtures`）内执行；25 条消息恢复成功，上述两段输出在恢复确认之间。
+- **影响**：① 目录相同时的二选一是死问题，徒增一步交互，且提示语让用户以为两者有区别；② 若为误报，每次恢复 deepseek 会话都被暗示「端点被 config 覆盖钉住」，把排查引向错误方向（用户会去翻项目层 config.toml 与环境变量，而实际可能没有任何覆盖）。
+- **疑点·待查位置（假设，未核实）**：
+  - 询问逻辑：保存目录与当前目录的相等性判断缺失，或比较对象不等价（如保存时 canonicalize 过、当前用原始输入路径比）——落点在 `--resume` 恢复分支的 cwd 对比处；
+  - base_url 警告两个假设：**假设 A（误报）**——30d270a 的 base_url 归一化把贴全路径端点剥到 API 根，若会话快照记录或显示的 base_url 已被剥成 `https://api.deepseek.com`，而警告的比较对象是内置表完整值 `https://api.deepseek.com/v1`，则正确的内置默认值也会触发警告；**假设 B（真覆盖）**——该会话保存时的配置确为无 `/v1` 端点。需核对警告的比较代码与该会话快照的 provider_model 字段才能区分。
+- **登记日期**：2026-12-06
+- **状态**：登记未修复（两个症状各自独立可修，修复时回填各自根因）
+
 ---
 
 ## 登记纪律

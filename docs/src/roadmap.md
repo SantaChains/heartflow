@@ -6,7 +6,7 @@
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。同日第三批新增 §31（会话中实时调参面与键位设计：调参命令/键位现状盘点、codex/opencode/pi/gemini/Claude Code 五家键位实证、终端安全键位分析、KI-007 修复与新调参键 CycleEffort/CycleModelRecent 设计；见 designs-pending §31）。同日第四批新增 §32（界面折叠与输出详略设计：Claude Code Ctrl+O view modes 三档语义核实、hf fold 基建现状、详略档位=渲染层投影架构、折叠计数与 diff stat 行、键位撞车 Ctrl+O 两案裁决；见 designs-pending §32）。同日第五批新增 §33（memory / rule / role / agent 四件套盘点与记忆生命周期：mem0 四操作裁决 + letta memory blocks 源码实证，role 并入 persona 区，与 §26/§27 三层边界裁决，C 组长期记忆候选改判；源自 `archive/{mem0,letta-archive}` 浅克隆）与 §34（content 清洗与压缩：trafilatura 正文判定判据直译 + reader 清洗规则 + LLMLingua/RECOMP 压缩选型思想 + 20K 硬截断改块级选择；源自 `archive/{trafilatura,reader,LLMLingua,RECOMP}`）——六仓许可证均核实（LLMLingua/RECOMP MIT，mem0/letta/trafilatura/reader Apache-2.0），见 designs-pending §33/§34。同日第六批落地 §27 P5 read ledger（当日会话审计发现 63 次 read_file 约半数为未变更文件复读 → `NativeToolExecutor` 增 `ReadLedger`，同窗未变复读打 `readLedger` banner，四单测 + audit_session.py 计数段；见 designs-pending §27 P5 落地记录）。同日第七批（KI-005/006/007 提交 `535fb0e` + 状态回填）后落地 §15 A2 第二层与 A3 双侧收尾：wall 预算呈现（`/mission` 上限对照 + TUI loop warn-once）/ REPL idle 回调挂编辑器 mascot tick（`editor.rs::read_line` 签名扩展）+ 「会话排队/切换」架构前置定案并入 §30（见 designs-pending §15 A3 前置）。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。同日第三批新增 §31（会话中实时调参面与键位设计：调参命令/键位现状盘点、codex/opencode/pi/gemini/Claude Code 五家键位实证、终端安全键位分析、KI-007 修复与新调参键 CycleEffort/CycleModelRecent 设计；见 designs-pending §31）。同日第四批新增 §32（界面折叠与输出详略设计：Claude Code Ctrl+O view modes 三档语义核实、hf fold 基建现状、详略档位=渲染层投影架构、折叠计数与 diff stat 行、键位撞车 Ctrl+O 两案裁决；见 designs-pending §32）。同日第五批新增 §33（memory / rule / role / agent 四件套盘点与记忆生命周期：mem0 四操作裁决 + letta memory blocks 源码实证，role 并入 persona 区，与 §26/§27 三层边界裁决，C 组长期记忆候选改判；源自 `archive/{mem0,letta-archive}` 浅克隆）与 §34（content 清洗与压缩：trafilatura 正文判定判据直译 + reader 清洗规则 + LLMLingua/RECOMP 压缩选型思想 + 20K 硬截断改块级选择；源自 `archive/{trafilatura,reader,LLMLingua,RECOMP}`）——六仓许可证均核实（LLMLingua/RECOMP MIT，mem0/letta/trafilatura/reader Apache-2.0），见 designs-pending §33/§34。同日第六批落地 §27 P5 read ledger（当日会话审计发现 63 次 read_file 约半数为未变更文件复读 → `NativeToolExecutor` 增 `ReadLedger`，同窗未变复读打 `readLedger` banner，四单测 + audit_session.py 计数段；见 designs-pending §27 P5 落地记录）。同日第七批（KI-005/006/007 提交 `535fb0e` + 状态回填）后落地 §15 A2 第二层与 A3 双侧收尾：wall 预算呈现（`/mission` 上限对照 + TUI loop warn-once）/ REPL idle 回调挂编辑器 mascot tick（`editor.rs::read_line` 签名扩展）+ 「会话排队/切换」架构前置定案并入 §30（见 designs-pending §15 A3 前置）。此前未入本段的 §35 与 §36（2026-12-01 批次：REPL 非阻塞化双会话实证、jcode.sh 视觉语言调研）同在 designs-pending；§37（2026-12-03 外部项目扫描候选名录）在 `roadmap-deferred.md`。2026-12-05 批次新增 §38（严格站点处置与搜索链路完备化：站点策略表、正文体检、相关性护栏、重定向逐跳复检、正文解码链；源自 hf 自有路径实测——知乎占中文结果 17%、抓取侧假成功、Bing 离题应答、GBK 乱码、重定向盲区，登记 KI-009 至 KI-013，全文在 `docs/history/roadmap-designs-pending.md`）。同日第二批回溯四个真实会话并用发布版端到端复现，登记 KI-014 至 KI-016（回合结束后保存自锁、64 步上限静默叫停、web_fetch 的 query 对长文档页无效），并更正 §35 的归因。2026-12-06 批次把 KI-009 至 KI-016 八条全部修复：§38 的 P0/P1/P2（站点策略表、正文体检、重定向逐跳、解码链、相关性护栏、Bing 形状）与回合收尾链路（保存自锁加绊线、步数预算、选块分页），journal-only 会话恢复同批落地并找回四个丢失会话；落地记录在 designs-pending §38。
 
 > **状态总览（2026-11-30）**：
 > | 工作流 | 状态 | 下一动作 |
@@ -15,34 +15,39 @@
 > | §4 工程稳定性与持久性（compaction 七相 + 停机矩阵） | 已落地 | 压缩前归档 P0 已实施，余相见设计规格存档 §19 |
 > | §6 编辑后反馈（pi-lens 借鉴） | 未排期 | — |
 > | §11 硬骨头序列（11.0–11.5） | 已落地（陪测卡在用户手上） | push 发版 |
-> | C-1 模式系统（spec/loop 档、/web 三态、/effort、键位） | 核心落地 | spec overlay 确认流 + loop 自动续跑已接；KI-007 待修 |
+> | C-1 模式系统（spec/loop 档、/web 三态、/effort、键位） | 核心落地 | spec overlay 确认流 + loop 自动续跑已接；KI-007 已修（535fb0e，invariant 测试钉住） |
 > | C-2 本地小模型赛道 | 设计定案 | Ollama embeddings 先行实验 |
 > | §12 Provider 身份链 | 设计定案（混线 401 事故已解剖） | 三条判据裁决后实施 |
 > | §13 提示词内参数自举 / §14 TUI 视觉体系 | §14 现状复审完成（2026-11-30 文档审计，锚点已刷新，见 designs-pending §14 复审节） | 排期待用户：P-A 开工先裁决 surface 走中性暗阶（.design 资产现成）还是 Kurosawa 同 hue 派生 |
 > | §15 Agent 循环本体借鉴 | 调研定案；S3+S5 部分（A1 前台超时转后台 + A2 TUI 工具行计时 + A2 第二层 wall 预算呈现 + A3 双侧调度不堵：TUI KI-005 tick 臂 `535fb0e` / REPL idle 回调本批，2026-12-01） | 凭据发现/保险丝/取消传播待排期；「会话排队/切换」REPL 在飞输入并入 §30 批次（两路线物理层障碍定案见 designs-pending §15 A3 前置） |
-> | §16 稳定性止血四相 | 非流式部分已落地；流式路径已补 idle timeout + blocks 落盘 | TUI autopilot S2 真机冒烟（KI-005/006） |
+> | §16 稳定性止血四相 | 非流式部分已落地；流式路径已补 idle timeout + blocks 落盘 | TUI autopilot S2 真机冒烟（KI-005/006 已修 535fb0e，冒烟待陪测） |
 > | §17 子 agent 竞态编辑保护 | 三层设计定案 | E1 文件锁基建 → E2 接入三写工具 |
-> | §18 会话回溯 / 自动命名 / 调度治理 | 调研定案 | S1 `session_search`/`session_read` 工具壳 |
-> | §19 压缩可恢复性 | P0 压缩前归档已实施 | P2 运行中落盘 → P3 摘要指针 |
+> | §18 会话回溯 / 自动命名 / 调度治理 | S1 落地（2026-12-05：`session_search` / `session_read` 只读回溯工具，检索覆盖现行转录与压缩归档，见 designs-pending §18 末） | 余 C1 自动标题、B3 的读面（`memory_read`，写面已由 §33 落地）、C2 / C3；真机验收「上次怎么改的一问能回溯」待陪测 |
+> | §19 压缩可恢复性 | P0 压缩前归档已实施；回溯接口已通（§18 S1，2026-12-05，P3 指针文案承诺的两个工具现已存在） | P2 运行中落盘（可顺带让历史库保留被压消息）→ P3 摘要指针 |
 > | §20 ACP / 终端状态协议 / 结构化输出 | P1+P2 落地 | `hf acp`（ACP v1，客户端裁决权限 + acp 权限模式）与 `hf prompt --jsonl` 已落地（2026-11-30，见 designs-pending §20 末）；2026-12-01 两批加固：cancel 在飞可达、回合上下文五 host 单源、prompt 图像+内嵌资源、EOF 宽限传输（GracefulStdio，修管道客户端丢响应竞态）、Plan 接线（todo 账本上屏 plan 能力客户端）、摘要账本全 host 补链；P3 OSC 7501 → P4 `--json` 补齐 → P5 观察项 |
 > | §21 发布资产命名统一 | 迁移方案 | V0 冻结，V1 双写待排期 |
 > | §22 外部 agent 桥梁与接口统一 | 事件接缝已通 | 配置/传输两条接缝零代码；事件接缝（ACP+JSONL）随 §20 P1+P2 落地（2026-11-30），magpie/Orca/T3 的被驱动面全通 |
-> | §24 长回答静默截断 | P1 落地 | 四条路径（OpenAI/Anthropic × 流式/非流）映射 finish_reason/stop_reason → Truncated，通知在 MessageStop 前仅发一次、文案可行动（2026-11-30）；P2 usage 显示 out N/上限 → P3 预算评估 |
-> | §25 系统提示词 v2 | 复盘+调研定案 | P1 信任边界/完成判据/去冗余；P2 八场景回放验证 |
-> | §26 记忆 / 会话 / 项目上下文 | P0+P1 落地 | P0 当前请求保护 + 任务归请求 + mission 让位（`dad8298`）；P1 cwd/provider 元数据 + 任务账本落盘恢复 + 项目上下文刷新（2026-11-30，见 `roadmap-designs-pending.md` §26 末）；P2 摘要开关与复用；真机冒烟待陪测 |
+> | §24 长回答静默截断 | P1+P2 落地 | 四条路径（OpenAI/Anthropic × 流式/非流）映射 finish_reason/stop_reason → Truncated，通知在 MessageStop 前仅发一次、文案可行动（2026-11-30）；P2 usage 显示 out N/上限落地（2026-12-03：命中时 plain 与 TUI 同规则显示，见 designs-pending §24 末）→ P3 预算评估 |
+> | §25 系统提示词 v2 | 复盘+调研定案；同行提示词对照已实证（2026-12-05：hf 静态段 4,327 B 约为 Claude Code 1/3、Codex 1/5，问题不是冗余而是结构缺口；收尾自查清单为四家共识、hf 独缺；信任分层 hf 领先，见 designs-pending §25 末） | P1 信任边界/完成判据/去冗余（P1.6 目标建议由「降 20%」改为「硬约束条数不增」，新增第 7 点「解释关键命令」待裁决）；P2 八场景回放验证 |
+> | §26 记忆 / 会话 / 项目上下文 | P0-P2 落地 | P0 当前请求保护 + 任务归请求 + mission 让位（`dad8298`）；P1 cwd/provider 元数据 + 任务账本落盘恢复 + 项目上下文刷新（2026-11-30，见 `roadmap-designs-pending.md` §26 末）；P2 摘要开关与复用落地（`/summary` 三态 + 恢复注入 ≤5 条）；余 detailed 模型润色（当前等同 brief）与压缩摘要升级（compact 仍 Deterministic 默认，env 可切 Model）；真机冒烟待陪测 |
 > | §27 分级上下文注入与能力分层 | P0-P5 落地 | P0 manifest+hash 去重（`dad8298`）；P1 章节索引+请求命中加载（实测 -84%）；P2 deferred schema+search_tools；P3 提醒封顶+冷却；P4 能力矩阵+权限不变量（2026-12-01，见 designs-pending §27 末）；P5 read ledger 复读去重（同日，源自当日会话审计：63 次 read_file 约半数复读，同窗未变文件打 `readLedger` banner，见 designs-pending §27 P5）；真机陪测待做 |
-> | §28 搜索与网页工具升级 | P0+P1+P2 首批落地 | P0：URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算（2026-11-30）；P1：web_fetch 抓取护栏——429/502/503/504 指数退避尊重 Retry-After、robots.txt 按 UA 组解析（Allow 平局胜出、Crawl-delay 并入限速、fail-open）、TTL 磁盘缓存（SERP 30m/docs+API 7d/默认 6h，refresh 参数可绕过）、每主机 ≥120ms 限速（2026-12-01）；P2 首批：站点适配器五件——arxiv/github/crossref/wayback/wikipedia[:lang]，走官方零认证结构化端点（Atom 用 quick-xml、其余 serde_json），作为 SearchEngine 挂进同一 RRF 融合链，`HEARTFLOW_SEARCH_ENGINES` 点名启用，零 HTML 硬闯（2026-12-01）；余下：capability 注册表 / 有界 BFS crawl / 正文 SimHash |
-> | §29 jcode 借鉴（命令风险瀑布 / 重试回滚 / 压缩数值） | 29.1 已落地 | 命令风险分级器已落地（2026-12-01：runtime `command_risk.rs` 双语法分级 + `authorize` 风险阶段，Catastrophic 全模式绝对拒、Confirm Allow 也问，见 designs-pending §29.1 末）；29.2 重试输出回滚（hf 已确认 UI 重复缺口）→ 29.3 图像 token 计费核对 |
+> | §28 搜索与网页工具升级 | P0+P1+P2 首批落地 | P0：URL 归一去重 + 多引擎 RRF（ddg 与 bing 默认，searxng 可选）+ 每引擎冷却闸门 + 字符预算（2026-11-30）；P1：web_fetch 抓取护栏——429/502/503/504 指数退避尊重 Retry-After、robots.txt 按 UA 组解析（Allow 平局胜出、Crawl-delay 并入限速、fail-open）、TTL 磁盘缓存（SERP 30m/docs+API 7d/默认 6h，refresh 参数可绕过）、每主机 ≥120ms 限速（2026-12-01）；P2 首批：站点适配器五件——arxiv/github/crossref/wayback/wikipedia[:lang]，走官方零认证结构化端点（Atom 用 quick-xml、其余 serde_json），作为 SearchEngine 挂进同一 RRF 融合链，`HEARTFLOW_SEARCH_ENGINES` 点名启用，零 HTML 硬闯（2026-12-01）；余下：capability 注册表 / 有界 BFS crawl / 正文 SimHash；2026-12-05 实测暴露的链路缺口（搜索不感知可读性、假成功、离题应答、重定向盲区、GBK 乱码）由 §38 承接，登记 KI-009 至 KI-013 |
+> | §29 jcode 借鉴（命令风险瀑布 / 重试回滚 / 压缩数值） | 29.1 已落地；29.3 已核对（无缺口） | 命令风险分级器已落地（2026-12-01：runtime `command_risk.rs` 双语法分级 + `authorize` 风险阶段，Catastrophic 全模式绝对拒、Confirm Allow 也问，见 designs-pending §29.1 末）；29.3 图像 token 计费已核对（2026-12-03：图像块 1500 定额估算非 len/4、陈旧图像回放折占位、工具结果无 base64——连环压缩风险不存在，见 designs-pending §29.3 末）；29.2 重试输出回滚（hf 已确认 UI 重复缺口）待做 |
 > | §30 分对话 / 侧聊（btw）与 subagent spawn 面 | 调研定案（六源深读 + hf 接入面盘点） | 设计裁决 D30.1–D30.6 后实施（分支原语/侧聊面板/subagent 工具，见 designs-pending §30） |
-> | §31 会话中实时调参面与键位 | 盘点定案（调参命令面已全覆盖，键位基建业界先进） | P0 修 KI-007 → P1 CycleEffort/CycleModelRecent 键位（D31.1 待拍板）→ P2 状态常驻 |
+> | §31 会话中实时调参面与键位 | 盘点定案；P0 已完成（KI-007 修于 535fb0e） | P1 CycleEffort/CycleModelRecent 键位（D31.1 待拍板）→ P2 状态常驻 |
 > | §32 界面折叠与输出详略 | 调研定案（Claude Code view modes 语义 + hf fold 基建现状） | D32.1–D32.3 裁决后实施（详略三档渲染投影 / transcript 覆盖层 / 折叠计数 / diff stat 行） |
 > | §33 记忆生命周期（block 化 / 四操作 / 审计） | P0+P1 落地（2026-12-01：P0 MEMORY.md 三区 persona/human/project 解析 + memory_append/replace 两工具注册为 Prompt-gated writers；P1 四操作集齐——新增 memory_delete，ADD 附 FTS5 trigram 相似候选冲突提示，UPDATE 附更富者胜检查，全部写入 heartflow.db memory_history 审计表 mem0 同构字段；store SCHEMA v4，NOOP=不调用） | P2 条目化 top-K 注入 + 变更回放；C 组长期记忆候选已改判 |
 > | §34 content 清洗与压缩（正文判定 / 块级选择） | P0 落地（2026-12-01：web_fetch 硬截断改块级选择——首尾块保底 + query 词频交集偏置 / 无 query 均匀步进，省略处打标；三单测） | P1 DOM + link density + metadata → P2 fallback 择优 |
-> | §35 REPL 非阻塞化与流式可见性 | 部分落地（2026-12-01：压缩抖动根因已修——滞回闸 gate 触发与 compact_with 执行解耦，preserve 尾巴超阈值不再逐边界重触发；双会话 journal 实证入档 designs-pending §35） | P0 流式可输入 + thinking 计数 → P1 分析类输出契约 → P2 读取粒度 + subagent 合流 |
+> | §35 REPL 非阻塞化与流式可见性 | 部分落地（2026-12-01：压缩抖动根因已修；2026-12-05 更正归因为 64 步软着陆加保存自锁，见 KI-014/KI-015；2026-12-06：P0 输入落地——回合 dock v2（§39），常驻输入区/队列/steer/状态行，DECSTBM 滚动区域三区分离，thinking 计数在状态行，真机陪测待用户） | 剩余：P1 分析类输出契约 → P2 读取粒度 + subagent 合流 |
+> | §39 回合 dock v2：三区分离与折叠设计位 | 落地（2026-12-06，三源研究定案：codex DECSTBM insert_history 同机制实现、crush/opencode 只读设计；v1 同位覆盖 bug 当日返工——输出/状态/输入三区分区 + 批序保真 + settings 三旋钮定制面；折叠（Ctrl+O/工具组 Disclosure，沿 §32 合流）留设计位未实现） | 折叠实现位次：§35 P1 → §32 详略档位 → §39 折叠位 |
 > | §36 jcode.sh 视觉语言（等宽极简站点/界面） | 调研入档（site.css token 一手提取：六阶灰阶 / 860px 单栏 / 60ch 正文 / 渐隐分隔线） | P3 待评估——官网或 GPUI GUI（§23）立项时作视觉基准，不单独排期 |
+> | §37 2026-12 外部项目扫描（未入册候选名录） | 调研入档（2026-12-03 网络批次：Windows agent 沙箱 [Codex AppContainer/MXC]/SDD [spec-kit/OpenSpec]/抓取 [Crawl4AI/Firecrawl]/记忆对照 [cognee/Zep/MemOS]/压缩补遗 [LLMLingua-2]/harness 新面孔 [Crush/Plandex]/本地未入册仓 [system-prompts 合集等]；除 system-prompts 合集已于 2026-12-05 升级实证 [GPL-3.0，仅结构参照，见 §25 行] 外，全部未克隆未源码核实，许可证除 LLMLingua 外未核实，见 roadmap-deferred §37） | 各条目独立排期——升级为深研批次前先克隆并按 §33/§34 流程核实 |
+> | §38 严格站点处置与搜索链路完备化 | 已落地（2026-12-06，P0+P1+P2 一批：站点策略表、搜索剔除与 `excluded`、抓取先拒、正文体检与 `unreadable` 不缓存、重定向逐跳手动跟随（策略/SSRF/robots 三道前置）、正文解码链、相关性护栏、Bing 请求形状与追踪链接解包；测试 161 个 tools 离线用例全绿，联网面真机冒烟待陪测；P3 带密钥引擎与自建指引未动） | 定案与依据见 designs-pending §38；缺陷 KI-009 至 KI-013 全部回填已修复，D38.1–D38.7 待裁决项保留 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
-> | KI-005/006/007 | 登记未修复 | 见 `known-issues.md` |
+> | KI-005/006/007 | 已修复（2026-12-01，`535fb0e`） | TUI 两条（005 调度 tick / 006 块缝）真机冒烟待陪测；详见 `known-issues.md` |
+> | KI-009 至 KI-013（搜索与抓取链路实测缺陷） | ✅ 已修复（2026-12-06，本批工作区未提交，commit 待回填；按 §38 P0→P2 全部落地，联网面真机冒烟待陪测） | 修复内容与测试见 `known-issues.md` 各条目的「修复」段 |
+> | KI-014 至 KI-016（回合收尾链路：保存自锁 / 64 步静默叫停 / web_fetch query 失效） | ✅ 已修复（2026-12-06，本批工作区未提交，commit 待回填）：KI-014 单语句守卫 + 带超时回归测试 + debug 取锁绊线 + journal-only 会话恢复（四个丢失会话 477 条消息已真机找回）；KI-015 步数预算四件（模型侧预警 / 无工具收尾请求 / 界面一等状态 / `[turn] max_iterations` 与 env 可配）；KI-016 选块粒度加级 + offset 分页 + 零命中明说 + 缓存命中宣告 | 详见 `known-issues.md` 各条目的「修复」段 |
 
 ## 文档地图
 
@@ -99,3 +104,15 @@ KI-006 已登记块缝粘连与标题文本无样式。
 3. **DeepSeek Anthropic 兼容端点**：`https://api.deepseek.com/anthropic`——可作为 deepseek 的第二 transport 形态（Anthropic protocol），价值有限（OpenAI 格式已全覆盖），仅记录。
 4. **模型名录维护机制**：各家改名频繁（DeepSeek 2026-07-24 大退役、DashScope 2026-10-10 sunset 30+ 旧 id）——现状 catalog seed + `/models` 在线发现已够用；若再加，考虑 `hf models --all-providers` 批量刷新而非逐家手更 seed。
 5. **peak/off-peak 计费感知**（DeepSeek 忙时 01:00-04:00/06:00-10:00 UTC 加价，已宣布未生效）：usage 记账已有时段信息，待 surcharge 实际生效后评估是否在 usage 报告标注忙时请求占比——先埋点不动。
+
+### 本地/自托管模型一等适配（2026-12-02 收编，来源：beat-ai→bookchain 翻译管线实战 + huggingface/pi-llama 调研）
+
+**现状代码实证**：provider 层 `{NAME}_BASE_URL` 重定向族（`config.rs::env_base_url_override`）已能零改动挂本地 llama-server——`DEEPSEEK_BASE_URL=http://127.0.0.1:8080/v1` + 任意假 key 即通（OpenAI 兼容端点，模型名任填）。2026-12-02 以 Qwen3-8B Q4_K_M（RTX 4060 8GB，-ngl 99）实测该链路：37 tok/s 生成 / 910 tok/s prefill，显存 6.9/8GB。
+
+**缺口（若要做一等适配，按价值排序）**：
+
+1. **非 agent 批量管道**：`hf prompt` 走完整工具循环，agent 系统提示 + 工具协议在 8B/12k ctx 上开销占比过高——批量翻译/清洗/标注类任务是纯 completion 管道活（实战：bookchain 66 篇 471 块直接调 API 每块 ~25s、全程 3.5h，专用脚本优于 agent 驱动）。候选：`hf batch` 子命令（stdin 分块 → completion → 输出，无工具协议、支持断点续跑与并发槽）。
+2. **本地端点发现**：借鉴 pi-llama（已弃用，功能并入 pi 1.7+ 内置 llama.cpp，env 约定 `LLAMA_BASE_URL`/`LLAMA_API_KEY`）——从 llama-server `/props`/`/v1/models` 动态发现 n_ctx 与模型清单，而非手填 context window。
+3. **本地 provider 内置**：`llama-cpp` 作为 builtin provider 名（base_url 默认 `http://127.0.0.1:8080/v1`，api_key 免验），与 `{NAME}_BASE_URL` 族共存。
+
+**不做**：内置推理运行时（模型加载/GPU 管理）——llama-server 独立进程 + OpenAI 兼容端点已是正确解耦面。

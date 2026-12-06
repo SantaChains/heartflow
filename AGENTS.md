@@ -98,7 +98,7 @@ CI 有三条链。release.yml 负责发版。docs.yml 负责文档站，仅当 d
 
 交互契约：无参数或 hf chat 进 REPL，这是唯一可弹确认的模式。子命令永不阻塞等人。退出码 0 成功，1 为运行时与 provider 错误，2 为用法错误。
 
-ACP 与 JSONL（roadmap §20 P1+P2，2026-11-30 落地）：`hf acp` 服务一条 ACP v1 stdio 连接（唯一新依赖 agent-client-protocol 5.6.x，stdio feature）。架构是双世界桥接——hf 的回合 future 非 Send（runtime 携带 Cell），SDK handler 必须 Send，两界经通道相接：handler 收发命令给专职 hf 线程（current-thread runtime，持有全部会话 runtime），连接侧 with_spawned 转发任务把 hf 事件转为 outbound `session/update` 通知与 `session/request_permission` 请求。`session/cancel` 是通知，prompt 回答经 spawned task 发出（不阻塞 dispatch 循环）。权限走 `acp` 模式（permissions.rs 新策略臂）：读安全工具放行，一切会动的工具（bash/写/补丁/网络/图）发权限请求由客户端裁决，永不默认 full；/mode 三档经 session/set_mode 映射。`hf prompt --jsonl`（§20 P2）逐行输出：首行 session，随后 text_delta/thinking_delta/tool_use/tool_result/usage/notice 事件带单调 seq，末行 done 或 error（Truncated §24 映射 stop_reason=max_tokens）；stdout 纯 JSONL，诊断走 stderr。ACP 与 JSONL 的事件语义单源在 crates/cli/src/acp/map.rs（semantic()），两表面禁止各自维护映射。实现面 crates/cli/src/acp/mod.rs。
+ACP 与 JSONL（roadmap §20 P1+P2，2026-11-30 落地）：`hf acp` 服务一条 ACP v1 stdio 连接（唯一新依赖 agent-client-protocol 5.6.x，stdio feature）。架构是双世界桥接——hf 的回合 future 非 Send（runtime 携带 Cell），SDK handler 必须 Send，两界经通道相接：handler 收发命令给专职 hf 线程（current-thread runtime，持有全部会话 runtime），连接侧 with_spawned 转发任务把 hf 事件转为 outbound `session/update` 通知与 `session/request_permission` 请求。`session/cancel` 是通知，prompt 回答经 spawned task 发出（不阻塞 dispatch 循环）。权限走 `acp` 模式（permissions.rs 新策略臂）：读安全工具放行，一切会动的工具（bash/写/补丁/网络/图）发权限请求由客户端裁决，永不默认 full；/mode 三档经 session/set_mode 映射。`hf prompt --jsonl`（§20 P2）逐行输出：首行 session，随后 text_delta/thinking_delta/tool_use/tool_result/usage/notice 事件带单调 seq，末行 done 或 error（Truncated §24 映射 stop_reason=max_tokens；done 另带 stop 字段，KI-015：completed/step_budget/token_budget，说明是哪个限制结束回合）；stdout 纯 JSONL，诊断走 stderr。ACP 与 JSONL 的事件语义单源在 crates/cli/src/acp/map.rs（semantic()），两表面禁止各自维护映射。实现面 crates/cli/src/acp/mod.rs。
 
 ### 权限策略
 
@@ -108,15 +108,17 @@ ACP 与 JSONL（roadmap §20 P1+P2，2026-11-30 落地）：`hf acp` 服务一�
 
 /mode 认六值：read-only、workspace-write、full（auto 归一为 full）、plan、spec、loop。
 
-plan 是硬门禁，只允许写 .heartflow/plans/*.md。spec 经 SpecPrompter 只允许写 .heartflow/specs/ 下的 Markdown，研究先行、不实现。loop 等于 full 加 autopilot 自主续跑。
+plan 是硬门禁，只允许写 .heartflow/plans/*.md。spec 只允许写 .heartflow/specs/ 下的 Markdown，研究先行、不实现：/mode spec 走策略级门禁，越界写入转人工确认；/spec 引导流程的回合另装 SpecPrompter，硬拒越界写入。loop 等于 full 加 autopilot 自主续跑。
 
-read-only、plan、spec 三档把 McpToolset::read_only_tool_names 并入 Allow，使远程只读 MCP 可用。
+read-only、plan、spec 三档把 McpToolset::read_only_tool_names 并入 Allow，使远程只读 MCP 可用。session_search 与 session_read 是只读工具，在 read-only、plan、spec、acp 四个 Deny 默认档里都显式 Allow，否则会落到 Deny 默认值，模型在受限模式下无法回溯。
 
-已知缺陷：permission_policy_for_mode_in 在 permissions.rs:58，其白名单只覆盖前五个字符串，spec 与 loop 传入会回落到 workspace-write 策略。两档的实际约束分别由 SpecPrompter 与 autopilot 在回合层实现。已登记 KI-007。
+permission_policy_for_mode_in（permissions.rs:58）的归一化白名单覆盖 read-only、workspace-write、full、auto、plan、spec、loop、acp 八值（KI-007 已修，535fb0e），spec 与 loop 下发各自的硬门禁/full 策略；归一化与 base match 的取值集合一致性由 permissions.rs 的 invariant 测试钉住。
 
 ### REPL
 
 REPL 循环在 crates/cli/src/main.rs，slash 分发在 crates/cli/src/slash.rs。
+
+回合 dock（§35 P0 + §39 v2，crates/cli/src/dock.rs）：真机 TTY 上回合不再独占终端——四行内嵌视口（空行间隔/横线+状态行/输入行/提示行，`DockLayout` 按 settings 旋钮收缩为 2–4 行）钉在底部；回合输出经 **DECSTBM 滚动区域**插入 dock 上方的历史区（codex insert_history 机制，csi() 裸序列），dock 行从机制上不可写——v1 的锚点自愈逐行写已返工废除（同位覆盖 bug：块首行即标题被删）。`turn.rs` 的 Sink Plain/Dock 双投影，print 点全收敛。thinking 计数：dock 隐藏 raw 思考流（fold_thinking 的默认姿态），状态行显示 thinking 字符量（`add_thinking` 千位节流重绘）。回合内 Enter 入队（loop 顶 `deliver_queued_injection` 逐条投递）、Ctrl+S steer（SteerMailbox，未消费的回合后降级入队）、键位走 keymap 可重绑、Ctrl+C 恒中断；`/` 开头的行被截留进 `captured`，回合后进 `held_backlog`（FIFO，loop 顶每迭代出队一条）重走完整 dispatch，命令永不进提示队列，且先于 autopilot 的下一回合。权限提示（DockedPrompter）与 ask_user（interact.rs 经 ACTIVE_DOCK 槽位）各自挂起 dock（停读键线程、退 raw、抹视口）再恢复。管道与测试自动回落 plain 路径（dock_available 双流 TTY 才启用）；dock 建立失败也回落 plain；`[settings] dock_enabled=false` 同样回落（dock_hints/dock_status 收行，走 settings.toml 两层覆盖与热重载）。11 处 `run_turn_interactive` 调用点显式传 `DockEnv`（model/jobs/captured 三槽）。折叠（Ctrl+O/工具组 Disclosure）是 §39 留位设计，沿 §32 合流，未实现。
 
 可用命令如下。
 
@@ -157,7 +159,7 @@ REPL 补全不止命令名。/model 、/mode 、/open 后跟空格按命令弹�
 
 回合遥测与终端标记属于接口面的一部分。
 
-回合末 usage 行由以下段构成。ctx 段是 10 格 ▮▯ 进度条，对窗口取比例并给出余量。占用口径是最后一次请求的计费输入，含缓存三项，属事后真相。auto-compact 的 estimated-tokens 用半窗阈值，属事前估计。两者并存，是双口径，两数分叉是设计而非 bug，文档需保留这个说明。in/out/cache 段给出命中。session 段给出累计。成本估算仅在 price_in 与 price_out 成对时追加，显示 req/session；req 是最近一次请求，工具循环一回合发多个请求，故标签不是 turn。
+回合末 usage 行由以下段构成。ctx 段是 10 格 ▮▯ 进度条，对窗口取比例并给出余量。占用口径是最后一次请求的计费输入，含缓存三项，属事后真相。auto-compact 的 estimated-tokens 用半窗阈值，属事前估计。两者并存，是双口径，两数分叉是设计而非 bug，文档需保留这个说明。in/out/cache 段给出命中；provider 在输出上限截断该回合时（§24，`hit_output_ceiling` 分类）out 段变 `out N/上限`（plain 与 TUI 同规则，TUI 上限来自 selection）。session 段给出累计。成本估算仅在 price_in 与 price_out 成对时追加，显示 req/session；req 是最近一次请求，工具循环一回合发多个请求，故标签不是 turn。
 
 各段由 config.toml [status] 四开关控制：context_bar、cache_hit、cost、session_total。热重载生效。
 
@@ -174,17 +176,19 @@ kitty 键盘协议使用 flag 1 裸 CSI（CSI >1u / <u），仅 unix。crossterm
 
 ### 原生工具
 
-定义在 crates/tools/src/lib.rs:138 的 mvp_tool_specs 注册与 :373 的 execute_tool 分发。
+定义在 crates/tools/src/lib.rs:143 的 mvp_tool_specs 注册与 :436 的 execute_tool 分发。
 
-固定注册：bash、read_file、write_file、edit_file、glob_search、grep_search、search_files（nucleo 模糊路径检索）、apply_patch（先全量校验后写入的事务式多文件编辑）、todo_write（crates/tools/src/todo.rs:158）、ask_user、verify_graphics、web_fetch、web_search、generate_image。
+固定注册：bash、read_file、write_file、edit_file、glob_search、grep_search、search_files（nucleo 模糊路径检索）、apply_patch（先全量校验后写入的事务式多文件编辑）、memory_append、memory_replace、memory_delete（§33，Prompt 门控的写工具）、todo_write（crates/tools/src/todo.rs:158）、ask_user、session_search、session_read（§18 S1，只读回溯）、verify_graphics、web_fetch、web_search、generate_image。
 
 条件注册：search_documents，仅当外部 rga（ripgrep-all）在 PATH 上时下发。用途是 zip、tar、docx、pdf、epub 内文本检索。判定在 crates/runtime/src/doc_search.rs:165 的 rga_available，装配点在 crates/cli/src/tool_exec.rs 的 ToolExecutor::specs。
 
-执行归属：ask_user 的实现留在 CLI 层，因为需要真终端，tools crate 只持 wire spec。其余经 execute_tool。新增工具须同时补 spec、execute_tool 分支、specs() 装配与权限策略条目。search_files 与 apply_patch 的入参 schema 由 schemars 从输入类型派生，其余为手写 json!。
+执行归属：ask_user 的实现留在 CLI 层，因为需要真终端，tools crate 只持 wire spec。session_search 与 session_read 同理留在 CLI 层（crates/cli/src/session_tools.rs），因为历史库与压缩归档归 CLI 所有。其余经 execute_tool。新增工具须同时补 spec、execute_tool 分发、specs() 装配与权限策略条目。search_files 与 apply_patch 的入参 schema 由 schemars 从输入类型派生，其余为手写 json!。
 
-并发调度：crates/cli/src/tool_exec.rs:128 的 is_concurrent_safe 决定哪些工具可批跑。只读类并行，包括 read、glob、grep、search_files、search_documents、verify_graphics、web_fetch、web_search。写类与交互类严格串行，包括 bash、write、edit、apply_patch、generate_image、todo_write、ask_user 及非只读 MCP。
+会话回溯（§18 S1）：session_search(query, limit ≤ 50, session_id?) 与 session_read(session_id?, source = live|archive, offset, limit ≤ 100, compact?) 只读。两个数据面，缺一不可：历史库镜像只保留会话的现行转录，压缩缩短转录后镜像被整体重写；压缩归档保留被压掉的消息。所以 live 的位置与检索命中沿用历史库的消息序号，archive 的位置是归档内的先后序号，两套序号不互通。session_read 省略 session_id 时读当前会话，id 取自 SessionState 且不铸造；从会话树外恢复的快照，其归档根随快照位置走，默认根下的同名目录不再扫描。历史库按次以只读句柄打开（同 hf search），库里没有该会话时回退到权威快照文件。输出有预算，超限在结果里明说而不静默截断：检索 6000 字符、读取 12000 字符（单条正文 1200，compact 模式 200）、归档扫描 32MB 封顶。session_id 必须是单一路径分量，拒绝两种分隔符，防目录穿越。工具描述只写做什么，不暴露存储布局（§18 接口边界原则）。
 
-web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/normalize.rs 是去重键，search/fuse.rs 是 RRF（k=60），search/health.rs 是每引擎闸门，search/engines.rs 是 ddg、bing 与可选 searxng:<实例地址>，清单读 HEARTFLOW_SEARCH_ENGINES。闸门保证每引擎并发 1、间隔不低于 120ms，失败进冷却：普通失败 30s 起逐次翻倍封顶 10min，403/429 为 5min 起，成功清零。聚合按引擎配置序而非完成序，结果与线程完成顺序无关。去重键去掉跟踪参数（utm_* 前缀与 fbclid 等十个）、fragment、尾斜杠与 index.html|htm|php，折叠 locale 前缀（ISO 639-1 锚定，/go 不算）；保留 scheme、path 与 query 大小写，http 与 https 不合并。locale 只在带前缀与不带前缀之间、或同 locale 不同写法之间合并，不同语言是两份文档。同引擎重复出现只按最好名次计一票，rank 只对 URL 可解析的结果递增。回给模型的 URL 是引擎原拼写去掉跟踪参数与 fragment，路径与 locale 不动。searxng 实例地址是运维配置，不走 ensure_public，局域网实例可用。报告字段是 provider（应答引擎，+ 连接）、hits[].engines 与 ranks、failed（失败或冷却中）、char_budget、truncated。离线测试是 cargo test -p heartflow-tools search::，真机冒烟是 cargo test -p heartflow-tools --lib live_search -- --ignored --nocapture，HF_LIVE_QUERY 与 HF_LIVE_MAX 换查询词与条数。
+并发调度：crates/cli/src/tool_exec.rs:354 的 is_concurrent_safe 决定哪些工具可批跑。只读类并行，包括 read、glob、grep、search_files、search_documents、session_search、session_read、verify_graphics、web_fetch、web_search。写类与交互类严格串行，包括 bash、write、edit、apply_patch、generate_image、todo_write、ask_user 及非只读 MCP。
+
+web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/normalize.rs 是去重键，search/fuse.rs 是 RRF（k=60），search/health.rs 是每引擎闸门，search/engines.rs 是 ddg、bing 与可选 searxng:<实例地址>，清单读 HEARTFLOW_SEARCH_ENGINES。闸门保证每引擎并发 1、间隔不低于 120ms，失败进冷却：普通失败 30s 起逐次翻倍封顶 10min，403/429 为 5min 起，成功清零。聚合按引擎配置序而非完成序，结果与线程完成顺序无关。去重键去掉跟踪参数（utm_* 前缀与 fbclid 等十个）、fragment、尾斜杠与 index.html|htm|php，折叠 locale 前缀（ISO 639-1 锚定，/go 不算）；保留 scheme、path 与 query 大小写，http 与 https 不合并。locale 只在带前缀与不带前缀之间、或同 locale 不同写法之间合并，不同语言是两份文档。同引擎重复出现只按最好名次计一票，rank 只对 URL 可解析的结果递增。回给模型的 URL 是引擎原拼写去掉跟踪参数与 fragment，路径与 locale 不动。searxng 实例地址是运维配置，不走 ensure_public，局域网实例可用。报告字段是 provider（应答引擎，+ 连接）、hits[].engines 与 ranks、failed（失败或冷却中或答非所问）、excluded（KI-009 站点策略剔除，条目→唯一 URL 数）、char_budget、truncated。站点策略表在 crates/tools/src/site_policy.rs（种子 7 条：zhihu/mp.weixin.qq.com/xiaohongshu/weibo/linkedin=Wall，douyin=Shell，toutiao=Wall；匹配「等于条目或以 .条目 结尾」，HEARTFLOW_WEB_BLOCKED_SITES 只增）：搜索在融合前剔除（名次只对存活者递增），抓取在解析后、SSRF 与缓存前拒绝。相关性护栏（KI-011）：查询词项按空白切分小写，拉丁取前 5 字母前缀、CJK 整串子串，引擎命中率 ≤1/2 判离题，有对题同伴时离题引擎不进融合进 failed（不进冷却），全部离题照给并 note 置顶；零结果引擎不判离题。Bing 请求带 Accept-Language（随查询脚本）与 adlt=moderate、不带 count；ck/a?u=a1<base64url> 追踪链接解包（www/cn）。离线测试是 cargo test -p heartflow-tools search::，真机冒烟是 cargo test -p heartflow-tools --lib live_search -- --ignored --nocapture，HF_LIVE_QUERY 与 HF_LIVE_MAX 换查询词与条数。
 
 ### 环境变量
 
@@ -199,6 +203,8 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 | HEARTFLOW_SHELL | 覆盖 bash 工具的 shell | crates/runtime/src/bash.rs:599 |
 | HEARTFLOW_PROXY / HEARTFLOW_PROXY_MODE / HEARTFLOW_NO_PROXY | 传输代理：地址、direct|global|auto、绕过列表。优先级见 crates/proxy/src/env.rs | crates/proxy/src/lib.rs，init_global 于 crates/cli/src/main.rs 启动处调用 |
 | HEARTFLOW_AUTO_COMPACT_TOKENS | 模型窗口 tokens，优先级高于 [provider] context_window | crates/cli/src/main.rs 的 resolve_context_window，env 读取在 env_context_window |
+| HEARTFLOW_MAX_ITERATIONS | 每回合步数预算，优先级高于 [turn] max_iterations，未设或 0 回落配置 | crates/cli/src/main.rs 的 resolve_max_iterations，env 读取在 env_max_iterations |
+| HEARTFLOW_WEB_BLOCKED_SITES | 站点策略表追加项，逗号分隔主机名只增不减，非法条目进搜索 note | crates/tools/src/site_policy.rs 的 env_entries |
 | HEARTFLOW_REPLAY_VERBATIM_TAIL | 回放时逐字保留的近期 tool_result 条数，默认 12 | crates/cli/src/main.rs:1579 |
 | HEARTFLOW_CASSETTE | 传输层录制与回放：record:<path> 或 replay:<path>。AgentEvent 保真，请求逐字节比对。已录真实夹具与离线回放集成套件在 crates/provider/tests/fixtures/。这是流式路径改动的铁律前置 | crates/cli/src/main.rs 装配、crates/provider/src/cassette.rs |
 | HEARTFLOW_IMAGE_API_KEY / _BASE_URL / _MODEL / _SIZE | 启用并参数化 generate_image | crates/tools/src/image.rs:166 |
@@ -216,6 +222,8 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 [provider] 采样参数：temperature、top_p、top_k、frequency_penalty、presence_penalty、seed。全部默认省略，即不改服务端默认，请求 JSON 不含这些键。逐项经 SamplingParams（crates/api/src/types.rs）落到请求。按方言过滤透传：Anthropic 只透传 temperature、top_p、top_k；OpenAI chat 只透传 temperature、top_p、frequency_penalty、presence_penalty、seed，无 top_k；Responses 只透传 temperature、top_p。
 
 [summary] 字段：mode（off、brief、detailed，默认 brief），逐层合并，坏值跳过。/summary 经 provider::persist_summary_mode 以 toml_edit 写回用户层，/effort 式的 config 热重载下回合生效。定义在 crates/provider/src/config.rs 的 SummaryConfig 与 TurnSummaryMode。与 runtime 的 compact::SummaryMode（Deterministic/Model，压缩摘要来源，env 控制）是两个东西，勿混。
+
+[turn] 字段：max_iterations（每回合步数预算，内置默认 64；0 与负数视为未设）。解析与合并同 [summary] 的纪律，定义在 crates/provider/src/config.rs 的 TurnConfig。KI-015：剩余 ≤8 步起每请求系统提示追加独立一块收尾预警（独立块保 prompt cache 前缀），上限命中后 wrap_up_after_step_budget 发一次不带工具的收尾请求（只有 Ctrl+C 传播），TurnSummary.stop 带类型（TurnStop），REPL/TUI 醒目停止状态，JSONL done 带 stop 字段，回合摘要 next 带 [stopped by the step budget…] 标记；token 预算截停不加收尾。解析点 build_runtime_with_mcp 四宿主共用。
 
 [proxy] 字段：mode（direct、global、auto，默认 auto）、address（如 http://127.0.0.1:7890、socks5://…）、rules（Clash 风格 TYPE,VALUE,ACTION 行数组）、no_proxy（绕过列表）。解析归 crates/proxy 的 ProxyConfig::from_table，空表折叠为无意见。
 
@@ -249,6 +257,7 @@ ConfigWatcher 在 crates/cli/src/config.rs，每回合边界按 mtime 逐面探�
 | --- | --- |
 | ~/.heartflow/sessions/<id>.json | 权威会话快照，simd-json 序列化后 temp 加 rename 原子覆盖。除消息外携带会话级元数据（§26 P1）：cwd（保存时刷新，恢复不匹配时交互选原项目/当前目录，--run 走响亮警告）、provider_model（协议+脱敏凭据来源+模型）、tasks（todo 账本投影，逐条含请求分区号，恢复时回填账本）。手写字段损坏降级为 None，绝不阻断加载 |
 | ~/.heartflow/sessions/<id>.jsonl | 只读追加段，header 记录其扩展的快照长度，坏段降级回快照 |
+| ~/.heartflow/sessions/archive/<id>/NNNN.json 与 manifest.jsonl | 压缩前归档（§19 P0）：压缩丢弃的消息在快照保存前脱敏写入，只增不改，manifest 是回放索引。历史库镜像不保留被压掉的消息，这里是唯一留存处，也是 session_read(source=archive) 的读源。从会话树外恢复的快照，归档写在快照旁的 archive/ 下 |
 | ~/.heartflow/heartflow.db | SQLite 镜像缓存：WAL、FTS5 trigram、user_version 迁移。append_messages 增量追加，转录缩短或原地改动时回退全量重写。JSON 恒为权威，库可删库重建 |
 | ~/.heartflow/provider.toml | provider 与模型目录，非活动配置。用户可编辑覆盖层加 hf models 与 /model 自记层，原子 temp 加 rename 回写，种子编译进二进制不落盘。仅服务 /model 展示与补全，绝不选路传输，见 crates/provider/src/load.rs |
 | ~/.heartflow/MEMORY.md、.heartflow/MEMORY.md | 跨会话长期记忆，user 与 project 两层公平夹紧后注入提示词 Memory 段 |

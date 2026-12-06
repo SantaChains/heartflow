@@ -40,17 +40,18 @@ scoop 在 Windows 上带自动更新。mise 走 GitHub Release 后端并按校�
 
 - 真流式：SSE 增量经 mpsc 通道推送，思考与正文实时渲染。markdown 渲染，代码块按主题角色做轻量行级着色，完整语法高亮依赖已移除。
 - 三方言：Anthropic /v1/messages、OpenAI Chat Completions、OpenAI Responses。内置 DeepSeek，自定义 provider 通过 [provider.NAME] 的 protocol 选方言。详见配置页。
-- 原生工具：bash、read_file、write_file、edit_file、glob_search、grep_search、search_files、search_documents、apply_patch、todo_write、ask_user、verify_graphics、web_fetch、web_search、generate_image。逐项行为见 tools.md。
+- 原生工具：bash、read_file、write_file、edit_file、glob_search、grep_search、search_files、search_documents、apply_patch、todo_write、ask_user、session_search、session_read、verify_graphics、web_fetch、web_search、generate_image、memory_append、memory_replace、memory_delete。逐项行为见 tools.md。
 - 工具调度：只读工具并行批跑，写类与交互式工具严格串行，避免写与并发读竞态，也避免多个 ask_user 抢终端。
 - MCP：JSON-RPC 2.0 双传输，本地 stdio 与远程 Streamable-HTTP/SSE。只读工具在受限权限模式下放行。详见 MCP 页。
-- 任务循环：todo_write 登记计划，未完成任务自动续推并受最大次数约束。
+- 任务循环：todo_write 登记计划，未完成任务自动续推并受最大次数约束。每回合步数预算（默认 64 次），剩余 ≤8 步起模型侧收到收尾预警，用尽后自动追加一次无工具收尾请求并醒目提示，`[turn] max_iterations` 可调。
+- 联网与站点策略：web_search 多引擎融合，答非所问的引擎点名让位；web_fetch 逐跳校验重定向、按 charset 解码、长页 offset 分页、验证页/空壳/登录墙在 `unreadable` 点名不缓存；知乎等读不了的站点在策略表内，搜索剔除计入 `excluded`、抓取拒绝并给换来源指引，`HEARTFLOW_WEB_BLOCKED_SITES` 可追加。详见 tools.md。
 - 规划与任务环：/plan approve 后逐任务在新鲜上下文执行，确定性 verify，失败按重试、换策略、询问升级，收尾落盘复盘。详见 repl.md。
 - 上下文工程：超过半窗时 summarize-then-compact，摘要按近期加权，/pin 标记的消息逐字存活，/compact 手动强制压缩。
 - 会话与检索：每会话一份权威 JSON 快照，原子写入；每回合镜像进 SQLite 历史库，FTS5 trigram 中英文通吃。详见 sessions.md。
 - 自迭代记忆：用户层与项目层 MEMORY.md，截断后注入系统提示词。/remember 手动追加，硬坑自动记录，非向量嵌入。详见 agent-assets.md。
 - 管道：stdin 被管道时读入为上下文，--quiet 只输出答案，--json 输出结构化结果。详见 piping.md。
 - 配置热重载：每回合边界按 mtime 探测 config、theme、keymap、settings、provider 五面，逐面生效。
-- 权限：read-only、workspace-write、full、plan、spec、loop 六值，/mode 热切换。plan 与 spec 各有写门禁，loop 为 full 加自主续跑。已知缺陷见 KI-007。
+- 权限：read-only、workspace-write、full、plan、spec、loop 六值，/mode 热切换。plan 与 spec 各有写门禁，loop 为 full 加自主续跑。
 - 健壮性：双超时、子进程 kill_on_drop、UTF-8 全链路、工具输出截断、JSON-Schema 入参校验、危险请求不重试。
 - 终端体验：ratatui 内联视口、参数候选补全、OSC 133 shell 集成、零素材终端伴侣。实现见 architecture.md。
 

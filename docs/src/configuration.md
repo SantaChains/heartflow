@@ -110,6 +110,8 @@ last_seen = 1730000000              # 可选；最近记录/发现的 Unix 秒
 
 模型配置了成对的 `price_in`/`price_out` 时，回合末 usage 行追加成本估算：`ctx ▮▮▯▯ 38% 52K/138K · in/out/cache · $0.013 req / $0.21 session`。上下文占用取最后一次请求的实际计费输入（含缓存三项）对窗口的比例；`req` 是最近一次 API 请求的成本（工具循环一回合发多个请求，所以标签不是 turn），`session` 是累计口径；成本按全价口径估算（缓存折扣因厂商而异，不做臆测）。缺 `context_window` 无进度条只显绝对值，缺价格则整段省略。
 
+回合因输出上限被截断时（`[provider] max_tokens`），usage 行的 out 段变为 `out 4013/4096`，差多少一眼可见；未命中上限的回合保持 `out N`。TUI 状态栏同规则。
+
 ## 终端配色（theme.toml）
 
 配色以单一主题源为基准（内置色板取自黑泽明电影的实物取色，一角色一色相、暖冷协调，流式渲染与输入框共用同一色族），可按语义角色覆盖。文件位于 `~/.heartflow/theme.toml`（用户）与 `.heartflow/theme.toml`（项目，逐项胜出）。每个值取 `#RRGGBB`，坏值跳过并告警、绝不阻断启动；缺省沿用内置色板。改后于下一回合边界热重载生效（进程级缓存，中途换入无需重启）。`hf config export theme` 导出当前生效的完整色板作为可编辑模板。
@@ -176,9 +178,20 @@ mode = "brief"   # off | brief | detailed，默认 brief
 
 `/summary off|brief|detailed` 在 REPL 切换并持久化到用户层 config.toml。注意这与 `HEARTFLOW_COMPACT_SUMMARY`（压缩摘要来源，deterministic/model）是两个正交的开关。
 
+## 步数预算（config.toml `[turn]`）
+
+一个回合最多花多少次模型请求（一次请求记一步，工具循环一回合可发多次请求）。热重载于下回合生效；`HEARTFLOW_MAX_ITERATIONS` 环境变量优先于此值（同一优先级位与语义，见环境变量表）：
+
+```toml
+[turn]
+max_iterations = 64   # 内置默认 64；0 与负数视为未设，回落内置默认
+```
+
+预算的形状：剩余 ≤8 步起，每个请求的系统提示追加一块收尾预警（末步明确要求不再调工具）；预算用尽后回合按软着陆结束——已完成的工作全部保留——并自动追加一次**不带工具**的收尾请求，让模型产出「已完成/未完成/下一步」的交付说明（只有 Ctrl+C 会打断它；收尾请求失败不影响软着陆）。触发点在 REPL 是 error 色的 `■` 停止行、TUI 是全强度转录行加状态栏标记、`hf prompt --jsonl` 是 `done` 事件的 `stop: "step_budget"`；回合摘要的「下一步」也带 `[stopped by the step budget …]` 标记，恢复会话时能看出任务是被截停的。回合 token 预算（mission 预算）截停同形（`stop: "token_budget"`），但**不**追加收尾请求——那是花费上限。
+
 ## Shell 行为（settings.toml）
 
-若干此前为编译期常量的 shell 行为旋钮，可免重编调校。文件位于 `~/.heartflow/settings.toml`（用户）与 `.heartflow/settings.toml`（项目，逐项胜出）。每个字段可选，缺省复现内置行为；类型错或越界的值跳过并告警，绝不阻断启动。改后于下一回合边界热重载生效（`frame_budget_ms` 例外，仅启动时读取）。`hf config export settings` 导出当前生效值作为模板。
+若干此前为编译期常量的 shell 行为旋钮，可免重编调校。回合 dock（§35/§39）的三旋钮也在本表：`dock_enabled = true`（回合中底部常驻输入区/状态行；`false` 回到纯滚动渲染）、`dock_hints = true`（提示行）、`dock_status = true`（横线+状态行：spinner 相位/thinking 量/queue/steered/todo/运行中 job 及时长/mode/web/effort/model/ctx）。文件位于 `~/.heartflow/settings.toml`（用户）与 `.heartflow/settings.toml`（项目，逐项胜出）。每个字段可选，缺省复现内置行为；类型错或越界的值跳过并告警，绝不阻断启动。改后于下一回合边界热重载生效（`frame_budget_ms` 例外，仅启动时读取）。`hf config export settings` 导出当前生效值作为模板。
 
 ```toml
 [settings]

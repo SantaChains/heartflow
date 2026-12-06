@@ -257,6 +257,29 @@ enum CredentialSource {
 
 **明确不做**：向量/embedding 记忆（C 组保留候选，FTS5 先行够用）；不把 mission ledger/job registry 暴露为 agent 工具（内部面）；不做跨设备同步；标题不做多轮改写（首回合一次定稿）。
 
+**S1 落地（2026-12-05，未提交）**：`session_search` 与 `session_read` 两个只读原生工具，实现面 `crates/cli/src/session_tools.rs`（wire spec 在 tools crate，执行在 CLI 层，同 `ask_user` 的分工——历史库与压缩归档归 CLI 所有）。
+
+- **数据面比设计多一层**。设计写「直接复用 store FTS5」，但镜像只保留会话的**现行**转录：压缩缩短转录后 `mirror_to_store` 走全量重写，被压掉的消息从库里消失。只查库的话，长会话（恰恰最需要回溯的那些）在压缩后搜不到更早的内容。所以检索扫两个面：历史库 FTS5（现行转录）+ 压缩归档目录（§19 P0 写下的 `sessions/archive/<id>/NNNN.json`），归档扫描每次调用重新解析、32MB 封顶，超限在结果里明说。归档命中用与 FTS 短语一致的语义（大小写不敏感的连续子串），CJK 可用。
+- **两套位置序号**。live 的位置沿用历史库的消息序号（检索命中给的就是它，`offset = position - 2` 直接可读）；archive 的位置是归档内的先后序号。二者不互通，页头互相指向对方。
+- **`session_read` 默认读当前会话**（设计外新增）：省略 `session_id` 时取 `SessionState.session_id`，不铸造；从会话树外恢复的快照，归档根随快照位置走，默认根下同名目录跳过。库里没有该会话时回退到权威快照文件加追加段（库是可删重建的缓存）。
+- **`compact` 模式**（设计外新增）：每条压成一行 ≤200 字符，用于先略读归档再细读。
+- **`filter` 收窄为 `session_id`**：设计里的通用 filter 对象没有第二个实例，不预先抽象。
+- **检索片段以匹配处为中心**：历史库自带的 snippet 是消息开头 300 字符，长工具结果里的命中不在其中；落地的做法是对进入本页的 live 命中重新加载转录、取匹配处前 120 / 后 180 字符。
+- **预算**：检索 6000 字符、默认 10 条（上限 50）；读取 12000 字符、默认 20 条（上限 100）、单条正文 1200；页在预算处停下并给出续读 offset，至少返回一条。
+- **安全**：`session_id` 必须是单一路径分量且不含两种分隔符（防目录穿越）；归档目录与记录文件不跟随符号链接；历史库按次以只读句柄打开；库打不开或不存在时结果里明说只搜了归档，不以「无命中」掩盖。
+- **接线**：四个 Deny 默认档（read-only / plan / spec / acp）显式 Allow（否则落到 Deny，受限模式下无法回溯）；列入并发安全名单；ACP 分类为 Read / Search；`hf capabilities` 矩阵加一行「Recall of past sessions and of compacted-out history」（shared）。executor 增持 `SessionShared`，仅为读取当前会话 id 与归档根。
+
+验证：`session_tools` 24 个单测（跨两面排序、片段居中、单会话限定、无库 / 坏库提示、预算截断与续读无缝、压缩归档按写入顺序分页、默认当前会话、路径穿越拒绝、compact、工具调用与结果渲染、坏记录跳过并报告、外迁会话（归档随快照走）、快照回退、CJK 短查询、归档字节预算与扫描预算）；工作区全量测试、fmt、clippy(-D warnings)、panic 预算（debt=0）全绿。真机冒烟（`cargo test -p heartflow live_history -- --ignored --nocapture`，只读本机真实历史）：36 个会话、其中 5 个带压缩归档，停用词查询得 670+ 命中，单次调用 0.46s。冒烟暴露并已修：现行转录为空但有归档的会话，页头原先只报 0 条而不指向归档。
+
+**未做与已知边界**：
+- 真模型回合验收（「上次怎么改的」一问能回溯）需要用户陪测，本批只到工具面。
+- 结果按会话新近度排序而非相关度（与 `hf search` 一致）；停用词查询会得到大量命中，工具描述已提示用有区分度的短语。
+- `session_search` 覆盖本机所有项目，命中内容作为工具结果发给当前 provider——设计固有属性，已写进 `docs/src/sessions.md` 提醒。
+- 归档无索引，每次检索重新解析。§19 P2 若让历史库保留被压消息，归档扫描可退为兜底。
+- 会话 id 含路径分隔符或非 UTF-8 时不可寻址（`--resume` 自命名文件的极端情形）。
+- 工具面变化的固有后果：本机旧 cassette 录制回放会报 tool set differs。
+- §19 P3（压缩摘要末尾的指针文案）未做，它的承诺现在有了兑现对象。
+
 
 ### 19. 压缩可恢复性与持久记录面（2026-11-27 真机事故定案，未落地）
 
@@ -509,6 +532,13 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 测试（provider 70 全绿，新增 5 个）：两条非流路径经 mpsc 直驱端到端断言事件序 `TextDelta* → Usage → Truncated → MessageStop`、通知恰一次且文案含 4096/config.toml/继续；`end_turn`/`stop`/`tool_calls`/未知原因回归零通知；content_filter 措辞独立；无配置值时如实说 provider default。**流式路径的事件序覆盖仍须真服务器夹具**（AGENTS.md 流式铁律）：SSE 流构造器持私有 reqwest Response，内存不可构造；本批覆盖到决策函数与发射点可审计，真机冒烟沿用既有 cassette 纪律。P2（usage 显示 out N/上限）与 P3（预算评估）未动。
 **来源**：本仓 `doc/会话.md` 事故记录；`crates/provider` / `crates/api` 上述行号；Responses 方言既有实现（`adapter.rs:1040-1055`）作为同构范本。
 
+**P2 落地（2026-12-03，未提交）**：命中上限时 usage 行 out 段变 `out N/上限`（设计第 4 条，「差 83 token」一眼可见），plain 与 TUI 同规则。
+
+- 分类器 `provider::adapter::hit_output_ceiling(reason)`（与 `truncation_reason` 同文件同源，措辞改动不会甩开它）：匹配本仓仅有的两种上限文案——`truncation_reason` 的「max_tokens = N」（数字与 provider default 两种拼写）与 Responses 方言的裸 `incomplete_details.reason`（`max_output_tokens`）；runtime 两处软着陆（iteration limit / turn token budget）与 content_filter 文案不含指纹、不匹配。`AgentEvent::Truncated(String)` 线型不动——cassette 事件保真依赖它。
+- 上限值两个来源、同一事实：TUI 走 `ProviderSelection::max_tokens()` 新 accessor（`Profile` 携带的具体值，env 模式 None），`main.rs` 建 Chrome 时随 `context_window` 一并装入，`view` 状态栏在 `app.hit_output_ceiling` 置位时渲染 `out N/ceiling`；REPL/plain 走 `provider::config::configured_output_ceiling(&settings)`（flags 不参与——`--provider/--model` 从不选择 max_tokens，无旗 resolve 与活动传输同值），turn 回合末在同一份 `load_merged_settings` 读数上取值。两边只在 `hit_ceiling`（回合内 `Truncated` 臂置位、`TurnStarted`/新 renderer 复位）时生效，其余回合保持 `out N`。
+- 测试：provider 新增 2 个（分类器六文案正反例、ceiling helper 表默认/env 三态），cli 新增 1 个（`usage_line` 命中渲染 `in 2800 / out 4013/4096`、`None` 保持裸计数）；cli 380 / provider 74 全绿，fmt/clippy(-D warnings)/panic 预算（debt=0 justified=7）全绿。顺带把 `tool_exec.rs` ReadLedger 的 `lock().expect("read ledger poisoned")`（a21be8d 带入、违反锁污染恢复约定）改回 `unwrap_or_else(PoisonError::into_inner)` 惯用法——该文件属于约定点名的「工具入参校验缓存」家族，字段独立无跨字段不变量。
+- 接口面四面同步：AGENTS.md usage 行段、docs/src/configuration.md、bucket/heartflow.json notes、llms 重跑（.devin/wiki.json 无 usage 行提及，免）。P3（预算评估）未动。
+
 ### 25. 系统提示词 v2：信任边界、完成判据与注意力预算（2026-11-28 复盘 + 网络调研，未落地）
 
 **问题来源**：`doc/会话.md` 是对当前内置提示词的一次自评，逐条对应 `crates/runtime/src/prompt.rs:584-648`。它指出的不是“措辞不好”，而是五个结构性缺口；其中前三个会直接改变行为。
@@ -533,6 +563,40 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 **明确不做**：不把提示词写成 if-else 决策树（Anthropic “right altitude” 明确反对脆硬逻辑）；不继续堆规则（研究显示超过阈值遵循率非线性下跌）；不把 AGENTS.md 当可信授权源；不声称 `verify_graphics` 能判断视觉质量。
 
 **来源（2026-11-28 核实）**：本仓 `prompt.rs` 上述行号与 `docs/history/系统提示词编写原则研究.md`（含 Lost-in-the-Middle、Instruction Stacking Collapse、instruction dilution、Claude Code 200 行建议等引用）；Anthropic《Effective context engineering for AI agents》（right altitude、最小高信号 token 集，https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents）；Claude Code Glossary 的 verification loop 定义（https://code.claude.com/docs/en/glossary）；AGENTS.md 注入案例（https://blog.traversaal.ai/agents-md-prompt-injection-instruction-file-location-hijacks-coding-agents/）与 CapScope 论文（https://arxiv.org/html/2609.08371v1）；OpenAI prompt guidance（结果导向、避免旧指令堆栈，https://developers.openai.com/api/docs/guides/prompt-guidance）。
+
+**同行提示词一手对照（2026-12-05，本地克隆 `gitmine/system-prompts-and-models-of-ai-tools`，HEAD `119b8ad`，快照日期 2026-01-21）**：§37.7 提名的零成本条目升级为实证。**许可证红线**：该仓为 **GPL-3.0**，且各提示词的版权归属各厂商——按根 NOTICE 纪律，**只可提炼结构与原则，禁止逐句移植任何文字**（提示词文本即仓库内容，抄入 hf 即构成衍生）。本节记录全部为对结构的转述与量测，不含原文引用。快照偏旧（部分文件为 2025 下半年版本），「现状」结论须以各仓当前 HEAD 为准。
+
+*量测（hf 侧用 `hf system-prompt --cwd .` 实测，2026-12-05）*：
+
+| 对象 | 准则段 | 工具规范 | 结构流派 |
+|---|---|---|---|
+| hf v1 | 静态段 4,327 B，全 prompt 7,729 B | 在 tool spec（手写 json!） | 五节纯文本，无标题层级 |
+| Claude Code 2.0 | 13,171 B | 49,470 B（Tools.json 另计） | markdown `##` 分节 + `<example>` 对话样例 + `<env>` 块 |
+| Codex CLI（2025-08-20 交互版） | 24,206 B 含 apply_patch 语法 | 在 tool spec | markdown 层级 + 高/低质量计划对照样例 |
+| Gemini CLI | 19,164 B | 在 tool spec | `#` 四节（Mandates/Workflows/Guidelines/Examples），首尾各一道收束 |
+| Cline | 准则占比小 | ~35 KB 内嵌（# Tools + 6 个调用样例） | XML 流派，工具规范即提示词主体 |
+
+结论：hf 的准则段是 Claude Code 的约 1/3、Codex 的约 1/5，体量已在「个位数到十几条硬约束」红线之内，**§25 P1.6 的「再降 20%」目标与同行对照矛盾——v1 的问题从来不是冗余总量，而是缺口 1-4 的结构性缺失**。建议 P1.6 的量化目标由「降 20%」改为「硬约束条数不增」，把省下的预算让给完成判据与信任分层。
+
+*四家共有而 hf 缺失的结构（按对 §25 的价值排序）*：
+
+1. **收尾自查清单**（四家全有，hf 无）：Claude Code 有明确的完成前确认动作，Codex 有「收尾检查工作区状态、清除脚手架文件」段，Gemini 首尾两道「持续到任务完全解决」收束。hf 第 9 条只要求「报告验证了什么」，无「回读原请求 / 跑测试 / 检查 diff 范围」三步。→ **直接坐实 §25 P1.2**，且是四家共识最强的一项。
+2. **被取消/被拒绝后的行为契约**（Gemini 与 hf 各有，Codex 无）：Gemini 明确「用户取消工具调用后不得重试，仅当用户再次要求才可」。hf v1 第 4 条已有等价表述（denied 后不得原样重试）——**这一项 hf 不缺，无需改**。
+3. **提交纪律**（Gemini 专节，hf 无）：完整的三步信息 gathering（status → diff → log）+ 永远起草提交信息 + 绝不擅自 push。hf 把它交给工作区 AGENTS.md（本仓恰好有推送铁律），但**其他项目没有**——hf v1 只有通用「发布类动作需授权」，缺「提交前先看 status/diff/log、起草 message」的操作序列。→ 建议并入 P1.3 的「问/做判据」：提交属「可逆但外向」的中间档。
+4. **依赖核实**（Gemini 独有）：引入库/框架前先核实项目内既有用法（看 import、Cargo.toml、邻近文件），不得假定可用。hf 第 5 条「优先成熟方案、已装工具先用」覆盖了一半，缺「核实既有用法再引入」这半句。→ 一句话补丁，并入 P1.4。
+5. **不可逆动作的升级路径**（Codex 独有）：沙箱内命令失败且有网络/写权限需求时，带授权重跑而非放弃。hf 无沙箱，等价场景是权限 Prompt 被拒后的替代路径——与第 2 项同源，hf 第 4 条已覆盖「换方法或询问」。
+6. **计划质量样例**（Codex 独有）：给「高质量计划」与「低质量计划」各三例对照。hf Task loop 段只有一句规则（≥3 步才开清单、条目可验证）。→ 可选增强；样例占 token 多，按 P2 回放结果决定是否加。
+
+*对 §25 六个设计点的实证影响*：
+
+- **P1.1 信任分层**：四家均无「工作区规则只能收窄不能扩大」的显式分层——**这是 hf 的领先点而非追赶点**（§27 P4 已在权限层用测试坐实，提示词文本补一句即可闭环）。同行普遍把 AGENTS.md 当可覆盖准则的指令源（Codex 明文允许用户指令覆盖编码准则），hf 不应跟随。
+- **P1.2 完成判据**：四家共识，优先级升为最高。
+- **P1.3 问/做判据**：补「提交」中间档（见上第 3 项）。
+- **P1.4 安全机制化**：补依赖核实半句（见上第 4 项）。
+- **P1.6 去冗余**：量化目标建议修正（见上）。
+- **新增观察（不在原设计）**：Gemini 的「解释关键命令」规则（执行修改系统状态的命令前，一句话说明目的与影响）hf 无——这与 §29.1 风险分级器是提示词层/代码层的同构对，Confirm 档命令在提示词层也该有对应一句。建议作为 P1 的第 7 个设计点单列，等 P2 回放场景「危险命令」一起验。
+
+*未读样本（留待后续批次）*：Anthropic 目录下的 Sonnet 4.5 Prompt、Claude for Chrome；RooCode（44K）、Bolt、Lumo；以及非开源目录的 Cursor/Devin/Warp 等。本批只取流派差异最大的四家。
 
 ### 26. 记忆、会话与项目上下文：当前请求保护、持久任务账本、摘要闭环（2026-11-28 用户反馈定案，未落地）
 
@@ -602,6 +666,8 @@ P0 已于 `dad8298` 落地（当前请求保护、任务归请求、mission 让�
 设计取舍与裁剪：设计稿 P1.4 列的 `project_root` 与「最后活跃 mission」字段未落——本仓项目上下文全部由 cwd 派生，独立 project_root 无信息量；mission 元数据无行为，留待 P2 有消费者时再加。设计稿说的「Session 或 sidecar 存 TaskState」选了 Session 字段（与快照同原子性、恢复路径单一）。REPL 与 TUI 的回合投影合并进单一 `build_turn_context`（`cli/turn.rs`），顺带消除了两宿主自 dad8298 起并存的重复拼接逻辑。任务分区号的「r0 起名」与「逐条分区」是对实现期的两处真实不一致（空串分区、跨分区条目被单号错标）的修正，由回环测试抓出。
 
 离线验证：runtime 315、tools 108、CLI 343 测试通过（新增 session 元数据回环与旧快照兼容、账本导出/恢复回环与分区顺延、resume 决策表、turn context 组装与漂移节流共 7 个用例）；fmt / clippy(-D warnings) / panic 预算（debt=0 justified=7）全绿。真机冒烟项（REPL 双目录 resume 提示、TUI 任务面板恢复、真实漂移提示）待用户陪测——本批无法在 agent 无 TTY 环境验证交互路径。
+
+**回合用量口径修复（2026-12-06，工作区未提交）**：复审发现 mission 预算被**平方级重复计费**——`TurnSummary.usage` 携带的是会话累计（`cumulative_usage()` 快照差之前就是累计值），而 REPL/TUI settle 的 `auto_record_turn` 按 `record_turn` 的累加语义把它当回合增量记进 mission 账本，长 mission 几回合即假性 `budget_exhausted`，回合 token 保险丝也随之过早收紧。修复：字段改名 `turn_usage`，语义改为回合增量（对回合起点快照逐轴 `saturating_sub`），字段名即契约；回合 token 保险丝的单位同步改为 input+output（与账本口径一致，cache 轴不计入，防 cache-heavy 提供方提前触发保险丝）。防回归测试钉住「第二回合的 turn_usage 不含第一回合的累计」。同批起 `TurnSummary.stop`（KI-015）携带预算截停类型，摘要记录的 `next` 段相应带截停标记。
 ### 27. 分级上下文注入、去重与主动提醒：Agent 能力 vs 系统支撑能力（2026-11-28 调研定案，未落地）
 
 **现状（源码实证）**：heartflow 的上下文注入是“全量、每回合、无账本”的平面结构，规模一上来就同时踩 context rot、重复注入和提示词越权三个坑。
@@ -830,6 +896,8 @@ jcode `jcode-compaction-core`（`lib.rs` 常量区注释完整记录事故教训
 - 413 payload 恢复：PAYLOAD_IMAGE_CHAR_BUDGET=12MB（Anthropic ~32MB body 上限的保守预算），应急截 base64 图像。
 
 **hf 对应现状**：walkback 配对已有（`compact.rs:667`，比 jcode 多修一层 repair_tool_pairing）；TokenCalibration 用 provider 实报校准已覆盖 split accounting 目的；0.95 同步硬压缩档与 413 payload 恢复 hf 无对应。**待核对项**：hf 图像块 token 计费方式（若按序列化长度估算则有连环压缩同款风险）。
+
+**待核对项已核对（2026-12-03，代码审计，无缺口）**：hf 图像 token 计费三层均不接触 base64 序列化长度——① 压缩阈值的事前估计（`compact.rs::estimate_message_tokens`）对 `ContentBlock::Image` 收 `IMAGE_TOKEN_ESTIMATE = 1500` 定额（`compact.rs:229`），注释明示拒绝按 payload 长度计费（「charging the payload would overestimate a large image by orders of magnitude and force premature compaction」——jcode 同款教训已先行落地）；1,500 对 1024² 是合理量级（Anthropic ~750 px/token ≈ 1,365，OpenAI high-detail ≈ 1,105），定额残差由 TokenCalibration 仿射拟合（provider 实报 vs 预测，中位 ~-1.5%）吸收。② 回放投影（`conversation.rs:656`）把 verbatim tail 之外的陈旧图像折成只报 KB 数的短 Text 占位——既免每回合重传，也把 base64 挡在估算面外。③ ctx 段的事后口径是 provider 实报计费 token（图像按分辨率计费已含入）。另核 `generate_image` 工具结果只回 `{path, bytes, model, size}` 文本报告（`image.rs` 的 `GenerateImageReport`），生成图落盘不回灌 base64；`read_image_attachment` 的用户附件走 Image 块（即 ① 的定额计费）。结论：jcode「压缩后估算反升连环压缩」风险在 hf 不存在，本项关闭；0.95 同步硬压缩档与 413 payload 恢复两缺维持原状（低优先备查）。
 
 ### 29.4 429 语义分类与 provider failover（低优先）
 
@@ -1070,9 +1138,11 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 **P0 落地记录（2026-12-01，同日 commit）**：`crates/tools/src/web.rs`——`MAX_TEXT_CHARS` 超限时不再 `take(头部)`，改 `select_blocks_by_budget`：空行切块、首尾块永远保留（文档开头 + 结论/基准表正是旧截断丢的部分）、`WebFetchInput` 新增可选 `query`（查询目的），有 query 时 middle 块按词频交集分数降序入预算（RECOMP 抽取式降级，零新依赖），无 query 时均匀步进采样保分布；省略处插 `[… omitted …]` 标记 + 尾注提示传 query 偏置；`truncated` 语义不变。三单测：query 偏置保首尾 / 无 query 保首尾与 spread / 短文透传。spec 描述与 schema 同步（query 字段）。
 
 **来源（2026-12-01 核实）**：trafilatura 官方 evaluation 文档（990 文档基准表）；edenai「Prompt Compression Comparison: LLMLingua vs RECOMP」横评；arXiv 2610.21165 / 2509.19228 / 2304.08467 / 2307.06945；brightdata「LLM-Ready Markdown Fetch Tools 2026」（reader 免费额度 20 RPM 佐证服务形态）；本仓 `web.rs:16/:196-197/:755-767`。
-## 35. REPL 非阻塞化与流式可见性：阻塞输入、思考黑盒、steer 死代码（2026-12-01 批次，双会话 journal 实证，未落地）
+## 35. REPL 非阻塞化与流式可见性：阻塞输入、思考黑盒、steer 死代码（2026-12-01 批次实证；2026-12-06 批次 P0 输入半落地——回合 dock）
 
 **实证回溯**：两个「分析一下项目」会话（`1796137631050-10816` / `1796120202470-10116`）同型终局：109 秒内 90 次工具调用（read 52 + bash 38）、assistant 全程 0 条文本、读完 `runtime/main.cpp` 后进入最终综合响应，provider 长思考期间 journal 零新增、REPL 完全无法输入——用户感知「每次到这就卡住」。磁盘证据链：history.txt 23:07:10 输入记录、compaction-stats 23:08:59 更新（回合边界后压缩执行）、journal 22:42 后静默。流层有 120s 空闲看门狗 + 2 次重试（约 6 分钟后报错返回），但用户等不到。
+
+**更正（2026-12-05，第四个同型会话后复核）**：上文把「每次到这就卡住」归因于 provider 长思考，不成立。两个会话的模型请求数都恰好是 64，是 `max_iterations` 软着陆结束了回合（KI-015）；随后的静默是 `save_session` 自锁（KI-014，9f5b97b 于 2026-12-01 13:11 引入），与 provider 无关，用一个字的提示词也能复现。本节的 P0（流式期间可输入）与 P1（输出契约）仍然成立且必要，但 P0 的「thinking 计数」解决不了当时的症状；REPL 侧的最小并入也不足以承载常驻输入区、新会话与队列，界面方案另行设计。
 
 **hf 现状（一手核实）**：
 - `turn.rs`：`AgentEvent::Steered` 分支注释原文 "the blocking REPL cannot type mid-turn"——steer 邮箱在 CLI 是死代码，仅 TUI/编排器可用。
@@ -1088,6 +1158,18 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 **明确不做**：REPL 全量异步重写（crossterm 事件循环与行编辑器整体重构，收益/风险比差，P0 最小并入即可）；steer 的回合中途打断注入（只在安全边界 drain，沿用 §11.2 裁决）；thinking 全文渲染进主输出流（干扰 markdown 块管线）。
 
 **分相**：P0 输入 + thinking 计数 → P1 输出契约注入 → P2 读取粒度 + subagent 合流。验收：长 reasoning 会话中可 Esc 中断、可键入 steer、spinner 显示思考计数；分析任务出现中间小结。
+
+**落地（2026-12-06 批次，P0 的「输入」半——回合 dock，工作区未提交、commit 待回填；真机陪测待用户）**
+
+实现没有走本节原 P0 的「流式消费循环内并入 crossterm 事件 poll」最小补丁，也没有做「明确不做」里排除的 REPL 全量异步重写，而是 2026-12-05 更正段预告的第三条路——**回合 dock**（`crates/cli/src/dock.rs` 新模块 + `turn.rs` Sink 抽象）。回合期间 REPL 持有一个三行内嵌视口（状态行/输入行/提示行）钉在屏幕底部，回合输出经 CompanionTerminal 的锚点自愈滚动到视口上方（astrcodey/codex reflow 模式，基建 §28 P1 已有）。原「明确不做」的裁决语境是 spinner 补丁与全量重写二选一；dock 是中间形态：空闲态编辑器原样保留，raw 会话只覆盖回合期间，空闲/回合的交接仍走完整 teardown/setup。
+
+- **回合内输入**（P0 主目标）：draft 实时编辑；Enter 入队（follow-up 队列，回合后由 loop 顶 `deliver_queued_injection` 逐条投递——§11.4 既有管线，REPL 侧首次接通）；Ctrl+S steer 进 §11.2 邮箱（`AgentEvent::Steered` 从死代码变活）；键位走 keymap（submit/steer_submit/interrupt 均可重绑），Ctrl+C 恒中断；斜杠命令行入队时被截留（`captured`），回合结束后经 `pending_line` 重新走完整 dispatch——命令永不进提示队列。
+- **状态行**（§31 调参面的 REPL 落点）：spinner 相位（Thinking/Tool N/Response）、queue N、steered N、todo x/y、jobs（每个运行中 job 带时长，`JobRegistry::running_elapsed` 新增，JobHandle 记 Running 翻转时刻）、mode、web（非 on 才显示）、effort、model、ctx 百分比。
+- **cooked 消费者协同**：权限提示（`DockedPrompter` 包装）与 ask_user（`interact.rs` 经 `ACTIVE_DOCK` 槽位）各自挂起 dock——停读键线程、退 raw、抹视口，结束后恢复重锚。挂起窗口内 SIGINT 仍可触发取消（dock 全程武装 tokio ctrl_c 监听）。
+- **架构面**：`TurnRenderer` 输出经 `Sink`（Plain/Dock）可插拔，所有 print 点收敛到 `write`/`phase_*`；`run_turn_interactive` 变分发器（TTY→dock，管道/测试→plain 原路径），11 处调用点全部显式传 `DockEnv`。dock 失败（raw/视口建立不成功）自动回落 plain。
+- **未做**：P0 的 thinking 计数（dock 状态行可挂，下一小步）；P1 输出契约；P2 读取粒度与 subagent 合流。
+- **测试**：dock 模块 6 个离线单测（键位决策/slash 截留判定/状态行分段与截断/时长格式），全套 workspace 回归绿；dock 的真实终端路径无 TTY 不可测，真机陪测待用户。
+
 
 ## 36. jcode.sh 视觉语言移植：等宽极简站点/界面设计参考（2026-12-01 批次，一手抓取调研，低优先级）
 
@@ -1108,3 +1190,221 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 **明确不做**：全站暗色（jcode 主体亮色，hf 终端产品本身暗色，站点保持亮色对比即可）；引入彩色 accent（与 jcode 极简灰阶相悖）。
 
 **优先级**：P3 待评估——仅当 hf 官网/文档站立项或 GPUI GUI（§23）启动时作为视觉基准；不单独排期。
+
+## 38. 严格站点处置与搜索链路完备化：站点策略表、正文体检、相关性护栏（2026-12-05 批次实测定案；2026-12-06 批次 P0+P1+P2 落地）
+
+缘起是用户的两个问题：知乎反爬是不是不好绕过；能不能给严格的站点起个名字，让搜索与访问都不要这些链接。本节先回答，再把 `web_search` 到 `web_fetch` 整条链路按现状、缺口、定案过一遍。§28 已定的边界不翻案：对抗性绕过不采，403/429 诚实上报，站点适配器优先于 HTML 硬闯。实测发现的五处缺陷已按纪律登记在 `docs/src/known-issues.md` 的 KI-009 至 KI-013，只登记不修复。
+
+**实测（2026-12-05，hf 自有路径）**
+
+方法：临时集成测试直接调用 `tools::web_search` 与 `tools::web_fetch`，与模型实际走的是同一个 client、代理解析、UA 与 robots 处理；跑完即删，不入库。网络条件：本机代理当时未生效、出口在境内，`www.bing.com` 被 302 到 `cn.bing.com`，ddg 超时进入冷却，五个境外站 `fetch failed`。所以 Bing 的数据只代表「无代理的境内网络」这一种形态；§28 边界段里「完全无代理时只剩 bing 没有实测到」由此补上。
+
+一、知乎在中文搜索结果里的占比。3 条中文查询共 29 条命中，知乎 5 条（问答 3、专栏 2），占 17%。另跑 2 条查询各 9 条命中，都带同样的 2 条知乎。对题的「rust 所有权」结果页前 5 条里有 2 条知乎专栏，「分布式系统 学习路线」前 4 条里有 1 条。
+
+二、抓取侧逐站表现。
+
+| 主机 | robots.txt（经 hf） | 直接请求（curl，同 UA，无 cookie） | hf web_fetch 现状 |
+|---|---|---|---|
+| zhihu.com（含 zhuanlan） | 整站 Disallow，连 /robots.txt 自身也被拒 | 问题页 403 Forbidden | 报 `robots.txt disallows …`，不发页面请求 |
+| mp.weixin.qq.com | 整站 Disallow | 未测 | 同上 |
+| xiaohongshu.com | 整站 Disallow | 未测 | 同上 |
+| weibo.com | 整站 Disallow | 未测 | 同上 |
+| www.linkedin.com | 整站 Disallow | 未测 | 同上 |
+| linkedin.com（裸域） | 200、text/html、123 字符的「Checking your browser before accessing linkedin.com」 | 未测 | 读不到规则，fail-open 放行 |
+| douyin.com | `*` 组只禁 /follow 与若干带参 URL | 200，`Set-Cookie: __ac_nonce=…`（JS 挑战） | 200，正文 0 字符 |
+| toutiao.com | 禁 /item/、/group/ 等文章路径 | 未测 | 首页 200，正文 0 字符 |
+| juejin.cn | 禁 /search、/editor 等路径 | /rust 返回 302 到 / | 200，正文 0 字符 |
+| bilibili.com | 只禁少数路径 | 200，请求未带 Accept-Encoding 仍返回 `Content-Encoding: gzip` | 见下文「构建差异」 |
+| csdn.net | Allow: / | 未测 | 首页 200，15,398 字符真实正文 |
+| reddit、x、quora、medium、facebook | 网络不可达 | 未测 | 未测 |
+
+三、Bing 的相关性。SERP 标题回显的查询是完整的，说明 hf 没有漏传；但 8 个不同的查询里只有 2 个对题。「rust 所有权」与「分布式系统 学习路线」对题。「rust tokio」在三种参数下分别拿到牛津 Bioinformatics 期刊页、拼多多开放平台登录页、通用 Rust 首页。「rust 所有权 借用检查器 原理」「Rust异步编程教程」「rust 所有权 生命周期」拿到同一组通用 Rust 页，后两条的 9 条命中逐条相同。「如何系统学习分布式系统」带不带空格都拿到「如何」的百科词条与歌词解析，并夹带一条成人内容的知乎问题。「大模型 agent 工具调用 是怎么实现的」拿到「大」字词典。对照实验排除了 hf 自己的嫌疑：去掉 `count` 参数后离题依旧；`mkt=zh-CN` 只在对题查询上试过，结果无差别。
+
+四、假成功。抖音、头条、掘金三站是 200 加空正文；LinkedIn 裸域的 robots.txt 是一张浏览器检查页，`parse_robots` 读不到任何规则于是放行。
+
+五、GBK 乱码。抽样 15 个主流中文站点，13 个 UTF-8、1 个 GBK、2 个不可达。GBK 的是 pconline.com.cn（响应头不带 charset，页面 meta 声明 `charset=gbk`），经 hf 抓回 50,821 字符，其中 8,721 个是替换符（17.2%），标题也是乱码，并按成功缓存。
+
+构建差异，记录在案以免误判。B 站视频页在 `cargo test -p heartflow-tools` 下抓回 23,121 字符乱码，起初记为缺陷，核对后不成立：reqwest 的 `gzip` 与 `brotli` 特性由 `crates/api` 声明，依赖图统一后发布版能解压（`cargo tree -p heartflow -e features -i reqwest`），单独编译 tools 时没有这两个特性才出乱码。GBK 那条不受此影响，发布版与测试构建是同一条解码路径。
+
+**回答：知乎反爬是否不好绕过**
+
+是，而且不值得绕。三层证据叠在一起：robots.txt 整站拒绝，说明站点方明确不让自动抓取；无 cookie 的直接请求被 403，说明即便无视 robots 也拿不到页面；页面正文靠 JS 加载并压在登录弹层后面，说明即便拿到 HTML 也没有正文。要打通只能走签名逆向、养 cookie、代理池这一路，正是 §28 已否决的对抗性路线。所以「起个名字，搜索与访问都不要」是对的判断，而且不是知乎一家的问题：微信公众号、小红书、微博、LinkedIn 的 robots 同样整站拒绝，抖音、头条是 JS 空壳。hf 现状是抓取侧已被 robots 挡住、搜索侧毫不知情，两个工具自相矛盾。
+
+**现状链路（代码实证）**
+
+搜索：`search::search`（`crates/tools/src/search.rs:81`）读 `HEARTFLOW_SEARCH_ENGINES` 取引擎，`fan_out`（:174）每引擎一线程并过 `health::run_gated`（并发 1、间隔不低于 120ms、失败冷却），各引擎 `fetch_hosted` 加纯解析器，收 `answered` 与 `failed`，`fuse::fuse`（`fuse.rs:98`：`url_key` 归一、跨引擎合并、RRF k=60、截到 limit），`fit_budget`（:199：标题 200 字符、摘要 500 字符、预算默认 12,000），报告。
+
+抓取：`web_fetch`（`web.rs:535`）解析 URL，`ensure_public`，建 client，读 cookie jar，查磁盘缓存（:560，先于 robots），robots 检查（:574，只看初始 URL），每主机限速（:581），退避发送（:588，重定向在 `send()` 内由 `Policy::limited(5)` 自动跟随，:55），最终 URL 复检（:620，只做 SSRF，且发生在请求之后），读 body 至多 1 MiB，`from_utf8_lossy`（:650），HTML 转 markdown，2xx 即缓存（:675），报告。
+
+**缺口（按危害排序，括号内是对应的 KI）**
+
+- G1（KI-012）重定向链不逐跳检查。robots 只看初始 URL，SSRF 只在最终 URL 上事后补一次；中间跳转不检查，内网跳转的 GET 会先发出再被拒绝，以内网为中间跳转、公网为终点的链路连报错都没有。属安全相关。
+- G2（KI-011）离题应答没有护栏。`parse_bing` 只校验 `id="b_results"` 容器存在，答非所问的结果照常进融合；境内无代理时 bing 是唯一应答引擎，模型拿到的是看似可信的无关链接。
+- G3（KI-010）假成功。200 加空正文、200 加浏览器检查页都按成功返回；检查页正文非空，会写盘缓存 6 小时。
+- G4（KI-009）搜索不感知抓取侧的可读性。整站被 robots 拒绝的链接照常占名次与限额，模型逐条抓取才被拒。
+- G5（KI-013）非 UTF-8 乱码。声明 GBK 的页面以替换符返回并缓存。
+- G6 Bing 请求形状与已知可用的形状不一致。不带 `Accept-Language`，不带安全搜索参数 `adlt`；`count` 无效；`bing.com/ck/a` 的跳转包装没有解包逻辑（今天的响应里没出现包装，属潜在缺口，SearXNG 的实现有处理）。
+- G7 解压特性归属是隐性的。tools crate 自己声明的 reqwest 不含 `gzip`、`brotli`，靠 api crate 的特性统一才在发布版可解；`deflate`、`zstd` 两个方向都不覆盖。
+- G8 模型面契约沉默。两个工具的 description 没有告诉模型哪些站点读不了、空正文是什么意思、被拒之后该怎么办。
+
+**设计定案**
+
+目标链路如下，标「新增」的是本节加入的步骤。
+
+搜索：查询，引擎请求（闸门），应答结构体检（已有），【新增】相关性体检，【新增】站点策略过滤，归一去重融合，限额，字符预算，【新增】报告带 `excluded` 与说明。
+
+抓取：URL，【新增】站点策略，SSRF，robots，缓存，限速与退避，【新增】重定向逐跳复检，读 body，【新增】正文体检（解码、压缩、挑战、空壳），缓存，【新增】报告带 `unreadable`。
+
+一、站点策略表（G4）。编译进二进制的种子表，零依赖，不引公共后缀列表。
+
+| 条目 | 类别 | 依据 |
+|---|---|---|
+| zhihu.com | Wall | robots 整站拒绝；直接请求 403；占中文结果 17% |
+| mp.weixin.qq.com | Wall | robots 整站拒绝 |
+| xiaohongshu.com | Wall | robots 整站拒绝 |
+| weibo.com | Wall | robots 整站拒绝 |
+| linkedin.com | Wall | www 的 robots 整站拒绝；裸域以浏览器检查页应答 |
+| douyin.com | Shell | `__ac_nonce` JS 挑战，200 加空正文 |
+| toutiao.com | Wall 加 Shell | 文章路径被 robots 拒，首页 200 加空正文 |
+
+Wall 指 robots、403 或登录墙，Shell 指靠 JS 渲染的空壳。实测可读因而不收的有 csdn.net、doc.rust-lang.org、developer.mozilla.org、runoob.com、rustwiki.org、theajack.github.io、javaguide.cn、baike.baidu.com；bilibili.com 的 robots 放行且发布版可解压，也不收；juejin.cn 只测到首页空壳、文章页未测，暂不收（D38.7）。reddit、x、quora、facebook、instagram、medium 本机当日不可达，待补测（D38.1）；公开资料称 reddit.com 对 `*` 整站 Disallow，未取原文，按未核实处理。
+
+匹配规则：主机（`Url::host_str()`，已是小写与 punycode）等于条目，或以点号加条目结尾。`zhihu.com` 命中 www.zhihu.com、zhuanlan.zhihu.com、link.zhihu.com，不命中 notzhihu.com；`mp.weixin.qq.com` 只命中这一个主机。粒度由条目自己表达，所以不需要公共后缀列表。条目校验：非空、至少两段、每段只含 `[a-z0-9-]`、不是 IP 字面量；非法条目写进 `note`，不阻断。
+
+扩展入口是环境变量 `HEARTFLOW_WEB_BLOCKED_SITES`，逗号分隔，叠在种子之上，只增不减。选环境变量而不是 config.toml 有两个理由：tools crate 按依赖拓扑不能依赖 provider 的 config；既有 web 旋钮（`HEARTFLOW_SEARCH_ENGINES`、`HEARTFLOW_WEB_CACHE`、`HEARTFLOW_COOKIE_JAR`）全是环境变量。不改写成 `-site:` 查询：改查询会改变结果页本身，各引擎语法也不一，过滤放在结果侧才可控。
+
+二、搜索侧过滤（G4）。位置在 `search_with` 收完 `answered` 之后、调用 `fuse` 之前，对每个引擎的列表 `retain`。名次语义保持「只对留下的 URL 递增」，与 `url_key` 解析失败不占位是同一条纪律（`fuse.rs:102-120`）。报告新增 `excluded`（条目到被剔除的唯一 URL 数，空则不序列化，同 `failed` 的做法），`note` 追加一句说明。P1 再让引擎多要 50%（`limit` 加其一半，封顶 25）补偿预期剔除；Bing 不论 count 只给一页约 10 条，这一项收益有限。
+
+三、抓取侧拒绝与重定向（G1、G4）。拒绝位置在解析 URL 之后、`ensure_public` 与缓存查询之前。先于缓存是为了让后加的条目对已缓存的副本同样生效。错误文案带下一步：`zhihu.com is on the blocked-site list (anti-bot wall); web_fetch cannot read it — look for the same content on another site or pass the link to the user`。对 Wall 类站点 robots 现在已经会拒，策略表的增量有三点：省掉每主机一次 robots.txt 请求；文案从「robots 不允许」变成「该站点读不了、请换来源」；Shell 类站点 robots 拒不了，由策略表给出确定结论。
+
+重定向分两步。P0 在 `final_url` 上补站点策略与 robots 复检，命中即报错并带上最终 URL，不返回正文也不缓存；请求此时已经发出，这是止损，不是防护。P1 改成逐跳手动跟随（`redirect::Policy::none()` 加自写循环，上限 5 跳），每个 `Location` 在发送前过站点策略、`ensure_public`、robots 三道检查。robots 的检查要在循环里同步取 robots.txt，reqwest 的 redirect 回调跑在运行时线程上做不了阻塞请求，所以不能走回调。P1 落地后「内网跳转先发出再被拒」的窗口才真正关上。
+
+四、正文体检（G3、G5）。纯函数，输入 status、content-type、最终 URL 与解码后的正文，输出不可读的原因。
+
+- `binary`：content-type 不是文本类（image、octet-stream、pdf、zip 等），或正文含 NUL。文案点名类型，PDF 提示未支持。
+- `undecodable`：替换符占比超过 5%。解码链落地后只剩真二进制会命中，是解码的兜底。
+- `empty`：2xx 的 HTML，提取正文去空白后不足 80 字符，判为「页面由 JS 渲染，web_fetch 读不到」。
+- `challenge` 与 `login`：短正文（不足 600 字符）命中标记。英文标记如 checking your browser、just a moment、verify you are human、enable javascript and cookies、ddos protection、challenge-platform、`__ac_nonce`、`__ac_signature`；中文标记如人机验证、安全验证、滑块验证、正在验证您的浏览器、浏览器安全检查、访问过于频繁、请完成验证、登录后查看。限定短正文，是为了不让长页面里一个登录表单或一句「验证码」被误判。
+
+落点是 `Ok(report)` 加 `unreadable: Option<String>`，None 时不序列化，形状不变，同 `cookieJarWarning` 的做法。不转成 `Err`，因为状态码、标题与最终 URL 对模型仍然有用。命中体检的一律不缓存。非 2xx 的处理不变。
+
+解码链按这个顺序：Content-Type 的 charset，BOM，前 1024 字节里的 `<meta charset>` 与 `<meta http-equiv>`，严格 UTF-8 校验，`chardetng` 嗅探加 `encoding_rs` 解码。两个 crate 已是 runtime 的直接依赖，在 Cargo.lock 里，tools 加为直接依赖不引入新下载。`raw=true` 的语义不变。
+
+五、相关性护栏与 Bing 请求形状（G2、G6）。词项是查询按空白切分后转小写；拉丁词项取前 5 个字母做前缀匹配以容忍词形与拼写纠正，CJK 词项整串子串匹配。命中率是在该引擎结果集任一条的「标题、摘要、URL」里出现的词项数除以词项总数。命中率不超过 1/2 判离题。用今天看到的结果回放：「rust tokio」的牛津期刊页与拼多多页是 0/2，通用 Rust 页至多 1/2；「rust 所有权 借用检查器 原理」的通用 Rust 页至多 1/4；「Rust异步编程教程」的雨课堂页是 0/1；「如何系统学习分布式系统」是 0/1；对题的「rust 所有权」与「分布式系统 学习路线」都是 2/2，通过。处置分三档：另有对题引擎时应答，离题引擎不进融合，列入 `failed` 并写明 `answered off-topic: 1 of 4 query terms found in its 9 results`，沿用既有通道；全部应答引擎都离题时结果照给，`note` 置顶说明；不进冷却闸门，因为这不是拒绝而是答非所问，冷却会误伤下一个查询。阈值是起始值，上线前要用带标注的查询集校准。
+
+Bing 的请求形状向 SearXNG 当前实现对齐（2026-12-05 读 `searx/engines/bing.py`，AGPL-3.0-or-later，只取协议事实，不取代码）。加 `Accept-Language`：查询含 CJK 用 `zh-CN,zh;q=0.9,en;q=0.5`，否则 `en-US,en;q=0.9`。这一项对出口在境外的代理网络最有用，否则中文查询拿到的是出口地的 locale。加 `adlt=moderate`：今天一条中性查询里出现了成人内容。去掉 `count`，§28 边界段已记它对无 cookie 客户端不生效，今天复测相同。解包 `bing.com/ck/a?…&u=a1<base64url>`，www 与 cn 两个主机都处理。`mkt` 不加。不发任何会话 cookie，即使它能改善相关性，那属于对抗性绕过。
+
+六、解压归属（G7）。tools crate 自己声明 `gzip` 与 `brotli`，api 已在依赖图里启用，零新增 crate；需要解压的一方自己声明，不再隐性依赖兄弟 crate 的特性。`deflate` 与 `zstd` 要新增 crate，是否值得看实际遇到的频率（D38.5）。`undecodable` 判定留在体检里作兜底。
+
+七、模型面契约（G8）。两个 spec 的 description 同步。`web_search` 说明读不了的站点已剔除、`excluded` 的含义、转交的链接不要去 fetch。`web_fetch` 说明被策略拒绝是带原因的错误、`unreadable` 各类的含义与下一步。
+
+**分阶段**
+
+P0 止血，全部在 `crates/tools`，零新依赖：站点策略表与匹配；搜索侧过滤、`excluded` 与 note；抓取侧先于缓存的拒绝；最终 URL 的策略与 robots 复检；正文体检与 `unreadable`、不缓存；两个 spec 文案。新增 `crates/tools/src/site_policy.rs`，体检函数从 `web.rs` 拆出。
+
+P1 正确性：重定向逐跳手动跟随；正文解码链；tools 声明 `gzip` 与 `brotli`；搜索向引擎多要 50%。
+
+P2 质量：相关性护栏；Bing 请求形状四项。
+
+P3 多样性：带密钥的搜索 API 引擎（Brave、Tavily、Exa，BYOK，沿 §28 P1 的 BYOK 后端判决），以及面向境内用户的 SearXNG 自建指引（D38.6）。
+
+接口面同步义务：两个报告结构新增字段、新增环境变量、spec 文案变化，落地时须同步 README、docs/src 的 tools.md 与 env-vars.md、AGENTS.md 的 web_search 段与环境变量表、bucket notes、wiki.json，并重跑 `bash scripts/gen-llms.sh`。
+
+**测试与验收**
+
+离线测试全部是纯函数，不碰网络：
+
+- 策略匹配：后缀、大小写、punycode、`mp.weixin.qq.com` 只命中单主机、notzhihu.com 不命中、非法条目进 note。
+- 搜索过滤：剔除发生在融合之前（被剔除项不占名次）、`excluded` 按 URL 去重计数、无剔除时 JSON 与现状逐字节一致、全部剔除时走「no results」并带说明。
+- 抓取拒绝：命中条目的 URL 在缓存查询之前返回错误，以缓存目录没有新增文件来断言。
+- 体检：五类各有 fixture（LinkedIn 检查页原文、抖音 `__ac_nonce`、空壳、`image/png`、GBK 乱码样本）；长页面不误判（正文含「登录」与「验证码」的 2 万字符页面不判 login 或 challenge）。
+- 解码链：头部 charset、meta charset、BOM、纯 UTF-8、非法序列兜底，五个样本。
+- 相关性：今天的离题样本以标题与摘要做成脱敏 fixture，全部判离题；对题的多词查询（如「kubernetes ingress nginx 配置」）不被误判。
+- 重定向：逐跳判定函数的三道检查各有拒绝样本，跳数上限。
+
+真机验收走 hf 自有路径：
+
+1. `HF_LIVE_QUERY="rust 所有权" cargo test -p heartflow-tools live_search -- --ignored --nocapture`：hits 里没有知乎，`excluded` 报 zhihu.com，其余都是可抓页面。
+2. `web_fetch` 知乎 URL：错误点名策略表并带换来源指引。抖音、头条、掘金：`unreadable` 有值，缓存目录里没有对应文件。
+3. `web_fetch https://www.pconline.com.cn/`：替换符为 0，标题可读。
+4. 境内无代理下重跑今天的查询：离题的要么在 `failed` 里被点名，要么 note 置顶，不得以正常结果的形态出现。
+5. 带标注的 40 条中英文查询上，相关性护栏把对题判成离题的不超过 1 条。
+6. 一个 302 到整站 Disallow 主机的公开跳转链接：报告错误并带上最终 URL；P1 之后目标站没有收到页面请求。
+
+**不做**
+
+对抗性绕过一律不做：签名逆向、会话 cookie 伪造（包括用来治 Bing 离题）、住宅代理、anti-detect 浏览器、验证码识别、仓内浏览器渲染，沿 §28。默认不接入第三方 reader 中转（r.jina.ai 一类）：每个 URL 都会交给外部服务，中转本身也可能在替用户绕墙，是否作为可选能力见 D38.6。不引入公共后缀列表依赖，不做 `-site:` 查询改写，不提供移除种子条目的开关。相关性的语义判重、按查询意图自动路由站点适配器、搜索结果翻页与时间范围过滤都不在本节。
+
+**待裁决**
+
+- D38.1 种子范围：实测过的 7 条直接入表；境外 6 家等可达网络下补测 robots 与页面表现后再定。
+- D38.2 被剔除的结果给模型看多少。建议按站点计数，另附至多 3 条「标题加 URL」供模型转交用户在浏览器打开：知乎上常有最好的中文回答，直接丢掉对用户是损失，转交不花抓取，模型即使无视提示去 fetch 也只是立即返回的拒绝。备选是只给计数。
+- D38.3 环境变量名与只增不减：建议 `HEARTFLOW_WEB_BLOCKED_SITES`，只增。
+- D38.4 相关性阈值与处置：建议不超过 1/2 判离题，多引擎时剔除、单引擎时保留并加 note，不进冷却。
+- D38.5 解压特性：建议 tools 自行声明 `gzip` 与 `brotli`；`deflate` 与 `zstd` 需新增 crate，看实际频率。
+- D38.6 带密钥的搜索 API 与 reader 中转：是否立项；密钥走环境变量，同 provider 密钥的纪律，只报来源不打印值。
+- D38.7 掘金与头条的收录证据：各抓一篇文章页（`/post/`、`/item/`）补证后再定。
+
+**来源（2026-12-05 核实）**：本仓 `crates/tools/src/search.rs`、`search/{fuse,normalize,health,engines,sites}.rs`、`web.rs`、`lib.rs` 上述行号；`crates/tools/Cargo.toml:21` 的 reqwest 特性，`cargo tree -e features -i reqwest` 对 heartflow 与 heartflow-tools 两个包的输出；SearXNG Bing 引擎源码 https://github.com/searxng/searxng/blob/master/searx/engines/bing.py（AGPL-3.0-or-later，只取协议事实）；SearXNG 相关讨论 https://github.com/searxng/searxng/issues/2797；reddit.com robots.txt 的公开讨论（r/bigseo，2025-06，经检索摘要得知，未取原文，按未核实处理）。探测用的临时测试文件已删除，未入库。
+
+**落地（2026-12-06 批次，KI-009 至 KI-016 一并，工作区未提交、commit 待回填）**
+
+P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记录在案：重定向没有先做 P0 止损再改 P1，而是直接落了 P1 的逐跳手动跟随（`redirect::Policy::none()` + 自写循环上限 5 跳，每跳发送前过站点策略、`ensure_public`、robots，`Url::join` 支持相对 Location），P0 的最终 URL 补检被它取代；tools 把 `chardetng` 与 `encoding_rs` 声明为直接依赖（定案四的预言成立——两者已在依赖图里，零新增下载）。
+
+- **站点策略表**（G4/KI-009）：`crates/tools/src/site_policy.rs`，种子 7 条照定案一，`HEARTFLOW_WEB_BLOCKED_SITES` 只增、非法条目（IP 字面量、单段、坏字符）进 note。搜索侧在 `search_with` 融合前 retain，名次只对存活者递增，报告新增 `excluded`（条目→唯一 URL 数，空则不序列化）；抓取侧在解析之后、SSRF 与缓存之前拒绝，文案带换来源指引。
+- **正文体检**（G3/KI-010）：`body_sanity` 纯函数五类（binary/undecodable/empty/challenge/login），落点 `unreadable` 字段（None 不序列化），命中一律不缓存；挑战标记先于空壳判定（挑战页可见文本通常不足 80，具体结论优先）；可见文本按字符数不按字节（CJK 三字节差三倍）。缓存命中在正文前缀宣告 age。
+- **解码链**（G5/KI-013）：`decode_body` 按权威序 Content-Type charset → BOM → meta charset（前 1024 字节）→ 严格 UTF-8 → chardetng+encoding_rs。
+- **重定向**（G1/KI-012）：见上。
+- **相关性护栏与 Bing 形状**（G2/KI-011）：词项命中率 ≤1/2 判离题；离题引擎在有对题同伴时不进融合、进 `failed`（写明 n/m），全部离题时照给并 note 置顶；不进冷却。零结果引擎不判离题（空集无证据）。Bing 去 `count`、加 `adlt=moderate`、`Accept-Language` 随查询脚本；`ck/a?u=a1<base64url>` 解包（www/cn），不伪造 cookie。
+- **web_fetch 选块与分页**（KI-016）：选块单元加级（空行块→标题行切→行边界 ≤1200 字符→字符硬切），首块恒保、尾块 ≤400 字符才保底；新增 `offset` 入参与 `nextOffset` 出参（页一带偏置、后续页为首个被省略单元起的连续窗口）；query 零命中正文明说；缓存命中正文宣告。两个 spec 文案按定案七同步。
+- **测试**：tools 161 个离线用例（种子匹配/剔除计数/抓取拒绝不触网/五类体检/解码五样本/护栏三态/解包三例/选块与分页/预算饥饿复现），runtime+cli 全套随批次全绿。D38.5 解压特性（gzip/brotli）**未做**：解码链落地后 undecodable 兜底已覆盖乱码面，解压特性另批处理。D38.1–D38.4/D38.6/D38.7 待裁决项维持原状（种子范围、转交条数、env 名已按建议值实现——`HEARTFLOW_WEB_BLOCKED_SITES` 只增、阈值 1/2）。同批的 KI-014/015 修复见 `known-issues.md`。
+
+## 39. 回合 dock v2：三区分离、滚动区域插入、定制面与折叠设计位（2026-12-06 批次，三源研究定案；v1 当日返工）
+
+**缘起**：用户真机验收 §35 P0 回合 dock 后报两症——「输入框、bar、agent 的输出重叠在一起」「md 渲染的标题还是没显示出来」；另要求：参考社区同类优秀 TUI（克隆代码分析）、多设计必要的定制 API、给 Claude Code 式 Ctrl+O 折叠（思考/输出/工具细节）留设计位。
+
+**根因（一个 bug 两症）**：v1 `write_above` 对每个完成行都把光标移回**同一个**视口顶行再打印——一批 N 行里前 N-1 行被末行覆盖；markdown 块的首行（通常即标题）被删＝「标题不显示」，输出与 dock 互相覆写＝「重叠」。教训：内嵌视口上方的输出插入不能依赖「写完再 heal 重锚」，必须从机制上保证 dock 行永不被写。
+
+**三源研究**（archive/ 浅克隆，同日）：
+
+- **openai/codex**（Apache-2.0，Rust + ratatui，同栈同形，最优先）：`codex-rs/tui/src/insert_history.rs` 的 Standard 模式即正解——DECSTBM `SetScrollRegion(1..viewport_top)` 把滚动区域限制在 composer 上方的屏幕行，光标停在区域末行，每行前发 `\r\n` 在区域底滚动一行、落一行；溢出自然进终端原生 scrollback，composer 行**从未被写入**；写入前按宽度预折行（URL 保真的自适应折行策略），`write_buffered` 单次突发写，光标位置中立。composer 视觉：`Block::default().borders(TOP|BOTTOM)` 灰色细线上下框住输入区，`composer_gap` 在其上方保留一行提示/间隔行；状态行是独立 widget（截断带省略号 + 超链接投影 + 按尺寸缓存的布局）。折叠：`transcript_view/disclosure.rs` 的 `Disclosure { expanded: HashSet<工具组id>, focused, detailed, live_ids }`——默认收起、按组展开、detailed 全展开、活动组单独追踪；Ctrl+T 开 transcript overlay（已提交 cell + 只渲染的 live tail，带缓存键），键位提示串 `ctrl+o t/f4 inspect activity`（Ctrl+O 是 leader 前缀）。transcript 是完整阅读面（search/select/copy/bookmark/footer）。本仓自身注释里引用的 astrcodey resize-reflow 与 maki-ui present 纪律已在 §28/编辑器落地，不另克隆。
+- **charmbracelet/crush**（**FSL-1.1-MIT——只借鉴设计思想，未取任何代码**）：全屏 alt-screen + viewport 滚动阅读；状态条 = TTL 瞬态消息（默认 5s）+ keyed 消息（属主清除前常驻）+ mode 徽章 + help 提示行；diff 折叠、thinking 窗口独立于主输出流。验证了本 dock `note_at` TTL 瞬态提示的取向（本仓 2s，crush 5s，均可调）。
+- **sst/opencode**（MIT）：转录/输入/状态三分面同构，无超出 codex 的新机制，未深读。
+
+**v2 实现**（当日落地，工作区未提交、commit 待回填）：
+
+- **分离机制**：`insert_above` 采用 codex Standard 模式（本仓以 `csi()` 裸序列出口实现 DECSTBM/RI——crossterm 0.29 无此命令，codex 是自制终端封装）；批内每行前置 `\r\n`（raw 模式必须 `\r\n`）；dock 不在屏底（area.y==0）时退化为普通写 + heal（罕见边界）。dock 行从机制上不可达，anchor heal 只服务 resize。v1 的 heal 依赖整体废除。
+- **三区视觉**：四行布局 = 空行（间隔）→ 横线+状态行（状态段 accent 色，行内余宽以 muted `─` 填满——codex composer 边框与 crush 状态徽章的折中，最简且不吞行）→ 输入行（`› ` + textarea）→ 提示行。`DockLayout { status, hints }` 决定行数（2/3/4 行），IME 锚点随布局行号走。
+- **批序保真**：`complete_lines` 纯函数切分完成行/残留半行，多行块顺序不乱——单测点名 v1 覆盖 bug（`batching_keeps_line_order_and_leaves_the_partial`），横线填宽与行数随开关亦有单测。
+- **定制面（API）**：`[settings]` 新三旋钮 `dock_enabled`（关掉即回 plain 滚动渲染）/`dock_hints`/`dock_status`，随 settings.toml 用户/项目两层覆盖与回合边界热重载既有管线走，`hf config export settings` 自动带出；键位面 submit/steer_submit/interrupt 全走 keymap 可重绑；主题 heading/accent/muted 三 token 已入 dock 用色。状态段是 `DockStatus` 结构化数据（queue/steered/todo/jobs+时长/mode/web/effort/model/ctx），后续加段是加字段加一段渲染，不动机制。
+- **测试**：dock 单测增至 9 个（键位决策/截留/状态段/横线填宽/截断/批序/布局行数/时长），全套 workspace 回归绿，panic 预算 debt=0（v1 的 expect 已在此前批次改降级）。
+- **真机**：非 TTY 路径（hf prompt）不受影响 exit 0；dock 的 DECSTBM 路径需要真终端，**用户陪测清单**：① 输出与 dock 三区分离、无重叠；② 长输出的标题行完整显示；③ 回合中输入/入队/steer/中断；④ `/status` 截留后回合结束执行；⑤ ask_user/权限弹出与恢复；⑥ 缩放终端后 dock 重锚。
+
+**折叠设计位（明确留位，不在本批实现）**：Ctrl+O/折叠沿 §32（Claude Code 三档 view mode）与本节 codex Disclosure 模型合流——dock 状态行加 `inspect` 提示位，回合历史以「已提交 cell + live tail」建模后，折叠态挂在工具组 id 上（默认收起、按组展开、detailed 全开），转录阅读面（滚动/搜索）沿 codex transcript_view 分层（视图持阅读态，应用持历史）。实现位次排在 §35 P0 剩余（thinking 计数，dock 状态行小步）与 §32 详略档位之后。
+
+**来源（2026-12-06 核实）**：codex `codex-rs/tui/src/{insert_history.rs,custom_terminal.rs,bottom_pane/chat_composer.rs,composer_gap.rs,bottom_pane/status_line.rs,chatwidget.rs,transcript_view/disclosure.rs,keymap.rs}`（Apache-2.0，浅克隆 archive/codex）；crush `internal/ui/model/status.go`（FSL-1.1-MIT，只读设计，未复制代码，浅克隆 archive/crush）；opencode（MIT，浅克隆 archive/opencode，未深读）。许可证对代码取用的约束已如实记录：仅 codex 机制被参考实现（实现为本仓自有代码，未复制），crush 无代码取用。
+
+**返工记录（2026-12-06 第二次真机验收）**：v2 上机仍有**晃动**与**闪屏**，输入条不在屏底。三症同源于锚点管理，与插入机制正交：
+
+- **晃动**：`insert_above` 写完光标停在历史区末尾（dock 区外），下一次 `redraw()` 的 `heal_anchor_drift` 探到光标在视口外即**重新推导视口矩形**（伴随 `append_lines` 滚屏 + `clear_region(AfterCursor)` 擦除）——dock 被拖到光标处再弹回，每批输出一次。插入机制钉住 dock、heal 又拖走，两机制互相打架。codex 的 insert_history 注释明言「cursor-position-neutral」，正为此。修法：插入突发末尾 `MoveTo` 还原 dock 的 IME 锚点（`ime_anchor` 抽出为 `redraw`/`insert_above` 共用），heal 从此恒为早退 no-op。
+- **输入条不在屏底**：`with_inline` 在当前光标处锚定，转录短时 dock 浮在屏中。修法：`pin_bottom`——begin/resume 先查 `crossterm::terminal::size()` 并 `MoveTo(0, screen_rows - height)`，视口落在最后 `height` 行；尺寸读不到时退回光标锚定。
+- **闪屏**：区域切换 + 批量写 + 帧差分的多段转义在 WT 上露出中间帧。修法：`print_above` 全程包 `BeginSynchronizedUpdate`/`EndSynchronizedUpdate`（编辑器 maki present 纪律同源），DEC 2026 兼容终端整段一次上屏。
+
+三条都是「终端所有权纪律」的细则而非设计变更：插入光标中立、视口钉底、绘制走同步帧，已并入上文机制描述。
+
+**同批追加（2026-12-06，用户截图验收反馈）**：
+
+- **工具实时计时**：`DockStatus.tool_started`（Instant）由 `set_tool` 在 ToolUse 落值，状态行的工具段走秒（`Tool 4: `bash` · 2.4s`，一分钟内显到十分位，之后并入 `fmt_elapsed`），150ms tick 逐帧重染；`set_phase` 清表——计时只属于工具段。结果行的最终时长照旧。操作者原话是「放在 tool 4 同一行，实时计时」：dock 面上工具行即状态行，达成；plain 面保持起始行+完成时长（scrollback 行不可原地重绘）。
+- **日志路由**：`init_logging` 的 writer 换成 `dock::LogWriter`（MakeWriter）——活 dock 在场时 WARN/ERROR 经 `print_above` 进历史区（行缓冲拼装 fmt 的分段写），不再以 stderr 直写光标处（实测一例 `repair_tool_pairing` WARN 落在转录中间、写穿 dock）。无 dock 时保持 stderr。陷阱记录：`resume()` 曾持 dock 锁调 `tracing::warn!`，LogWriter 再入同一非重入锁即死锁——守卫先 drop 再告警，锁内不得日志（同会话状态锁的绊线教训同源）。
+- **诊断提示**：dock 建立失败回落 plain 时打一行 `· dock unavailable this turn; plain renderer`——静默回落从外面读起来就是「dock 坏了」。用户截图实为 **plain 渲染路径**（thinking 原文直印、`· tool N` 转录行、无 dock 帧），即旧二进制或回落态，非 dock 行为。
+
+**同批第三段（2026-12-06，markdown 渲染完备，用户点名标题）**：
+
+- **标题阶梯（文档式，去 `#` 标记）**：H1 加粗+下划线、H2 坐色条 `▌ ` 后加粗、H3 加粗、H4+ 加粗斜体，全走 heading 色。参照系：codex 保留 `#` 标记仅分级样式（源忠实派），glow/mdcat 一派去标记走文档观感——对话流里源标记是噪音，采后者。两投影（project_ansi / RtProjector）同改，`write_styled` 的 KI-006 标题角色升级为带层级参数；`glyphs::HEADING_BAR` 入中央注册表。
+- **任务列表**：`[x]`→`✔ `（success 色）、`[ ]`→`◌ `（muted 色），替换原裸文本 `[x]`。
+- **删除线**：`ENABLE_STRIKETHROUGH` 开启，`Node::StrikeStart/End` 两节点；ANSI 侧 SGR 9/29 开合（与行内样式自然复合），ratatui 侧 strike_depth + CROSSED_OUT 修饰符复合。
+- **嵌套列表**：bullet 分级 `• `/`◦ `/`▪ `（一级保留 `glyphs::BULLET`）。
+- **测试**：4 个旧锚点更新（syntax subset/heading layout/ratatui heading/heading role）+ 新增阶梯用例与批序用例；cli 432 全绿，全门过。
+- **主题根因补记**：用户报「Dracula 配色没显示」的根因是 `~/.heartflow/theme.toml` 不存在（内置 Dracula 预设靠 `palette = "dracula"` 选中），已代写该文件；截图的橙色是默认黑泽明家族，非缺陷。
+- **第二轮真机反馈两修（同日）**：① `***粗斜体***` 不生效——`write_styled`/`text_style` 的互斥阶梯让 strong 分支吞掉 emphasis，改为 strong+emphasis 同真时复合 BOLD|ITALIC（strong 色），两投影同步；② 行内代码带字面反引号——`` ` `` 标记去除，只留 inline_code 色（与编辑器观感一致，源码里标记仍在）。`ColorTheme`（render.rs）补 `success()` 访问器供任务勾选着色。回归用例：复合断言（ANSI + ratatui 修饰符）+ 无反引号断言。
+

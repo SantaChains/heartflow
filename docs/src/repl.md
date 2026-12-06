@@ -31,6 +31,17 @@
 
 每个提示与回合都输出 OSC 133 shell 集成标记（A 提示 / B+C 提交与输出 / D 完成），ghostty、tmux 3.4+、iTerm2 等终端可原生跳转上一条提示、接收回合完成通知。
 
+## 回合 dock（回合期间照常可输入）
+
+真机终端上，回合运行期间屏幕底部钉着四行内嵌视口——**空行间隔**、**横线+状态行**（状态段之后以 `─` 填满行宽：spinner 相位、thinking 字符量、queue、steered、todo 完成度、运行中 job 及各自时长、mode、web、effort、model、ctx 百分比）、**输入行**（回合中照常打字）、**提示行**。回合输出经终端滚动区域插到 dock 上方的历史区，dock 行永不被写穿，键盘全程可用。三行结构可用 settings.toml 旋钮裁剪：`dock_enabled = false` 整体关掉（回到纯滚动渲染），`dock_hints`/`dock_status` 各自收行。
+
+- **Enter** 把草稿加入 follow-up 队列（提示行确认 `queued · N waiting`），回合结束后由队列逐条递送；
+- **Ctrl+S** 把草稿 steer 进正在运行的回合（下一个迭代边界并入对话）；
+- **中断键**（keymap 可重绑）或 **Ctrl+C** 取消回合；
+- **`/` 开头的行**不会被当提示入队：截留后在本回合结束后按原样执行。
+
+权限确认与 `ask_user` 提问需要 cooked 终端，出现时 dock 自动挂起（视口抹除、退 raw 模式），结束后恢复。管道与脚本（stdout 非 TTY）自动走旧的 plain 渲染，行为不变。
+
 ## 模型与补全
 
 `/model`（无参）打印当前**真实**传输身份，而非写死某一厂商：
@@ -51,9 +62,9 @@ switch with: /model NAME
 
 ## 权限模式
 
-`/mode` 认六值：`read-only` / `workspace-write` / `full`（`auto` 归一为 `full`）三档基础权限，工具级覆盖、REPL 内热切换；另三档是工作模式——`plan` 硬门禁仅可写 `.heartflow/plans/*.md`，审批后进入 Hermes 任务环逐任务在新鲜上下文执行，收尾把复盘写入 `.heartflow/reflections/`；`spec` 经 `SpecPrompter` 仅允许写 `.heartflow/specs/` 下的 Markdown（研究先行、不实现）；`loop` = full + autopilot 自主续跑。`read-only`/`plan`/`spec` 三档自动放行标注为只读的 MCP 工具。
+`/mode` 认六值：`read-only` / `workspace-write` / `full`（`auto` 归一为 `full`）三档基础权限，工具级覆盖、REPL 内热切换；另三档是工作模式——`plan` 硬门禁仅可写 `.heartflow/plans/*.md`，审批后进入 Hermes 任务环逐任务在新鲜上下文执行，收尾把复盘写入 `.heartflow/reflections/`；`spec` 仅允许写 `.heartflow/specs/` 下的 Markdown（研究先行、不实现）；`loop` = full + autopilot 自主续跑。`read-only`/`plan`/`spec` 三档自动放行标注为只读的 MCP 工具。
 
-`HEARTFLOW_PERMISSION_MODE` 接受同样的六值。注意 `permission_policy_for_mode_in` 的策略白名单只覆盖 `read-only`/`workspace-write`/`full`/`auto`/`plan`，`spec`/`loop` 传入会回落到 workspace-write 策略；两档的实际约束分别由 `SpecPrompter` 与 autopilot 在回合层实现（已知问题 KI-007）。
+`HEARTFLOW_PERMISSION_MODE` 接受同样的六值。策略归一化白名单覆盖全部取值（`read-only`/`workspace-write`/`full`/`auto`/`plan`/`spec`/`loop`/`acp`，KI-007 已修并有 invariant 测试钉住）：`/mode spec` 与 `HEARTFLOW_PERMISSION_MODE=spec` 直接下发 spec 策略——specs 目录内的 Markdown 写入自动放行，越界写入转人工确认；`/spec` 引导流程的回合另行安装 `SpecPrompter` 硬拒越界写入。`loop` 下发 full 策略。
 
 ## Hermes 任务环
 
