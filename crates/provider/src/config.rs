@@ -149,6 +149,17 @@ impl ProviderSelection {
         }
     }
 
+    /// The output ceiling the active transport sends (`[provider] max_tokens`,
+    /// defaulting to [`DEFAULT_MAX_TOKENS`]); `None` in env mode, which has no
+    /// configured ceiling. Feeds the §24 P2 usage display (`out N/ceiling`).
+    #[must_use]
+    pub fn max_tokens(&self) -> Option<u32> {
+        match self {
+            Self::Env { .. } => None,
+            Self::Profile(profile) => Some(profile.max_tokens),
+        }
+    }
+
     /// Adopt an endpoint-reported context window (e.g. a `/bootstrap` probe):
     /// keeps the ctx bar and auto-compact budget honest for the model actually
     /// in use, instead of whatever window the previous provider configured.
@@ -421,6 +432,38 @@ impl SummaryConfig {
     }
 }
 
+/// `[turn]` table: the per-turn step budget, i.e. how many model requests one
+/// turn may spend before it soft-lands (KI-015). Same `Option` discipline as
+/// the other tables, so a layer that does not mention it never erases a value
+/// set by a lower one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnConfig {
+    pub max_iterations: Option<u32>,
+}
+
+impl TurnConfig {
+    #[must_use]
+    pub fn from_table(table: &toml::Table, source: &str) -> Self {
+        let Some(turn) = table.get("turn").and_then(toml::Value::as_table) else {
+            return Self::default();
+        };
+        for key in turn.keys() {
+            if key != "max_iterations" {
+                debug!(file = %source, field = %key, "unknown [turn] field; ignored");
+            }
+        }
+        // Zero or negative would stop every turn before its first request.
+        let max_iterations = u32_field(turn, "max_iterations", source).filter(|value| *value > 0);
+        Self { max_iterations }
+    }
+
+    pub fn merge(&mut self, source: Self) {
+        if source.max_iterations.is_some() {
+            self.max_iterations = source.max_iterations;
+        }
+    }
+}
+
 /// Source-level `[provider]` settings, safe to export: secret values never
 /// appear here, only the names of the environment variables holding them.
 ///
@@ -455,6 +498,8 @@ pub struct ProviderSettings {
     pub status: StatusConfig,
     /// `[summary]` table: per-turn summary switch. See [`SummaryConfig`].
     pub summary: SummaryConfig,
+    /// `[turn]` table: per-turn step budget. See [`TurnConfig`].
+    pub turn: TurnConfig,
 }
 
 impl ProviderSettings {
@@ -484,6 +529,7 @@ impl ProviderSettings {
         // provider table is missing (same reason `proxy` does).
         let status = StatusConfig::from_table(table, source);
         let summary = SummaryConfig::from_table(table, source);
+        let turn = TurnConfig::from_table(table, source);
 
         let Some(provider) = table.get("provider").and_then(toml::Value::as_table) else {
             return Self {
@@ -491,6 +537,7 @@ impl ProviderSettings {
                 proxy,
                 status,
                 summary,
+                turn,
                 ..Self::default()
             };
         };
@@ -552,6 +599,7 @@ impl ProviderSettings {
             proxy,
             status,
             summary,
+            turn,
         }
     }
 
@@ -617,6 +665,7 @@ impl ProviderSettings {
         }
         self.status.merge(source.status);
         self.summary.merge(source.summary);
+        self.turn.merge(source.turn);
     }
 
     /// Render as canonical config.toml text (version header plus `[provider]`).
@@ -711,6 +760,10 @@ impl ProviderSettings {
         if let Some(mode) = self.summary.mode {
             out.push_str("\n[summary]\n");
             let _ = writeln!(out, "mode = {}", quote_toml_string(mode.as_str()));
+        }
+        if let Some(max_iterations) = self.turn.max_iterations {
+            out.push_str("\n[turn]\n");
+            let _ = writeln!(out, "max_iterations = {max_iterations}");
         }
         out
     }
@@ -993,6 +1046,20 @@ pub fn resolve_spec(
     })
 }
 
+/// The output ceiling requests carry under this merged configuration (§24 P2
+/// usage display): `[provider] max_tokens`, else [`DEFAULT_MAX_TOKENS`].
+/// `None` in env mode and for an unresolvable transport, where no honest
+/// number exists. Provider/model flags are not an input on purpose: they never
+/// select `max_tokens`, so a flags-less resolve returns the same ceiling the
+/// live transport sends.
+#[must_use]
+pub fn configured_output_ceiling(settings: &ProviderSettings) -> Option<u32> {
+    match resolve_spec(None, None, settings) {
+        Ok(ProviderSpec::Resolved { max_tokens, .. }) => Some(max_tokens),
+        Ok(ProviderSpec::Env { .. }) | Err(_) => None,
+    }
+}
+
 /// Source the credential (env var named by `api_key_env` wins over the inline
 /// config key) and turn a resolved spec into an active selection.
 ///
@@ -1162,9 +1229,9 @@ pub fn load_merged_settings(cwd: &Path, home: &Path) -> ProviderSettings {
 #[cfg(test)]
 mod tests {
     use super::{
-        materialize, resolve_spec, CredentialSource, ProviderProfile, ProviderProtocol,
-        ProviderSelection, ProviderSettings, ProviderSpec, CONFIG_VERSION, DEFAULT_MAX_TOKENS,
-        DEFAULT_MODEL,
+        configured_output_ceiling, materialize, resolve_spec, CredentialSource, ProviderProfile,
+        ProviderProtocol, ProviderSelection, ProviderSettings, ProviderSpec, CONFIG_VERSION,
+        DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
     };
     use api::SamplingParams;
     use std::fs;
@@ -1183,6 +1250,30 @@ mod tests {
             ProviderSpec::Env {
                 model: DEFAULT_MODEL.to_string()
             }
+        );
+    }
+
+    /// §24 P2: the ceiling helper reads the merged `[provider]` table (default
+    /// applied when the key is absent) and stays `None` in env mode, where no
+    /// configured ceiling exists.
+    #[test]
+    fn configured_ceiling_reads_the_provider_table_or_defaults() {
+        assert_eq!(
+            configured_output_ceiling(&ProviderSettings::default()),
+            None,
+            "env mode has no ceiling"
+        );
+        assert_eq!(
+            configured_output_ceiling(&settings(
+                "[provider]\nname = \"deepseek\"\napi_key_env = \"DEEPSEEK_API_KEY\"\n"
+            )),
+            Some(DEFAULT_MAX_TOKENS)
+        );
+        assert_eq!(
+            configured_output_ceiling(&settings(
+                "[provider]\nname = \"deepseek\"\napi_key_env = \"DEEPSEEK_API_KEY\"\nmax_tokens = 8192\n"
+            )),
+            Some(8192)
         );
     }
 
@@ -1897,9 +1988,37 @@ mod tests {
             summary: super::SummaryConfig {
                 mode: Some(super::TurnSummaryMode::Detailed),
             },
+            turn: super::TurnConfig {
+                max_iterations: Some(96),
+            },
         };
         let parsed = settings(&original.to_toml_string());
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn turn_max_iterations_parses_merges_and_rejects_zero() {
+        let parsed = settings("[turn]\nmax_iterations = 128\n");
+        assert_eq!(parsed.turn.max_iterations, Some(128));
+        let exported = parsed.to_toml_string();
+        assert!(
+            exported.contains("[turn]\nmax_iterations = 128"),
+            "export must carry the step budget: {exported}"
+        );
+        // A later layer wins, and a layer that omits the table keeps it.
+        let mut merged = settings("[turn]\nmax_iterations = 64\n");
+        merged.merge(settings("[turn]\nmax_iterations = 128\n"));
+        assert_eq!(merged.turn.max_iterations, Some(128));
+        merged.merge(settings("[summary]\nmode = \"off\"\n"));
+        assert_eq!(merged.turn.max_iterations, Some(128));
+        // Zero, negative and junk are skipped rather than stopping every turn.
+        for bad in [
+            "[turn]\nmax_iterations = 0\n",
+            "[turn]\nmax_iterations = -4\n",
+            "[turn]\nmax_iterations = \"many\"\n",
+        ] {
+            assert_eq!(settings(bad).turn.max_iterations, None, "{bad}");
+        }
     }
 
     #[test]

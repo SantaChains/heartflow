@@ -34,7 +34,9 @@ pub use checkpoint::{
     list_snapshots, purge_new_files_since, restore_snapshot, set_checkpoint_root,
     snapshot_failures, PurgeReport, Snapshot,
 };
-pub use command_risk::{assess as assess_command_risk, RiskAssessment, RiskContext, RiskFinding, RiskLevel};
+pub use command_risk::{
+    assess as assess_command_risk, RiskAssessment, RiskContext, RiskFinding, RiskLevel,
+};
 pub use compact::estimate_tokens_from;
 pub use compact::{
     compact_session_in_place, compaction_stats, estimate_session_tokens, format_compact_summary,
@@ -56,7 +58,7 @@ pub use context_manifest::{ContextManifest, ContextSection};
 pub use conversation::{
     classify_stream_error, AgentEvent, ApiClient, ApiRequest, CompactionAudit, ConversationRuntime,
     ErrorKind, RuntimeError, SessionJournal, StaticToolExecutor, SteerMailbox, ToolError,
-    ToolExecutor, ToolSpec, TurnStream, TurnSummary,
+    ToolExecutor, ToolSpec, TurnStop, TurnStream, TurnSummary,
 };
 pub use diagnostics::{
     diagnostics_degradation_detail, diagnostics_ledger, run_post_edit_diagnostics, DiagnosticItem,

@@ -508,12 +508,31 @@ impl RuntimeError {
     }
 }
 
+/// How a turn that returned `Ok` ended. The two budget variants are soft
+/// landings: every completed step is preserved and the transcript is
+/// consistent, but the model did not get to finish, so a host must show them as
+/// a state of their own rather than as an ordinary completed turn. They used
+/// to be one muted `Truncated` line, which read as "the program stopped
+/// reacting" (KI-015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStop {
+    /// The model ended its reply without further tool calls.
+    Completed,
+    /// The per-turn step budget ran out: `max` model requests were spent.
+    /// A final tool-less wrap-up reply may have been added after it.
+    StepBudget { max: usize },
+    /// The per-turn token budget (`budget` tokens) ran out.
+    TokenBudget { budget: u64 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnSummary {
     pub assistant_messages: Vec<ConversationMessage>,
     pub tool_results: Vec<ConversationMessage>,
     pub iterations: usize,
     pub continuations: usize,
+    /// Why the loop stopped; see [`TurnStop`].
+    pub stop: TurnStop,
     /// Tokens *this turn* spent, provider-reported: cumulative usage at the
     /// turn's end minus its start. Covers every request the turn made — the
     /// tool loop, retried transport attempts, and the compaction-summary side
@@ -537,6 +556,47 @@ pub struct TurnSummary {
 /// Nudge injected as a user message when the model stops with unfinished
 /// plan tasks; keeps the transcript API-consistent and resume-safe.
 const CONTINUATION_PROMPT: &str = "Continue: your task list still has unfinished items. Work on the next task now and update the todo list as you go.";
+
+/// Step budget notice (KI-015). A model that cannot see the cap finds it by
+/// hitting it: three real sessions stopped at the limit mid-task with no word
+/// of warning. Once this many steps remain, every request carries an extra
+/// system block saying how many are left and asking the model to close out.
+/// A block of its own, appended last: the blocks before it stay byte-identical
+/// so the provider's prompt cache still hits.
+const STEP_BUDGET_WARN_AT: usize = 8;
+const STEP_BUDGET_NOTICE: &str = "Step budget: this turn has used {used} of {max} steps and {left} remain after this reply. Stop exploring. With the steps that are left, finish the task: make the remaining edits, verify them, and end with a short report of what is done and what is not.";
+/// The same notice on the last allowed step: nothing remains, so the reply
+/// itself has to be the wrap-up.
+const STEP_BUDGET_LAST_STEP: &str = "Step budget: this is the last step of this turn ({used} of {max} used). Do not call tools in this reply. Write a short wrap-up for the operator: what was completed, what is unfinished, and the single next step to continue from here.";
+/// Sent with the tools list removed, so the reply can only be prose.
+const STEP_BUDGET_WRAP_UP: &str = "The step budget for this turn is exhausted and no tools are available in this reply. Do not attempt further work. Write a short wrap-up for the operator: what was completed, what is unfinished, and the single next step to continue from here.";
+
+/// The step budget line for the request about to be sent, or `None` while the
+/// budget is not nearly spent. `used` counts the request being built, so
+/// `left` is what remains after its reply. A model that heeds the last-step
+/// notice closes the turn itself, and the fallback request in
+/// [`ConversationRuntime::wrap_up_after_step_budget`] never runs. No tools
+/// advertised means nothing to budget.
+fn step_budget_notice(used: usize, max: usize, specs: &[ToolSpec]) -> Option<String> {
+    if specs.is_empty() {
+        return None;
+    }
+    let left = max.saturating_sub(used);
+    if left > STEP_BUDGET_WARN_AT {
+        return None;
+    }
+    let template = if left == 0 {
+        STEP_BUDGET_LAST_STEP
+    } else {
+        STEP_BUDGET_NOTICE
+    };
+    Some(
+        template
+            .replace("{used}", &used.to_string())
+            .replace("{max}", &max.to_string())
+            .replace("{left}", &left.to_string()),
+    )
+}
 
 /// The D4.5 summarizer contract (ds4 `misc/COMPACT.md`): durable task state
 /// only, no invention, reloadable bulk data recorded as path/range, and a
@@ -794,6 +854,8 @@ const UNEXECUTED_STREAM_FAILED: &str = "the stream failed before this call ran";
 const UNEXECUTED_STREAM_ENDED: &str = "the stream ended before this call ran";
 const UNEXECUTED_CANCELLED: &str = "the turn was cancelled before this call ran";
 const UNEXECUTED_LOOP_STOP: &str = "the turn was stopped by the loop detector before this call ran";
+const UNEXECUTED_STEP_BUDGET: &str =
+    "the turn's step budget ran out before this call ran; send a follow-up to continue";
 
 /// Tool calls advertised by an assistant message, in advertisement order, as
 /// `(tool_use_id, name, input)`.
@@ -1174,6 +1236,7 @@ where
         // Both the per-turn token budget below and `TurnSummary::turn_usage`
         // are deltas against this snapshot.
         let turn_start = self.usage_tracker.cumulative_usage();
+        let mut stop = TurnStop::Completed;
 
         loop {
             // Honor a Ctrl+C FIRST (C2, semantic review): cancellation must
@@ -1195,6 +1258,23 @@ where
                     "iteration limit ({}) reached - the turn stops here with all completed work preserved; send a follow-up to continue",
                     self.max_iterations
                 )));
+                // KI-015: the transcript would otherwise end on a batch of
+                // tool results with nobody speaking. One more request without
+                // tools buys a closing report (done / unfinished / next step)
+                // and its text streams like any reply. Best effort: if that
+                // request fails, the turn still ends as the soft landing above.
+                // Only Ctrl+C propagates from the wrap-up, as anywhere else
+                // in the loop; any other failure leaves the soft landing as is.
+                self.wrap_up_after_step_budget(
+                    &mut assistant_messages,
+                    &mut tool_results,
+                    notify,
+                    cancel,
+                )
+                .await?;
+                stop = TurnStop::StepBudget {
+                    max: self.max_iterations,
+                };
                 break;
             }
             // D1.2 mid-turn token budget: same soft-landing shape as the
@@ -1220,8 +1300,11 @@ where
                 ));
                 if spent >= budget {
                     notify(&AgentEvent::Truncated(format!(
-                        "turn token budget ({budget}) reached - the turn stops here with all completed work preserved; send a follow-up (or raise the mission budget) to continue"
-                    )));
+                    "turn token budget ({budget}) reached - the turn stops here with all completed work preserved; send a follow-up (or raise the mission budget) to continue"
+                )));
+                    // No wrap-up request here: the budget is the operator's
+                    // cap on spend, and one more request would exceed it.
+                    stop = TurnStop::TokenBudget { budget };
                     break;
                 }
             }
@@ -1263,13 +1346,20 @@ where
             if let Some(section) = &self.turn_context {
                 system_prompt.push(section.clone());
             }
+            let specs = self.tool_executor.specs();
+            // KI-015: once the step budget is nearly spent, say so on every
+            // remaining request. It describes this request only, so it goes
+            // into the prompt and never into the transcript.
+            if let Some(notice) = step_budget_notice(iterations, self.max_iterations, &specs) {
+                system_prompt.push(notice);
+            }
             let request = ApiRequest {
                 system_prompt,
                 messages: repair_tool_pairing(build_replay_messages(
                     &self.session.messages,
                     self.compaction.replay_verbatim_tail,
                 )),
-                tools: self.tool_executor.specs(),
+                tools: specs,
             };
             let mut stream = self.api_client.stream(request)?;
 
@@ -1591,12 +1681,86 @@ where
             tool_results,
             iterations,
             continuations,
+            stop,
             turn_usage,
             // The wrapper measures the real wall time on every exit path and
             // overwrites this before handing the summary back.
             duration_ms: 0,
             tool_time_ms,
         })
+    }
+
+    /// The tool-less closing request made once the step budget runs out
+    /// (KI-015). Its reply lands as an ordinary assistant message, so it
+    /// streams to the host and is saved with the turn. Everything but Ctrl+C
+    /// is swallowed: the turn is already decided as a soft landing, and a
+    /// failed wrap-up must not turn it into an error.
+    async fn wrap_up_after_step_budget(
+        &mut self,
+        assistant_messages: &mut Vec<ConversationMessage>,
+        tool_results: &mut Vec<ConversationMessage>,
+        notify: &mut (dyn FnMut(&AgentEvent) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<(), RuntimeError> {
+        let mut system_prompt = self.system_prompt.clone();
+        if let Some(section) = &self.turn_context {
+            system_prompt.push(section.clone());
+        }
+        system_prompt.push(String::from(STEP_BUDGET_WRAP_UP));
+        let request = ApiRequest {
+            system_prompt,
+            messages: repair_tool_pairing(build_replay_messages(
+                &self.session.messages,
+                self.compaction.replay_verbatim_tail,
+            )),
+            tools: Vec::new(),
+        };
+        let mut stream = match self.api_client.stream(request) {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::warn!(
+                    target: "heartflow::conversation",
+                    %error,
+                    "step budget wrap-up request failed; the turn ends without a closing report"
+                );
+                return Ok(());
+            }
+        };
+        let (blocks, usage, finished, cancelled, stream_error, _error_hint, _error_kind) =
+            Self::consume_stream(&mut stream, notify, cancel).await;
+        // Usage reported before any cut still describes a billed request.
+        if let Some(value) = usage {
+            self.usage_tracker.record(value);
+        }
+        // Whatever the host already watched stream in is landed, cut or not:
+        // dropping it would make the saved transcript lie about what happened.
+        if !blocks.is_empty() {
+            // No tools were advertised, so a tool call here can never run.
+            let unexecuted = advertised_tool_uses(&blocks);
+            let message = ConversationMessage::assistant_with_usage(blocks, usage);
+            self.push_message(message.clone());
+            assistant_messages.push(message);
+            Self::record_unexecuted_tools(
+                &unexecuted,
+                UNEXECUTED_STEP_BUDGET,
+                &mut self.session,
+                self.journal.as_ref(),
+                tool_results,
+                notify,
+            );
+        }
+        if cancelled {
+            return Err(RuntimeError::cancelled(
+                "turn cancelled during the step budget wrap-up",
+            ));
+        }
+        if stream_error.is_some() || !finished {
+            tracing::warn!(
+                target: "heartflow::conversation",
+                "step budget wrap-up reply was cut short; the turn ends without a complete closing report"
+            );
+        }
+        Ok(())
     }
 
     async fn consume_stream(
@@ -3963,7 +4127,10 @@ mod tests {
         // Only the user input was appended: nothing was compacted under the
         // operator's Ctrl+C, so the next turn retries the model summary.
         assert_eq!(runtime.session().messages.len(), before + 1);
-        assert!(runtime.should_compact(runtime.compaction()), "gate sees the estimate");
+        assert!(
+            runtime.should_compact(runtime.compaction()),
+            "gate sees the estimate"
+        );
     }
 
     #[tokio::test]
@@ -5434,13 +5601,18 @@ mod tests {
 #[cfg(test)]
 mod iteration_limit_tests {
     use super::{
-        AgentEvent, ApiClient, ApiRequest, ConversationRuntime, RuntimeError, StaticToolExecutor,
-        TurnStream,
+        step_budget_notice, AgentEvent, ApiClient, ApiRequest, ContentBlock, ConversationRuntime,
+        ErrorKind, RuntimeError, StaticToolExecutor, ToolError, ToolExecutor, ToolSpec, TurnStop,
+        TurnStream, STEP_BUDGET_WRAP_UP,
     };
     use crate::permissions::{PermissionMode, PermissionPolicy};
-    use crate::session::Session;
+    use crate::session::{MessageRole, Session};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    /// What one request looked like: tools advertised, system blocks, and the
+    /// last system block (where the step budget notice goes).
+    type Shape = (usize, usize, String);
 
     /// A client that always answers with one tool call: the loop never ends on
     /// its own, so the iteration limit is the only exit. The input varies per
@@ -5448,11 +5620,13 @@ mod iteration_limit_tests {
     /// detector (that contract is pinned in `loop_detector_tests` below).
     struct EverCallingClient {
         calls: Arc<AtomicUsize>,
+        shapes: Arc<Mutex<Vec<Shape>>>,
     }
 
     impl ApiClient for EverCallingClient {
-        fn stream(&mut self, _request: ApiRequest) -> Result<TurnStream, RuntimeError> {
+        fn stream(&mut self, request: ApiRequest) -> Result<TurnStream, RuntimeError> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            record_shape(&self.shapes, &request);
             Ok(TurnStream::from_events(vec![
                 AgentEvent::TextDelta("working".to_string()),
                 AgentEvent::ToolUse {
@@ -5465,21 +5639,60 @@ mod iteration_limit_tests {
         }
     }
 
-    #[tokio::test]
-    async fn iteration_limit_soft_lands_with_preserved_work() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let client = EverCallingClient {
-            calls: Arc::clone(&calls),
-        };
-        let executor = StaticToolExecutor::new().register("tick", |_| Ok("ok".to_string()));
-        let mut runtime = ConversationRuntime::new(
+    fn record_shape(shapes: &Mutex<Vec<Shape>>, request: &ApiRequest) {
+        shapes.lock().expect("test shapes").push((
+            request.tools.len(),
+            request.system_prompt.len(),
+            request.system_prompt.last().cloned().unwrap_or_default(),
+        ));
+    }
+
+    /// `StaticToolExecutor` advertises no specs, and a step budget only exists
+    /// where there are tools: this wrapper says `tick` out loud, so the loop
+    /// budgets its steps and the scripted clients can tell a budgeted request
+    /// (tools present) from the wrap-up (tools removed).
+    struct AdvertisedExecutor(StaticToolExecutor);
+
+    impl ToolExecutor for AdvertisedExecutor {
+        fn execute(&self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+            self.0.execute(tool_name, input)
+        }
+
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: String::from("tick"),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }]
+        }
+    }
+
+    fn runtime_with<C: ApiClient>(
+        client: C,
+        max: usize,
+    ) -> ConversationRuntime<C, AdvertisedExecutor> {
+        let executor = AdvertisedExecutor(
+            StaticToolExecutor::new().register("tick", |_| Ok("ok".to_string())),
+        );
+        ConversationRuntime::new(
             Session::new(),
             client,
             executor,
             PermissionPolicy::new(PermissionMode::Allow),
-            Vec::new(),
+            vec![String::from("system")],
         )
-        .with_max_iterations(3);
+        .with_max_iterations(max)
+    }
+
+    #[tokio::test]
+    async fn iteration_limit_soft_lands_with_preserved_work() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shapes = Arc::new(Mutex::new(Vec::new()));
+        let client = EverCallingClient {
+            calls: Arc::clone(&calls),
+            shapes: Arc::clone(&shapes),
+        };
+        let mut runtime = runtime_with(client, 3);
         let mut events: Vec<AgentEvent> = Vec::new();
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut notify = |event: &AgentEvent| events.push(event.clone());
@@ -5491,13 +5704,194 @@ mod iteration_limit_tests {
         // check), so it reads one past the completed iterations; the real
         // work count is the API call figure above.
         assert_eq!(summary.iterations, 4);
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        // Every completed iteration's work is preserved in the summary.
-        assert_eq!(summary.tool_results.len(), 3);
+        // Three budgeted steps, then the tool-less wrap-up request (KI-015).
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // The stop is typed, so a host never has to parse the Truncated text.
+        assert_eq!(summary.stop, TurnStop::StepBudget { max: 3 });
         // The truncation note explains the stop instead of an error.
         assert!(events
             .iter()
             .any(|event| matches!(event, AgentEvent::Truncated(reason) if reason.contains("iteration limit (3)"))));
+        let shapes = shapes.lock().expect("test shapes").clone();
+        // The last two budgeted steps are inside the warning window: the
+        // notice rides along, and the final step is told to wrap up itself.
+        assert!(
+            shapes[0].2.contains("used 1 of 3 steps and 2 remain"),
+            "{}",
+            shapes[0].2
+        );
+        assert!(
+            shapes[1].2.contains("2 of 3 steps and 1 remain"),
+            "{}",
+            shapes[1].2
+        );
+        assert!(
+            shapes[2]
+                .2
+                .starts_with("Step budget: this is the last step"),
+            "{}",
+            shapes[2].2
+        );
+        assert_eq!(
+            (shapes[2].0, shapes[2].1),
+            (1, 2),
+            "a budgeted step keeps its tools"
+        );
+        // The wrap-up carries no tools and says why.
+        assert_eq!(
+            (shapes[3].0, shapes[3].1),
+            (0, 2),
+            "the wrap-up request advertises no tools"
+        );
+        assert_eq!(shapes[3].2, STEP_BUDGET_WRAP_UP);
+        // Three executed results, plus a not-run result for the tool call the
+        // script insisted on in its wrap-up reply: nothing is left dangling.
+        assert_eq!(summary.tool_results.len(), 4);
+    }
+
+    /// Answers with a tool call while tools are advertised and with prose once
+    /// they are not, like a model that obeys the wrap-up instruction. The tool
+    /// input varies per call so the S6 loop detector stays out of the way.
+    struct ObedientClient {
+        shapes: Arc<Mutex<Vec<Shape>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ApiClient for ObedientClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<TurnStream, RuntimeError> {
+            record_shape(&self.shapes, &request);
+            let events = if request.tools.is_empty() {
+                vec![
+                    AgentEvent::TextDelta("Done: half. Next: the rest.".to_string()),
+                    AgentEvent::MessageStop,
+                ]
+            } else {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                vec![
+                    AgentEvent::ToolUse {
+                        id: format!("t-{call}"),
+                        name: "tick".to_string(),
+                        input: format!(r#"{{"n":{call}}}"#),
+                    },
+                    AgentEvent::MessageStop,
+                ]
+            };
+            Ok(TurnStream::from_events(events))
+        }
+    }
+
+    #[tokio::test]
+    async fn wrap_up_reply_becomes_the_closing_message() {
+        let shapes = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = runtime_with(
+            ObedientClient {
+                shapes: Arc::clone(&shapes),
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            3,
+        );
+        let mut notify = |_: &AgentEvent| {};
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let summary = runtime
+            .run_turn("keep going", None, &mut notify, &cancel)
+            .await
+            .expect("soft landing returns Ok, not an error");
+        assert_eq!(summary.stop, TurnStop::StepBudget { max: 3 });
+        assert_eq!(shapes.lock().expect("test shapes").len(), 4);
+        // The transcript ends on the model's own words, so the host shows a
+        // closing report and the next turn follows an assistant message.
+        let last = runtime
+            .session()
+            .messages
+            .last()
+            .expect("transcript is not empty");
+        assert_eq!(last.role, MessageRole::Assistant);
+        assert!(
+            matches!(&last.blocks[..], [ContentBlock::Text { text }] if text == "Done: half. Next: the rest."),
+            "the wrap-up text is the last message, got {:?}",
+            last.blocks
+        );
+        assert_eq!(
+            summary.tool_results.len(),
+            3,
+            "no tool call in the wrap-up, so nothing is left unrun"
+        );
+        assert_eq!(summary.assistant_messages.len(), 4);
+    }
+
+    /// Refuses the wrap-up request outright.
+    struct RefusingWrapUpClient {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ApiClient for RefusingWrapUpClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<TurnStream, RuntimeError> {
+            if request.tools.is_empty() {
+                return Err(RuntimeError::with_kind(
+                    ErrorKind::Transport,
+                    "connection reset",
+                    None,
+                ));
+            }
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(TurnStream::from_events(vec![
+                AgentEvent::ToolUse {
+                    id: format!("t-{call}"),
+                    name: "tick".to_string(),
+                    input: format!(r#"{{"n":{call}}}"#),
+                },
+                AgentEvent::MessageStop,
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_wrap_up_keeps_the_soft_landing() {
+        let mut runtime = runtime_with(
+            RefusingWrapUpClient {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            2,
+        );
+        let mut notify = |_: &AgentEvent| {};
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let summary = runtime
+            .run_turn("keep going", None, &mut notify, &cancel)
+            .await
+            .expect("a failed wrap-up is not a failed turn");
+        assert_eq!(summary.stop, TurnStop::StepBudget { max: 2 });
+        assert_eq!(summary.tool_results.len(), 2, "the budgeted work is intact");
+    }
+
+    #[test]
+    fn step_budget_notice_starts_inside_the_warning_window() {
+        let specs = vec![crate::ToolSpec {
+            name: String::from("tick"),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }];
+        // Far from the cap: no notice at all. Nine steps still remain after
+        // step 55; from eight down, every request carries the notice.
+        assert_eq!(step_budget_notice(1, 64, &specs), None);
+        assert_eq!(
+            step_budget_notice(55, 64, &specs),
+            None,
+            "9 steps remain after step 55"
+        );
+        let edge = step_budget_notice(56, 64, &specs).expect("8 steps remain: the window opens");
+        assert!(edge.contains("used 56 of 64 steps and 8 remain"), "{edge}");
+        let first = step_budget_notice(57, 64, &specs).expect("7 steps remain: warn");
+        assert!(
+            first.contains("used 57 of 64 steps and 7 remain"),
+            "{first}"
+        );
+        let last = step_budget_notice(64, 64, &specs).expect("the last step is told to wrap up");
+        assert!(
+            last.contains("this is the last step of this turn (64 of 64 used)"),
+            "{last}"
+        );
+        // Nothing to budget when the turn has no tools.
+        assert_eq!(step_budget_notice(64, 64, &[]), None);
     }
 }
 

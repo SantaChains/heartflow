@@ -413,6 +413,20 @@ fn truncation_reason(kind: &str, max_tokens: Option<u32>) -> String {
     }
 }
 
+/// Whether a `Truncated` notice names the output ceiling as the stop reason
+/// (§24 P2): the usage line then renders `out N/ceiling` so the shortfall is
+/// readable at a glance. Matches exactly the two spellings this crate emits —
+/// the [`truncation_reason`] ceiling wording ("max_tokens = N", number or
+/// "provider default") and the Responses dialect's bare
+/// `incomplete_details.reason` ("max_output_tokens"). The runtime's soft
+/// landings (iteration limit, turn token budget) and `content_filter` are
+/// different stops and must not match. Lives next to the builders so a wording
+/// change cannot strand the classifier.
+#[must_use]
+pub fn hit_output_ceiling(reason: &str) -> bool {
+    reason.contains("max_tokens = ") || reason.contains("max_output_tokens")
+}
+
 async fn emit_response(response: MessageResponse, max_tokens: u32, tx: &mpsc::Sender<AgentEvent>) {
     for block in response.content {
         match block {
@@ -1210,8 +1224,8 @@ mod tests {
     use super::{
         anthropic_thinking, append_tool_input, build_chat_request, build_message_request,
         build_responses_body, chat_content, convert_chat_messages, convert_messages,
-        emit_chat_response, emit_response, responses_input_items, structured_error_kind,
-        truncation_reason,
+        emit_chat_response, emit_response, hit_output_ceiling, responses_input_items,
+        structured_error_kind, truncation_reason,
     };
     use api::{
         ApiError, ChatChoice, ChatContent, ChatContentPart, ChatMessage, ChatResponse, ChatRole,
@@ -1694,6 +1708,35 @@ mod tests {
         }))
         .expect("payload");
         assert_eq!(failed.failure_reason(), "server_error: boom");
+    }
+
+    /// §24 P2: the ceiling classifier matches only the notices that mean the
+    /// output ceiling — this crate's ceiling wording (number and "provider
+    /// default" spellings) and the Responses bare reason — and none of the
+    /// other truncation stops.
+    #[test]
+    fn ceiling_classifier_matches_only_ceiling_notices() {
+        assert!(hit_output_ceiling(
+            "the answer was cut off at the output ceiling (max_tokens = 4096): \
+             raise [provider] max_tokens in config.toml, or send 继续 to continue"
+        ));
+        assert!(hit_output_ceiling(
+            "the answer was cut off at the output ceiling (max_tokens = provider \
+             default): raise [provider] max_tokens in config.toml, or send 继续"
+        ));
+        assert!(hit_output_ceiling("max_output_tokens"));
+        assert!(!hit_output_ceiling(
+            "the provider stopped this response (content_filter); everything \
+             streamed before the filter is kept"
+        ));
+        assert!(!hit_output_ceiling(
+            "iteration limit (64) reached - the turn stops here with all \
+             completed work preserved"
+        ));
+        assert!(!hit_output_ceiling(
+            "turn token budget (5000) reached - the turn stops here with all \
+             completed work preserved"
+        ));
     }
     // §24 P1: the two silent-truncation mappings. The stream paths capture
     // the reason and hand it to these; the non-stream emit paths below are

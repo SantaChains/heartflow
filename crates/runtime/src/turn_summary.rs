@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::compact::truncate_chars;
-use crate::conversation::TurnSummary;
+use crate::conversation::{TurnStop, TurnSummary};
 use crate::session::{ContentBlock, MessageRole, TaskState};
 
 /// Cap on records carried in a session. Old entries are dropped by time, not
@@ -181,6 +181,18 @@ pub fn build_brief_record(
             })
         })
         .unwrap_or_else(|| "(no concluding text)".to_string());
+    // A budget stop is a fact about the whole turn, not only about its last
+    // message: a resumed session reading "Recent work" has to see that the
+    // turn was cut, or it takes a half-finished task for a finished one.
+    let next = match summary.stop {
+        TurnStop::Completed => conclusion,
+        TurnStop::StepBudget { max } => {
+            format!("[stopped by the step budget, {max}/{max} steps] {conclusion}")
+        }
+        TurnStop::TokenBudget { budget } => {
+            format!("[stopped by the turn token budget, {budget} tokens] {conclusion}")
+        }
+    };
 
     TurnSummaryRecord {
         at,
@@ -188,7 +200,7 @@ pub fn build_brief_record(
         changed,
         commands,
         open,
-        next: conclusion,
+        next,
     }
 }
 
@@ -244,6 +256,7 @@ pub fn recent_section(records: &[TurnSummaryRecord]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{build_brief_record, push_record, recent_section, render_brief, MAX_RECORDS};
+    use crate::conversation::TurnStop;
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, TaskEntry, TaskState};
     use crate::usage::TokenUsage;
     use crate::TurnSummary;
@@ -286,6 +299,7 @@ mod tests {
             tool_results: results,
             iterations: 1,
             continuations: 0,
+            stop: TurnStop::Completed,
             turn_usage: TokenUsage::default(),
             duration_ms: 100,
             tool_time_ms: 50,
@@ -339,6 +353,42 @@ mod tests {
         let rendered = render_brief(&record);
         assert!(rendered.contains("Goal: Ship the turn summary"));
         assert!(rendered.len() < 1024);
+    }
+
+    /// KI-015: a turn cut by a budget must read as cut in "Recent work", or a
+    /// resumed session takes a half-finished task for a finished one.
+    #[test]
+    fn budget_stopped_turn_is_marked_in_the_record() {
+        let text = ConversationMessage {
+            role: MessageRole::Assistant,
+            blocks: vec![ContentBlock::Text {
+                text: "Half done.".to_string(),
+            }],
+            usage: None,
+            pinned: false,
+            protected: false,
+        };
+        let tasks = TaskState {
+            request_id: "r1".to_string(),
+            items: Vec::new(),
+        };
+        let mut cut = summary(vec![text.clone()], Vec::new());
+        cut.stop = TurnStop::StepBudget { max: 64 };
+        let record = build_brief_record("Write the doc", &cut, &tasks, 1);
+        assert_eq!(
+            record.next,
+            "[stopped by the step budget, 64/64 steps] Half done."
+        );
+        cut.stop = TurnStop::TokenBudget { budget: 5_000 };
+        let record = build_brief_record("Write the doc", &cut, &tasks, 1);
+        assert_eq!(
+            record.next,
+            "[stopped by the turn token budget, 5000 tokens] Half done."
+        );
+        // A turn that ended on its own carries no marker.
+        let record =
+            build_brief_record("Write the doc", &summary(vec![text], Vec::new()), &tasks, 1);
+        assert_eq!(record.next, "Half done.");
     }
 
     #[test]

@@ -11,7 +11,7 @@ pub use cassette::{read_entries, CassetteClient, CassetteMode, RecordedEntry, CA
 pub use config::{
     builtin_base_url, builtin_provider_names, config_file_paths, env_base_url_override,
     load_merged_settings, set_config_override, CredentialSource, ProviderProfile, ProviderProtocol,
-    ProviderSelection, ProviderSettings, StatusConfig, SummaryConfig, TurnSummaryMode,
+    ProviderSelection, ProviderSettings, StatusConfig, SummaryConfig, TurnConfig, TurnSummaryMode,
     CONFIG_VERSION,
 };
 pub use load::{
