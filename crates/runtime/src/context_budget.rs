@@ -17,7 +17,10 @@
 //!   out it is replaced by an index entry carrying its path, line span and a
 //!   short gist, plus an explicit instruction to read the file with a tool.
 //! - **Deterministic**: no embeddings, no model call, no new dependency.
-//!   Matching is case-insensitive token overlap over identifiers and paths.
+//!   Matching is case-insensitive token overlap over identifiers and paths,
+//!   guarded by a minimum token length, stopword tables, word boundaries on
+//!   ASCII, and per-KB score normalization (§40 P0) so a generic two-character
+//!   suffix cannot drag a whole contract section into the context.
 
 use std::fmt::Write as _;
 
@@ -168,9 +171,10 @@ pub fn render_index(index: &ContextIndex) -> String {
     out
 }
 
-/// Case-insensitive tokens of length ≥2, ASCII words and CJK runs split per
-/// character pair. Used only for relevance ranking — no persistence, no
-/// embedding. Kept small so a long request cannot blow up the scan.
+/// Case-insensitive tokens: ASCII runs of length ≥ [`MIN_ASCII_TOKEN`] and
+/// CJK runs split per character pair, minus the stopword tables. Used only
+/// for relevance ranking — no persistence, no embedding. Kept small so a long
+/// request cannot blow up the scan.
 fn request_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut ascii = String::new();
@@ -179,8 +183,8 @@ fn request_tokens(text: &str) -> Vec<String> {
         if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/') {
             ascii.push(ch.to_ascii_lowercase());
         } else {
-            if ascii.len() >= 2 {
-                tokens.push(std::mem::take(&mut ascii));
+            if ascii.len() >= MIN_ASCII_TOKEN {
+                push_kept(&mut tokens, std::mem::take(&mut ascii));
             } else {
                 ascii.clear();
             }
@@ -189,22 +193,53 @@ fn request_tokens(text: &str) -> Vec<String> {
             cjk.push(ch);
         } else if cjk.len() >= 2 {
             for pair in cjk.windows(2) {
-                tokens.push(pair.iter().collect());
+                push_kept(&mut tokens, pair.iter().collect());
             }
             cjk.clear();
         } else {
             cjk.clear();
         }
     }
-    if ascii.len() >= 2 {
-        tokens.push(ascii);
+    if ascii.len() >= MIN_ASCII_TOKEN {
+        push_kept(&mut tokens, ascii);
     }
     if cjk.len() >= 2 {
         for pair in cjk.windows(2) {
-            tokens.push(pair.iter().collect());
+            push_kept(&mut tokens, pair.iter().collect());
         }
     }
     tokens
+}
+
+/// ASCII tokens shorter than this never become a request token (§40 D40.1):
+/// two-character identifiers like `md`, `go`, `ai`, `ui`, `db`, `sh` are
+/// generic suffixes that collide with every contract document — the §40.1
+/// repro pulled a 200-line section in on the strength of `md` alone.
+const MIN_ASCII_TOKEN: usize = 3;
+
+/// Universal function words: they carry no topic and appear in any prose.
+/// Kept small and conservative — a token on this list can never match again,
+/// so anything plausibly meaningful stays off it.
+const ASCII_STOPWORDS: [&str; 12] = [
+    "the", "and", "for", "with", "this", "that", "you", "your", "are", "was", "not", "but",
+];
+
+/// CJK bigrams that appear in any request and any prose alike; they dilute
+/// scores without naming a topic (§40 D40.1).
+const CJK_STOP_BIGRAMS: [&str; 18] = [
+    "怎么", "什么", "这个", "那个", "一下", "可以", "如何", "还是", "就是", "但是", "如果", "所以",
+    "我们", "自己", "时候", "现在", "这样", "那样",
+];
+
+fn push_kept(tokens: &mut Vec<String>, token: String) {
+    let noise = if token.is_ascii() {
+        ASCII_STOPWORDS.contains(&token.as_str())
+    } else {
+        CJK_STOP_BIGRAMS.contains(&token.as_str())
+    };
+    if !noise {
+        tokens.push(token);
+    }
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -212,21 +247,33 @@ fn is_cjk(ch: char) -> bool {
 }
 
 /// Count a token's occurrences in `body`, case-insensitively, capped to avoid
-/// a pathological repeated token dominating the score.
+/// a pathological repeated token dominating the score. ASCII tokens must land
+/// on a word boundary (§40 D40.2): `mod` inside `mode` or `md5` is not a
+/// mention. `_ - . /` count as boundaries, so `step-budget` legitimately
+/// contains `budget` and `.md` contains nothing tokenizable anyway.
 fn occurrences(body: &str, token: &str) -> usize {
     if token.is_empty() {
         return 0;
     }
     if token.is_ascii() {
         let lower = body.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
         let mut count = 0;
         let mut offset = 0;
         while let Some(found) = lower[offset..].find(token) {
-            count += 1;
-            if count >= 4 {
-                return count;
+            let at = offset + found;
+            let end = at + token.len();
+            let before = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+            let after = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if before && after {
+                count += 1;
+                if count >= 4 {
+                    return count;
+                }
+                offset = end;
+            } else {
+                offset = at + 1;
             }
-            offset += found + token.len();
         }
         count
     } else {
@@ -238,13 +285,39 @@ fn occurrences(body: &str, token: &str) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextHit {
     pub section: ContextSection,
+    /// Size-normalized relevance weight: hits per KB of section body (§40
+    /// D40.4), title matches weighted triple. Zero never reaches a hit.
     pub score: usize,
 }
 
 /// Pick the `limit` most relevant sections for a request. Title matches are
-/// weighted triple (a heading is a strong relevance signal), body matches once.
-/// Only positive scores are returned: a request with no overlap loads nothing.
-/// Ties break by document order for deterministic output.
+/// weighted triple (a heading is a strong relevance signal), body matches
+/// once. Only positive scores are returned: a request with no overlap loads
+/// nothing. Ties break by document order for deterministic output.
+///
+/// The score is size-normalized (§40 D40.4): hits per [`DENSITY_SCALE`] bytes
+/// of section body, not an absolute count. A single stray mention in a
+/// multi-KB section used to score the same as a tight section's direct hit;
+/// density starves the former (it rounds to zero). The scale pins the
+/// survival line at roughly one direct hit per 4 KB — calibrated on this
+/// repo's real AGENTS.md, whose ~12 KB 配置键 section carries ~10 on-topic
+/// hits and must survive while an 8 KB section with one stray mention must
+/// not.
+/// The score is size-normalized (§40 D40.4): hits per [`DENSITY_SCALE`] bytes
+/// of section body, not an absolute count. A single stray mention in a
+/// multi-KB section used to score the same as a tight section's direct hit;
+/// density starves the former (it rounds to zero). The scale pins the
+/// survival line at roughly one direct hit per 4 KB — calibrated on this
+/// repo's real AGENTS.md, whose ~12 KB 配置键 section carries ~10 on-topic
+/// hits and must survive while an 8 KB section with one stray mention must
+/// not.
+const DENSITY_SCALE: usize = 4_096;
+
+/// Pick the `limit` most relevant sections for a request. Title matches are
+/// weighted triple (a heading is a strong relevance signal), body matches
+/// once. Only positive scores are returned: a request with no overlap loads
+/// nothing. Ties break by document order for deterministic output. Scores are
+/// size-normalized — see [`DENSITY_SCALE`].
 #[must_use]
 pub fn match_sections(index: &ContextIndex, request: &str, limit: usize) -> Vec<ContextHit> {
     if limit == 0 {
@@ -267,8 +340,9 @@ pub fn match_sections(index: &ContextIndex, request: &str, limit: usize) -> Vec<
                 .iter()
                 .map(|token| occurrences(&section.body, token))
                 .sum();
-            let score = title_score.saturating_mul(3).saturating_add(body_score);
-            (score > 0).then_some((position, score, section.clone()))
+            let raw = title_score.saturating_mul(3).saturating_add(body_score);
+            let density = raw.saturating_mul(DENSITY_SCALE) / section.body.len().max(1);
+            (density > 0).then_some((position, density, section.clone()))
         })
         .collect();
     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -438,5 +512,77 @@ mod tests {
 
     fn index_for(sections: Vec<ContextSection>) -> ContextIndex {
         build_index(sections, 1024, 32)
+    }
+
+    /// §40.1 repro: "来个md示范" once pulled a whole contract section in on
+    /// the strength of the two-character suffix `md` scoring against its
+    /// `.md` references. Under the length floor the token no longer exists.
+    #[test]
+    fn a_generic_two_char_token_no_longer_matches_anything() {
+        let contract = "## 接口面\nCLI 契约如下：AGENTS.md、README.md、llms-full.txt 与 docs/src/*.md 逐项覆盖，改任一公共契约须同步 README 与 bucket notes。\n";
+        let sections = split_sections("AGENTS.md", contract);
+        let index = build_index(sections, contract.len(), 32);
+        assert!(
+            request_tokens("来个md示范")
+                .iter()
+                .all(|token| token != "md"),
+            "{:?}",
+            request_tokens("来个md示范")
+        );
+        assert!(match_sections(&index, "来个md示范", 3).is_empty());
+    }
+
+    /// `md` is under the length floor; 这个/怎么 are stop bigrams. Straddle
+    /// bigrams across dropped words (个怎/么弄) survive tokenization — bigram
+    /// noise is the density guard's job, not the stopword list's.
+    #[test]
+    fn short_ascii_and_stopwords_never_become_tokens() {
+        assert_eq!(
+            request_tokens("md 这个怎么弄"),
+            vec![String::from("个怎"), String::from("么弄")]
+        );
+    }
+
+    /// §40 D40.2: `ide` inside `provider`/`identity` is not a mention; the
+    /// same run of characters standing alone is.
+    #[test]
+    fn ascii_tokens_need_word_boundaries() {
+        let doc = "## 工具\nprovider 与 identity 都是完整词。\n\n## 编辑器\nide 指编辑器类工具。\n";
+        let sections = split_sections("AGENTS.md", doc);
+        let index = build_index(sections, doc.len(), 32);
+        let hits = match_sections(&index, "ide", 3);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].section.title, "编辑器");
+    }
+
+    /// §40 D40.4: one stray mention inside a multi-KB section used to
+    /// qualify; per-KB density rounds it to zero, while the same mention in
+    /// a tight section still hits.
+    #[test]
+    fn one_stray_mention_in_a_huge_section_loads_nothing() {
+        let filler = "背景行。".repeat(700);
+        let huge = format!("## 接口面\n{filler}\n提到一次 clippy 但整节与它无关。\n");
+        let tight = "## 质量门\nclippy 是本仓的硬门。\n";
+        let (index, _) =
+            index_documents(&[("AGENTS.md".to_string(), format!("{huge}\n{tight}"))], 32);
+        let titles: Vec<String> = match_sections(&index, "clippy 怎么配", 3)
+            .into_iter()
+            .map(|hit| hit.section.title)
+            .collect();
+        assert_eq!(titles, [String::from("质量门")]);
+    }
+
+    /// Same token count, very different sizes: the tight section outranks the
+    /// diffuse one. (They used to tie on the absolute hit count.)
+    #[test]
+    fn density_ranks_the_tight_section_first() {
+        let big = format!("## 大节\n{}\nclippy 规则在这里。\n", "填充。".repeat(100));
+        let small = "## 质量门\nclippy 是硬门。\n";
+        let (index, _) =
+            index_documents(&[("AGENTS.md".to_string(), format!("{big}\n{small}"))], 32);
+        let hits = match_sections(&index, "clippy", 3);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].section.title, "质量门");
+        assert!(hits[0].score > hits[1].score);
     }
 }
