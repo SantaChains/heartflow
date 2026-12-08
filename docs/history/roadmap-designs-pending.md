@@ -667,7 +667,7 @@ P0 已于 `dad8298` 落地（当前请求保护、任务归请求、mission 让�
 
 离线验证：runtime 315、tools 108、CLI 343 测试通过（新增 session 元数据回环与旧快照兼容、账本导出/恢复回环与分区顺延、resume 决策表、turn context 组装与漂移节流共 7 个用例）；fmt / clippy(-D warnings) / panic 预算（debt=0 justified=7）全绿。真机冒烟项（REPL 双目录 resume 提示、TUI 任务面板恢复、真实漂移提示）待用户陪测——本批无法在 agent 无 TTY 环境验证交互路径。
 
-**回合用量口径修复（2026-12-06，工作区未提交）**：复审发现 mission 预算被**平方级重复计费**——`TurnSummary.usage` 携带的是会话累计（`cumulative_usage()` 快照差之前就是累计值），而 REPL/TUI settle 的 `auto_record_turn` 按 `record_turn` 的累加语义把它当回合增量记进 mission 账本，长 mission 几回合即假性 `budget_exhausted`，回合 token 保险丝也随之过早收紧。修复：字段改名 `turn_usage`，语义改为回合增量（对回合起点快照逐轴 `saturating_sub`），字段名即契约；回合 token 保险丝的单位同步改为 input+output（与账本口径一致，cache 轴不计入，防 cache-heavy 提供方提前触发保险丝）。防回归测试钉住「第二回合的 turn_usage 不含第一回合的累计」。同批起 `TurnSummary.stop`（KI-015）携带预算截停类型，摘要记录的 `next` 段相应带截停标记。
+**回合用量口径修复（2026-12-06，已提交 2a816b9）**：复审发现 mission 预算被**平方级重复计费**——`TurnSummary.usage` 携带的是会话累计（`cumulative_usage()` 快照差之前就是累计值），而 REPL/TUI settle 的 `auto_record_turn` 按 `record_turn` 的累加语义把它当回合增量记进 mission 账本，长 mission 几回合即假性 `budget_exhausted`，回合 token 保险丝也随之过早收紧。修复：字段改名 `turn_usage`，语义改为回合增量（对回合起点快照逐轴 `saturating_sub`），字段名即契约；回合 token 保险丝的单位同步改为 input+output（与账本口径一致，cache 轴不计入，防 cache-heavy 提供方提前触发保险丝）。防回归测试钉住「第二回合的 turn_usage 不含第一回合的累计」。同批起 `TurnSummary.stop`（KI-015）携带预算截停类型，摘要记录的 `next` 段相应带截停标记。
 ### 27. 分级上下文注入、去重与主动提醒：Agent 能力 vs 系统支撑能力（2026-11-28 调研定案，未落地）
 
 **现状（源码实证）**：heartflow 的上下文注入是“全量、每回合、无账本”的平面结构，规模一上来就同时踩 context rot、重复注入和提示词越权三个坑。
@@ -1159,7 +1159,7 @@ Claude Code 闭源（混淆 JS），该比例说法源自社区反编译分析�
 
 **分相**：P0 输入 + thinking 计数 → P1 输出契约注入 → P2 读取粒度 + subagent 合流。验收：长 reasoning 会话中可 Esc 中断、可键入 steer、spinner 显示思考计数；分析任务出现中间小结。
 
-**落地（2026-12-06 批次，P0 的「输入」半——回合 dock，工作区未提交、commit 待回填；真机陪测待用户）**
+**落地（2026-12-06 批次，P0 的「输入」半——回合 dock，已提交 f7ef14b；真机陪测待用户）**
 
 实现没有走本节原 P0 的「流式消费循环内并入 crossterm 事件 poll」最小补丁，也没有做「明确不做」里排除的 REPL 全量异步重写，而是 2026-12-05 更正段预告的第三条路——**回合 dock**（`crates/cli/src/dock.rs` 新模块 + `turn.rs` Sink 抽象）。回合期间 REPL 持有一个三行内嵌视口（状态行/输入行/提示行）钉在屏幕底部，回合输出经 CompanionTerminal 的锚点自愈滚动到视口上方（astrcodey/codex reflow 模式，基建 §28 P1 已有）。原「明确不做」的裁决语境是 spinner 补丁与全量重写二选一；dock 是中间形态：空闲态编辑器原样保留，raw 会话只覆盖回合期间，空闲/回合的交接仍走完整 teardown/setup。
 
@@ -1347,7 +1347,7 @@ P3 多样性：带密钥的搜索 API 引擎（Brave、Tavily、Exa，BYOK，沿
 
 **来源（2026-12-05 核实）**：本仓 `crates/tools/src/search.rs`、`search/{fuse,normalize,health,engines,sites}.rs`、`web.rs`、`lib.rs` 上述行号；`crates/tools/Cargo.toml:21` 的 reqwest 特性，`cargo tree -e features -i reqwest` 对 heartflow 与 heartflow-tools 两个包的输出；SearXNG Bing 引擎源码 https://github.com/searxng/searxng/blob/master/searx/engines/bing.py（AGPL-3.0-or-later，只取协议事实）；SearXNG 相关讨论 https://github.com/searxng/searxng/issues/2797；reddit.com robots.txt 的公开讨论（r/bigseo，2025-06，经检索摘要得知，未取原文，按未核实处理）。探测用的临时测试文件已删除，未入库。
 
-**落地（2026-12-06 批次，KI-009 至 KI-016 一并，工作区未提交、commit 待回填）**
+**落地（2026-12-06 批次，KI-009 至 KI-016 一并，已提交 ace0fd6）**
 
 P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记录在案：重定向没有先做 P0 止损再改 P1，而是直接落了 P1 的逐跳手动跟随（`redirect::Policy::none()` + 自写循环上限 5 跳，每跳发送前过站点策略、`ensure_public`、robots，`Url::join` 支持相对 Location），P0 的最终 URL 补检被它取代；tools 把 `chardetng` 与 `encoding_rs` 声明为直接依赖（定案四的预言成立——两者已在依赖图里，零新增下载）。
 
@@ -1371,7 +1371,7 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 - **charmbracelet/crush**（**FSL-1.1-MIT——只借鉴设计思想，未取任何代码**）：全屏 alt-screen + viewport 滚动阅读；状态条 = TTL 瞬态消息（默认 5s）+ keyed 消息（属主清除前常驻）+ mode 徽章 + help 提示行；diff 折叠、thinking 窗口独立于主输出流。验证了本 dock `note_at` TTL 瞬态提示的取向（本仓 2s，crush 5s，均可调）。
 - **sst/opencode**（MIT）：转录/输入/状态三分面同构，无超出 codex 的新机制，未深读。
 
-**v2 实现**（当日落地，工作区未提交、commit 待回填）：
+**v2 实现**（当日落地，已提交 f7ef14b）：
 
 - **分离机制**：`insert_above` 采用 codex Standard 模式（本仓以 `csi()` 裸序列出口实现 DECSTBM/RI——crossterm 0.29 无此命令，codex 是自制终端封装）；批内每行前置 `\r\n`（raw 模式必须 `\r\n`）；dock 不在屏底（area.y==0）时退化为普通写 + heal（罕见边界）。dock 行从机制上不可达，anchor heal 只服务 resize。v1 的 heal 依赖整体废除。
 - **三区视觉**：四行布局 = 空行（间隔）→ 横线+状态行（状态段 accent 色，行内余宽以 muted `─` 填满——codex composer 边框与 crush 状态徽章的折中，最简且不吞行）→ 输入行（`› ` + textarea）→ 提示行。`DockLayout { status, hints }` 决定行数（2/3/4 行），IME 锚点随布局行号走。
@@ -1408,3 +1408,63 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 - **主题根因补记**：用户报「Dracula 配色没显示」的根因是 `~/.heartflow/theme.toml` 不存在（内置 Dracula 预设靠 `palette = "dracula"` 选中），已代写该文件；截图的橙色是默认黑泽明家族，非缺陷。
 - **第二轮真机反馈两修（同日）**：① `***粗斜体***` 不生效——`write_styled`/`text_style` 的互斥阶梯让 strong 分支吞掉 emphasis，改为 strong+emphasis 同真时复合 BOLD|ITALIC（strong 色），两投影同步；② 行内代码带字面反引号——`` ` `` 标记去除，只留 inline_code 色（与编辑器观感一致，源码里标记仍在）。`ColorTheme`（render.rs）补 `success()` 访问器供任务勾选着色。回归用例：复合断言（ANSI + ratatui 修饰符）+ 无反引号断言。
 
+
+## 40. 提示词与记忆架构复盘：检索打分、压缩占位交付、记忆晋升路径（2026-12-06 复盘入档，2026-12-07 行号复核，未落地）
+
+**方法**：以一次真实任务（请求原话「来个md示范」）的实际注入与续接行为为样本，逐条回到代码定位机制。只写能定位到行号的部分，无法确认的实现标注为推断。
+
+**一句话结论**：检索层用子串打分撑上下文预算，压缩层声称逐字保留却只给占位，记忆层有四本账但没有任何晋升路径。结构（单一出口、分级注入、todo 投影、权限隔离）是成立的；问题集中在打分规则、摘要交付、跨层仲裁三处实现细节。
+
+### 40.1 实测：一个 3 词请求如何拖进 6 KB 契约（已逐行复核）
+
+请求原话「来个md示范」，实际注入的工作区约束是 `AGENTS.md:73-267`——「接口面」整节（约 200 行 CLI/REPL/ACP/权限公共契约；73 行是 `## 接口面` 标题，268 行是下一节 `## 上下文注入纪律`，2026-12-07 复核）。
+
+机制可以完整还原：
+
+1. `context_budget.rs:174`（`request_tokens`）把连续 ASCII 字母数字串当 token，**长度下限是 2**（`ascii.len() >= 2`）；CJK 按字符两两成二元组。
+2. 「来个md示范」切出三个 token：`来个`、`md`、`示范`（控制流逐步核对：来/个入 cjk 缓冲，遇非 CJK 的 `m` 时缓冲满 2 先吐 `来个`；`md` 攒满 2 在遇 `示` 时吐出；末尾吐 `示范`）。
+3. `md` 在「接口面」正文命中（`.md` 文档引用、`llms-full.txt`、路径等），`occurrences`（`context_budget.rs:216`）把单 token 计数封顶 4，该节拿 4 分。
+4. `match_sections`（`context_budget.rs:249`）只要求正分，标题命中 ×3、正文命中 ×1，取前 3 节（`MAX_ON_DEMAND_SECTIONS = 3`、`MAX_ON_DEMAND_BYTES = 6_144`，`context_budget.rs:352/354`），命中即注入整节正文，不做段落级裁剪。
+
+结果：一个两字符的通用后缀 `md` 把一整节公共接口契约拉进上下文。这不是语义相关，是子串撞车。更糟的是它带方向性误导——模型会以为自己正在改动公共契约，从而做出不必要的文档同步动作。
+
+### 40.2 问题一：检索打分（P0）
+
+**证据**：`context_budget.rs:174`（token 规则）、`:216`（子串计数）、`:249`（打分与配额）、`:352/354`（节数与字节上限）。
+
+**机制缺陷**：
+
+- 最低 2 字符且无停用词表。`md`、`go`、`ai`、`ui`、`db`、`sh` 这类高频短串天然是噪声源。
+- 子串匹配不做词边界。`md` 会命中 `cmd`、`md5`、`markdown`；`go` 会命中 `cargo`、`algorithm`。
+- 命中粒度是整节。标题命中权重 3、正文命中权重 1，但没有「只注入索引行、不注入正文」的中间档。
+- 分数是绝对量，没有归一化。一个 3000 字的节里出现 4 次短 token，与一个 80 字的节里出现 4 次长 token，得分相同。
+
+**设计方向（草案，待裁决）**：
+
+- D40.1 停用词表与下限：ASCII 最短长度提到 3，另配小停用词表（`md/go/ai/ui/db/sh/js/ts` 等）；CJK 二元组保留但可配停用二元组（「可以」「这个」类）。表编译进二进制，零依赖。
+- D40.2 词边界：ASCII token 匹配要求命中位置前后是非字母数字字符（`find` 命中后查邻字符），杜绝 `cmd/md5/markdown` 型撞车。
+- D40.3 中间档：标题命中（权重 3 的那类）改为「只注入该节的索引行（路径+行号区间+gist）+ 显式 read_file 契约」，正文命中才注入整节——复用 §27 T1 索引行格式，零新机制。
+- D40.4 归一化：分数除以节的体量（如 `score / max(1, section_bytes / 1024)` 的命中密度），长节不再靠体量攒分。
+- D40.5 验收：构造对抗样本集（「来个md示范」类两字符通用后缀请求 ×N），断言不再整节注入接口面；对题请求（「改权限策略」「步数预算怎么配」）仍命中对应节。全部离线纯函数可测。
+
+### 40.3 问题二：压缩占位交付（复盘点名，本节仅锚点级展开）
+
+**已核实锚点**：`conversation.rs:699` 的回放占位文案 `"[{tool_name} result omitted from replay: {total} chars; re-run the tool or read the file if it is still needed]"`（`build_replay_messages`，verbatim tail 之外的 tool_result 正文折占位；:646-647 图像附件折成只报 KB 的文本占位）；`prompt.rs:928` 对模型的全部解释只有一句 "recent and pinned messages survive verbatim"。
+
+**缺口**：占位文案让模型「重跑工具」，但被压掉的历史其实已经可回溯——§18 S1 的 `session_read(source = "archive")` 就是读源。占位文案与压缩摘要末尾都没有指向它。这正是 §18 S1 落地记录里预留的 **§19 P3（压缩摘要末尾的指针文案）**：「它的承诺现在有了兑现对象」。升级时先落 §19 P3（小改动：占位文案与压缩摘要各加一句指向 session_read），再做复盘者点名的更大命题——「声称」与「交付」的契约对齐（prompt.rs:928 的措辞是否如实描述折叠行为，待深研）。
+
+### 40.4 问题三：记忆层四本账、无晋升路径（复盘点名，账本对位是推断）
+
+**已核实锚点**：`prompt.rs:638` `load_memory` 只读用户层与项目层 MEMORY.md 两层（公平夹紧后注入）；Session.turn_summaries 快照账本恢复时注入 ≤5 条且永不写 MEMORY.md（§26 P2 纪律）；`memory_history` 审计表只记 agent 经 memory_* 工具的已批准写入（§33 P1）；todo 账本随快照走、每回合投影（§26 P1）。
+
+**推断（标注：四本账的具体所指按上述代码锚点对位，与复盘者原意可能有出入，升级前先对齐）**：四本账——①用户层 MEMORY.md ②项目层 MEMORY.md ③turn_summaries 摘要账本 ④memory_history 审计账——互不晋升：摘要账本按纪律永不进 MEMORY.md；审计账只防错不提炼；没有「同一坑在跨会话反复出现 → 建议晋升为持久记忆」的机制（/remember 永远是人工触发）。这与 §33（记忆生命周期四操作）与 §26（摘要闭环）的边界裁决相容：晋升动作可以沿 §33 的「模型提议 + 用户批准」不变量走，提议源是 turn_summaries 与 read ledger 里重复出现的条目。**升级前置**：先与复盘者对齐四本账定义与晋升判据（重复度阈值？谁提议？），再并入 §33 的批次排期。
+
+### 40.5 分相
+
+- **P0（小批可落）**：D40.1 停用词/下限 + D40.2 词边界 + D40.4 归一化——全部在 `context_budget.rs`，纯函数，离线测试可覆盖，注意 T1 索引行与 `hf capabilities` 契约不受影响。
+- **P1**：D40.3 标题命中改索引行注入（动 build_turn_context 的 T3 投影，须回归 §27 的 6KB/回合预算语义）。
+- **P2**：§19 P3 占位指针文案（问题二的第一步）；问题三的记忆晋升提案（对齐定义后并入 §33 批次）。
+
+### 40.6 来源
+
+复盘者提交的复盘文档（2026-12-06，本节 40.1/40.2 正文为其结论的逐字保留，行号按 2026-12-07 HEAD 复核并修正）；`crates/runtime/src/context_budget.rs`、`crates/runtime/src/prompt.rs`、`crates/runtime/src/conversation.rs`、根 `AGENTS.md` 当前行号；§18 S1 / §19 / §26 / §27 / §33 既有裁决（见本文件对应节）。

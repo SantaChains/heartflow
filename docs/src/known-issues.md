@@ -113,7 +113,7 @@
 - **根因核实（2026-12-05，代码实证）**：`search.rs:90-169` 的 `search_with` 与 `fuse.rs:98` 的 `fuse` 没有任何主机级策略，结果集不感知抓取侧的可读性；抓取侧只有 robots 一道检查（`web.rs:574-580`）。
 - **修复（2026-12-06）**：新增 `crates/tools/src/site_policy.rs` 种子表（zhihu/mp.weixin/xiaohongshu/weibo/linkedin=Wall，douyin=Shell，toutiao=Wall），匹配「等于条目或以 `.条目` 结尾」；`HEARTFLOW_WEB_BLOCKED_SITES` 只增不减，非法条目进 note 不阻断。`search_with` 在融合前对每个引擎列表 retain（名次只对存活者递增），报告新增 `excluded`（条目→唯一 URL 数）与 note 说明；`web_fetch` 在解析之后、SSRF 与缓存查询之前拒绝，错误文案带下一步。离线测试：种子匹配/单主机条目/IP 拒绝/融合前剔除计数/抓取拒绝（不触网）。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ---
 
@@ -125,7 +125,7 @@
 - **根因核实（2026-12-05，代码实证）**：`web_fetch`（`web.rs:632-696`）只区分是否 2xx，不做正文体检；缓存条件只有 `ok_status && !over_cap` 加非空文本（`web.rs:425`、`:675`）。
 - **修复（2026-12-06）**：`body_sanity`（web.rs，纯函数）五类判定——binary（content-type 非文本类或正文含 NUL，PDF 点名未支持）、undecodable（替换符 >5%）、challenge/login（可见文本 <600 字符命中标记，挑战标记先于空壳判定）、empty（2xx HTML 可见文本 <80 字符判 JS 空壳）；落点 `WebFetchReport.unreadable`（None 不序列化），命中者一律不缓存。缓存命中回复正文前缀宣告 age 与 refresh 提示。测试：五类 fixture 各一，长页面含「登录/验证码」不误判，可读页面不标。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ---
 
@@ -137,7 +137,7 @@
 - **疑点·待查位置（假设，未核实）**：Bing 侧为何降级没有查明，最可能的假设是对无 cookie 客户端的软性降级。已实测排除 hf 自己的两种嫌疑：去掉 `count` 后离题依旧；`mkt=zh-CN` 对对题查询的结果无差别。hf 侧的缺口是确定的：`parse_bing`（`engines.rs:232-289`）只校验 `id="b_results"` 容器存在，`search_with` 不做相关性判断。
 - **修复（2026-12-06）**：`search_with` 增相关性护栏——词项按空白切分小写，拉丁词项取前 5 字母前缀匹配、CJK 整串子串，命中率按「该引擎任一条的标题/摘要/URL 含词项」计，≤1/2 判离题；另有对题引擎时离题引擎不进融合、列入 `failed`（写明 n/m 命中），全部离题时结果照给、note 置顶说明，不进冷却闸门。Bing 请求形状对齐：`Accept-Language` 随查询脚本（CJK→zh-CN）、`adlt=moderate`、去掉 `count`；`bing.com/ck/a?u=a1<base64url>` 追踪链接解包为真实目标（www/cn 两主机）。不做会话 cookie 伪造。测试：离题让位/全部离题保结果/解包三例。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ---
 
@@ -149,7 +149,7 @@
 - **根因核实（2026-12-05，代码实证）**：reqwest 自动跟随与检查时序错位，检查发生在请求之后。
 - **修复（2026-12-06）**：直接落地 P1——`web_fetch` 的客户端改 `redirect::Policy::none()`，自写逐跳循环（上限 5 跳，`Url::join` 支持相对 Location），每一跳在发送前过站点策略、`ensure_public`、robots 三道检查并按新主机限速；cookie 头按跳构建，Set-Cookie 逐跳收集。reqwest 回调跑在运行时线程做不了阻塞 robots 请求，故不走回调。「内网跳转先发出再被拒」的窗口就此关闭。逐跳行为由真机冒烟覆盖（离线无法起多跳服务）。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；重定向逐跳真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；重定向逐跳真机冒烟待陪测）
 
 ---
 
@@ -161,7 +161,7 @@
 - **根因核实（2026-12-05，代码实证）**：`web.rs:650` 对响应字节一律 `String::from_utf8_lossy`，不读 Content-Type 的 charset，也不读 `<meta charset>`。`chardetng` 与 `encoding_rs` 是 runtime 的直接依赖，tools 没有用到。
 - **修复（2026-12-06）**：`decode_body`（web.rs）按权威序解码：Content-Type 的 charset 参数 → BOM → 前 1024 字节的 `<meta charset>` → 严格 UTF-8 → `chardetng` 嗅探 + `encoding_rs` 解码（与 runtime `read_text` 同惯例）；tools 把 chardetng/encoding_rs 声明为直接依赖（已在依赖图，零新增下载）。`raw=true` 同链。测试五个样本：header charset（GBK）、meta charset、BOM 压过一切、纯 UTF-8 逐字节、无声明 GBK 嗅探还原。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ## KI-014 · 回合结束后的会话保存自锁，界面永久挂起且不落盘（2026-12-01 起）
 
@@ -169,7 +169,7 @@
 - **环境·复现**（2026-12-05）：发布版 `hf.exe`（当日 09:50 构建），`hf prompt "Reply with the single word OK."`：模型 1.3 秒答完，usage 行与 brief 摘要行都已打印，随后进程不再退出，75 秒后被 timeout 终止（exit 124）；`~/.heartflow/sessions` 下只多出 journal，没有 `.json`。真实会话四例同型：`1796120202470-10116`、`1796137631050-10816`（12-01）与 `1796435803014-6688`、`1796440249166-10840`（12-05）都只有 `.jsonl` 没有 `.json`，`sessions` 表查不到，journal 段至今仍是完整正文而未被重置成头部。
 - **影响**：自 9f5b97b 起 REPL 与 TUI 每个回合结束后都挂起；一个回合的工作无法保存，无法 `/sessions` 找回，无法 `--resume`。`hf prompt --quiet/--json`、`/save`、ACP 的保存路径共用同一函数，同样受影响。此前把「每次到这就卡住」归因于模型长思考（designs-pending §35），属误判。
 - **根因核实（2026-12-05，代码实证）**：`storage.rs:244` 的 `let guard = lock_state(state)` 把会话锁持有到函数结束，`:250` 的 `current_session_id(state)` 内部再次 `lock_state(state)`（`:942-947`）。标准库 Mutex 不可重入，同线程重复加锁即永久阻塞。这两行由 9f5b97b（2026-12-01 13:11）引入，其下的 `current_session_id` 是 9 月的老代码；调用链上其余取锁都是单语句临时守卫，只有这一处跨语句持有。现有测试没有覆盖 `save_session`，否则套件会挂起。
-- **修复（2026-12-06）**：`save_session` 拆出可注入目录的 `save_session_in`，死锁守卫改单语句临时；回归测试 `saving_a_session_completes_without_deadlocking` 独立线程 20 秒 deadline（旧代码超时，新代码 0.01s 过）。同类审计两轮启发式扫描（具名守卫存活期对同 state 的任意调用 + match/if-let 审查对象），全仓仅此一处真问题。另加 debug 构建绊线：`lock_state` 返回的 `StateGuard` 在 debug 下记录本线程持有状态，二次取锁立即 panic 点名原因（release 零簿记），绊线本体有测试。**journal-only 会话恢复**同批落地：`Session::from_segment_alone`（base 0 段即全文）接入 `load_saved_session`（加载即物化快照）与 `list_sessions`（无快照的段进列表）；四个丢失会话（152+155+164+6=477 条消息）已真机找回并验证可再加载。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+- **修复（2026-12-06）**：`save_session` 拆出可注入目录的 `save_session_in`，死锁守卫改单语句临时；回归测试 `saving_a_session_completes_without_deadlocking` 独立线程 20 秒 deadline（旧代码超时，新代码 0.01s 过）。同类审计两轮启发式扫描（具名守卫存活期对同 state 的任意调用 + match/if-let 审查对象），全仓仅此一处真问题。另加 debug 构建绊线：`lock_state` 返回的 `StateGuard` 在 debug 下记录本线程持有状态，二次取锁立即 panic 点名原因（release 零簿记），绊线本体有测试。**journal-only 会话恢复**同批落地：`Session::from_segment_alone`（base 0 段即全文）接入 `load_saved_session`（加载即物化快照）与 `list_sessions`（无快照的段进列表）；四个丢失会话（152+155+164+6=477 条消息）已真机找回并验证可再加载。状态：✅ 已修复（2026-12-06，已提交 b54fa43）。
 
 ---
 
@@ -179,7 +179,7 @@
 - **环境·复现**（2026-12-05 回溯三个真实会话）：`10116`、`10816`（12-01，「分析一下项目」）与 `6688`（12-05，「搜索总结一下最新的nvim操作和教程.做一个面向熟悉者精深操作的教程.」）的模型请求数都恰好是 64，工具调用分别为 87、90、99 次，assistant 正文合计 1 条（前两个会话为 0）。`6688` 历时 6 分 28 秒，读完了本地的 0.12 news、LSP、vim.pack 等文档，但一个字的教程都没写出来。
 - **影响**：调研类任务在默认配置下必然失败。模型不知道预算存在，无法安排收尾；用户看不到步数进度，判断不了还剩多少；上限触发后没有强制收尾，已有材料全部作废。
 - **根因核实（2026-12-05，代码实证）**：`conversation.rs:1186` 在第 65 次迭代开始时判断 `iterations > max_iterations`（默认 64，`:992`），发一条 `AgentEvent::Truncated` 后 `break`，按成功返回。REPL 把 `Truncated` 渲染成暗色的 `· turn truncated (…)`（`turn.rs:216-238`），与滚动中的 `· tool N` 行同一视觉权重。全程没有向模型注入任何预算信息。
-- **修复（2026-12-06）**：四件全落地。①模型侧预警：剩余 ≤8 步起每请求的系统提示追加独立一块（独立块保 prompt cache 前缀），末步明确要求不再调工具直接写收尾；②上限命中后多发一次**不带工具**的收尾请求（`wrap_up_after_step_budget`），回复作为普通助手消息落盘，只有 Ctrl+C 传播，失败保住软着陆；token 预算截停不加收尾（那是花费上限）；③界面一等状态：`TurnSummary.stop` 带类型，REPL 用 error 色 `■` 停止行（含 continue 与调大预算指引），TUI 全强度入转录+状态栏，JSONL `done` 事件新增 `stop` 字段，回合摘要 `next` 带 `[stopped by the step budget…]` 标记；④上限可配：`[turn] max_iterations`（坏值跳过、0 拒绝）+ `HEARTFLOW_MAX_ITERATIONS` env，解析在 `build_runtime_with_mcp` 四宿主共用。测试：runtime 4 例 + cli 2 例。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+- **修复（2026-12-06）**：四件全落地。①模型侧预警：剩余 ≤8 步起每请求的系统提示追加独立一块（独立块保 prompt cache 前缀），末步明确要求不再调工具直接写收尾；②上限命中后多发一次**不带工具**的收尾请求（`wrap_up_after_step_budget`），回复作为普通助手消息落盘，只有 Ctrl+C 传播，失败保住软着陆；token 预算截停不加收尾（那是花费上限）；③界面一等状态：`TurnSummary.stop` 带类型，REPL 用 error 色 `■` 停止行（含 continue 与调大预算指引），TUI 全强度入转录+状态栏，JSONL `done` 事件新增 `stop` 字段，回合摘要 `next` 带 `[stopped by the step budget…]` 标记；④上限可配：`[turn] max_iterations`（坏值跳过、0 拒绝）+ `HEARTFLOW_MAX_ITERATIONS` env，解析在 `build_runtime_with_mcp` 四宿主共用。测试：runtime 4 例 + cli 2 例。状态：✅ 已修复（2026-12-06，已提交 2a816b9）。
 
 ---
 
@@ -189,7 +189,7 @@
 - **环境·复现**（2026-12-05，会话 `6688` 实录）：`https://neovim.io/doc/user/lsp/` 用 4 个不同 query 抓 4 次，返回同一哈希的 25,273 字符；`news-0.12/` 3 次同一哈希的 22,891 字符；`pack/` 3 次、`news/` 3 次、`lua/` 2 次。该会话 34 次 web_fetch 里有 10 次是重复抓取，合计返回 599,601 字符。另：`https://neovim.io/doc/user/news.html` 与 `news-0.12.html` 返回 200 加 0 字符正文；3 个页面的结果被工具输出上限从中间切断，JSON 不完整。
 - **影响**：模型手里唯一的旋钮失效，只能换关键词重试；每次重试消耗 1 步预算（KI-015），并把约 25K 字符重复灌进上下文。这是 nvim 任务前 3 分钟一无所获的直接原因。
 - **根因核实（2026-12-05，代码实证）**：`web.rs:1013` 的 `select_blocks_by_budget` 按空行切块，两类页面都会让 query 失效。`lsp/` 转 markdown 后共 34 块，首尾两块无条件保留（`:1053-1058`），两块之和已超过 20,000 字符预算，中间 32 块一个都选不进，而 query 只能给中间块排序。`news-0.12/`、`news/`、`options/` 整页没有空行，只有 1 块，命中 `blocks.len() <= 2` 直接整页返回（`:1018-1020`），返回体超过 20K。`WebFetchInput` 没有 offset、分节或锚点参数。JSON 封装把换行转义成两个字符，20K 正文膨胀到约 30K，再撞上运行时 32,000 字符的工具输出上限（`conversation.rs:548`）被从中间切断。
-- **修复（2026-12-06）**：选块器重写。粒度加级：空行块 → 超大块按标题行（#–######）切 → 行边界切到 ≤1200 字符 → 无边界行按字符硬切，单一巨块不再吞掉预算（`news-0.12/` 类单块页变成可分页单元）；首块恒保，尾块只在 ≤400 字符时保底，query 失效的两条路径都消除。新增 `offset` 参数与报告 `nextOffset`：页一带偏置，后续页是从首个被省略单元起的连续窗口，省略提示改指 offset；query 全程零命中时正文明确说明；缓存命中在正文前缀宣告 age 与 refresh。预算饥饿用例（首尾 >20K）与分页用例入测。`.html` 空正文并入 KI-010 的 empty 类。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+- **修复（2026-12-06）**：选块器重写。粒度加级：空行块 → 超大块按标题行（#–######）切 → 行边界切到 ≤1200 字符 → 无边界行按字符硬切，单一巨块不再吞掉预算（`news-0.12/` 类单块页变成可分页单元）；首块恒保，尾块只在 ≤400 字符时保底，query 失效的两条路径都消除。新增 `offset` 参数与报告 `nextOffset`：页一带偏置，后续页是从首个被省略单元起的连续窗口，省略提示改指 offset；query 全程零命中时正文明确说明；缓存命中在正文前缀宣告 age 与 refresh。预算饥饿用例（首尾 >20K）与分页用例入测。`.html` 空正文并入 KI-010 的 empty 类。状态：✅ 已修复（2026-12-06，已提交 ace0fd6）。
 
 ---
 
