@@ -288,21 +288,13 @@ pub struct ContextHit {
     /// Size-normalized relevance weight: hits per KB of section body (§40
     /// D40.4), title matches weighted triple. Zero never reaches a hit.
     pub score: usize,
+    /// §40 D40.3: the score came from the title alone — no request token hit
+    /// the body. Such a hit loads the index line plus the read_file contract
+    /// instead of the body: a title collision is a pointer, not evidence the
+    /// section's contents are on topic.
+    pub title_only: bool,
 }
 
-/// Pick the `limit` most relevant sections for a request. Title matches are
-/// weighted triple (a heading is a strong relevance signal), body matches
-/// once. Only positive scores are returned: a request with no overlap loads
-/// nothing. Ties break by document order for deterministic output.
-///
-/// The score is size-normalized (§40 D40.4): hits per [`DENSITY_SCALE`] bytes
-/// of section body, not an absolute count. A single stray mention in a
-/// multi-KB section used to score the same as a tight section's direct hit;
-/// density starves the former (it rounds to zero). The scale pins the
-/// survival line at roughly one direct hit per 4 KB — calibrated on this
-/// repo's real AGENTS.md, whose ~12 KB 配置键 section carries ~10 on-topic
-/// hits and must survive while an 8 KB section with one stray mention must
-/// not.
 /// The score is size-normalized (§40 D40.4): hits per [`DENSITY_SCALE`] bytes
 /// of section body, not an absolute count. A single stray mention in a
 /// multi-KB section used to score the same as a tight section's direct hit;
@@ -327,7 +319,7 @@ pub fn match_sections(index: &ContextIndex, request: &str, limit: usize) -> Vec<
     if tokens.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(usize, usize, ContextSection)> = index
+    let mut scored: Vec<(usize, usize, bool, ContextSection)> = index
         .sections
         .iter()
         .enumerate()
@@ -336,26 +328,35 @@ pub fn match_sections(index: &ContextIndex, request: &str, limit: usize) -> Vec<
                 .iter()
                 .map(|token| occurrences(&section.title, token))
                 .sum();
-            let body_score: usize = tokens
-                .iter()
-                .map(|token| occurrences(&section.body, token))
-                .sum();
+            // Content = body minus its heading line. The heading IS the title,
+            // so scoring it as body too double-counted every title match —
+            // the ×3 title weight was really ×4, and a "title matched, body
+            // never mentions it" section could not exist (§40 D40.3).
+            let content = section.body.split_once('\n').map_or("", |(_, rest)| rest);
+            let body_score: usize = tokens.iter().map(|token| occurrences(content, token)).sum();
             let raw = title_score.saturating_mul(3).saturating_add(body_score);
             let density = raw.saturating_mul(DENSITY_SCALE) / section.body.len().max(1);
-            (density > 0).then_some((position, density, section.clone()))
+            (density > 0).then_some((position, density, body_score == 0, section.clone()))
         })
         .collect();
     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     scored
         .into_iter()
         .take(limit)
-        .map(|(_, score, section)| ContextHit { section, score })
+        .map(|(_, score, title_only, section)| ContextHit {
+            section,
+            score,
+            title_only,
+        })
         .collect()
 }
 
 /// Render matched sections for the T3 turn context. Bounded by `max_bytes`:
 /// sections are appended whole while they fit, then truncated on a character
-/// boundary so a single huge section cannot eat the whole budget.
+/// boundary so a single huge section cannot eat the whole budget. A
+/// title-only hit (§40 D40.3) never carries its body: it renders as the
+/// index line — path, span, gist — plus the explicit read_file contract, the
+/// same progressive-disclosure shape the T1 index uses.
 #[must_use]
 pub fn render_hits(hits: &[ContextHit], max_bytes: usize) -> Option<String> {
     if hits.is_empty() || max_bytes == 0 {
@@ -373,6 +374,16 @@ pub fn render_hits(hits: &[ContextHit], max_bytes: usize) -> Option<String> {
         }
         out.push_str(&header);
         placed = true;
+        if hit.title_only {
+            let gist = section_gist(&hit.section, MAX_GIST_CHARS);
+            let _ = write!(
+                out,
+                "\ntitle match only, body not loaded — {gist}\n  read {} lines {}-{} with \
+                 read_file if it is relevant.",
+                hit.section.path, hit.section.start_line, hit.section.end_line
+            );
+            continue;
+        }
         let room = max_bytes.saturating_sub(out.len());
         if hit.section.body.len() > room {
             out.push('\n');
@@ -584,5 +595,40 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].section.title, "质量门");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    /// §40 D40.3: a title collision loads the pointer, not the body. The
+    /// body's opening line still appears — as the gist — but the section
+    /// heading and the rest do not.
+    #[test]
+    fn title_only_hits_load_the_index_line_not_the_body() {
+        let doc =
+            "## 界面折叠\n留给后续批次的渲染投影设计位。\n\n## 质量门\nclippy 是本仓的硬门。\n";
+        let sections = split_sections("AGENTS.md", doc);
+        let hits = match_sections(&index_for(sections), "折叠", 3);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].title_only, "折叠 hits the title, not the body");
+        let rendered = render_hits(&hits, MAX_ON_DEMAND_BYTES).expect("one hit");
+        assert!(rendered.contains("title match only"), "{rendered}");
+        assert!(rendered.contains("read_file"), "{rendered}");
+        // The full body (its heading line) is not injected — the gist line is.
+        assert!(!rendered.contains("## 界面折叠"), "{rendered}");
+        assert!(
+            rendered.contains("渲染投影"),
+            "the gist points at the content: {rendered}"
+        );
+    }
+
+    /// A body match keeps the full-section path (§40 D40.3 applies only to
+    /// hits whose score came from the title alone).
+    #[test]
+    fn a_body_match_still_loads_the_full_section() {
+        let doc = "## 界面折叠\n折叠设计位留给后续批次。\n\n## 质量门\nclippy 是本仓的硬门。\n";
+        let sections = split_sections("AGENTS.md", doc);
+        let hits = match_sections(&index_for(sections), "折叠", 3);
+        assert!(!hits[0].title_only);
+        let rendered = render_hits(&hits, MAX_ON_DEMAND_BYTES).expect("one hit");
+        assert!(rendered.contains("## 界面折叠"), "{rendered}");
+        assert!(!rendered.contains("title match only"), "{rendered}");
     }
 }
