@@ -643,6 +643,10 @@ pub fn get_compact_continuation_message(
         base.push_str(&format!(
             "\n\nRoughly {dropped_token_estimate} estimated tokens of older conversation were dropped here during compaction."
         ));
+        // §19 P3 (delivered via §40 P2): the dropped region is not gone — the
+        // compaction archive keeps every removed message and session_read can
+        // page through it. Kept to one line: this rides on every compaction.
+        base.push_str("\n\nDropped messages remain in the session archive: recall them with session_read (source = \"archive\").");
     }
 
     if suppress_follow_up_questions {
@@ -1398,7 +1402,12 @@ mod tests {
             version: 1,
             runtime_ms: 0,
             messages: vec![
-                ConversationMessage::user_text("one ".repeat(200)),
+                // 16 KB of folded text: the shrink invariant below must hold
+                // against the continuation's fixed overhead (summary cap,
+                // estimate line, §19 P3 archive pointer), which only a
+                // realistic drop size can dwarf. This is the message the cut
+                // folds; the tail below survives verbatim.
+                ConversationMessage::user_text("one ".repeat(4000)),
                 ConversationMessage::assistant(vec![ContentBlock::Text {
                     text: "two ".repeat(200),
                 }]),
@@ -1614,10 +1623,18 @@ mod tests {
     fn continuation_message_declares_omitted_tokens() {
         let without = get_compact_continuation_message("summary body", None, true, true, 0);
         assert!(!without.contains("estimated tokens"));
+        // No drops, no archive pointer: nothing was removed to recall.
+        assert!(!without.contains("session_read"));
 
         let with = get_compact_continuation_message("summary body", None, true, true, 1_234);
         assert!(with.contains("Roughly 1234 estimated tokens of older conversation"));
         assert!(with.contains("preserved verbatim"));
+        // §19 P3: the dropped region is recoverable, and the model is told so
+        // and how — session_read over the compaction archive.
+        assert!(
+            with.contains("session_read (source = \"archive\")"),
+            "{with}"
+        );
     }
 
     #[test]

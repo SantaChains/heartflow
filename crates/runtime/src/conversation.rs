@@ -695,8 +695,12 @@ fn build_replay_messages(
                             let head = truncate_chars(output, REPLAY_ERROR_HEAD_CHARS);
                             format!("[earlier error result: {head}]")
                         } else {
+                            // §40 P2 (§19 P3): the omitted text is recoverable —
+                            // session_read pages this conversation's earlier
+                            // messages (archive after a compaction) — so the
+                            // placeholder names it before the re-run options.
                             format!(
-                                "[{tool_name} result omitted from replay: {total} chars; re-run the tool or read the file if it is still needed]"
+                                "[{tool_name} result omitted from replay: {total} chars; recall it with session_read, re-run the tool, or read the file if it is still needed]"
                             )
                         };
                         ContentBlock::ToolResult {
@@ -715,7 +719,7 @@ fn build_replay_messages(
                     // touched, and a recent attachment inside the tail survives.
                     ContentBlock::Image { data, .. } => ContentBlock::Text {
                         text: format!(
-                            "[earlier image attachment omitted from replay: {} KB base64; re-attach the file if it is still needed]",
+                            "[earlier image attachment omitted from replay: {} KB base64; recall the surrounding exchange with session_read, or re-attach the file if it is still needed]",
                             data.len() / 1024
                         ),
                     },
@@ -5270,6 +5274,8 @@ mod tests {
             _ => panic!("expected tool result"),
         };
         assert!(old.contains("omitted from replay"));
+        // §19 P3: the placeholder names the recall path, not only the re-run.
+        assert!(old.contains("session_read"), "{old}");
         assert!(old.chars().count() < 200);
 
         let pinned = match &replay[1].blocks[0] {
@@ -5329,6 +5335,8 @@ mod tests {
         match &replay[0].blocks[0] {
             ContentBlock::Text { text } => {
                 assert!(text.contains("image attachment omitted from replay"));
+                // §19 P3: the marker names the recall path too.
+                assert!(text.contains("session_read"), "{text}");
                 assert!(text.chars().count() < 200, "marker stays tiny: {text}");
             }
             other => panic!("expected a folded text marker, got {other:?}"),
