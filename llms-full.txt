@@ -446,12 +446,14 @@ id = "deepseek-v4-flash"
 context_window = 1000000            # 可选；不确定就删掉这行，不要臆造
 price_in = 0.28                     # 可选；USD 每 1M tokens（输入），成对配置才显示成本
 price_out = 1.10                    # 可选；USD 每 1M tokens（输出）
+price_cache_read = 0.028            # 可选；缓存读/命中价，缺省回落 price_in 计全价
+price_cache_write = 0.28            # 可选；缓存写/创建价，缺省回落 price_in 计全价
 note = "reasoning"                  # 可选自由标签
 source = "user"                     # seed | user | discovered（seed 不会出现在此文件）
 last_seen = 1730000000              # 可选；最近记录/发现的 Unix 秒
 ```
 
-模型配置了成对的 `price_in`/`price_out` 时，回合末 usage 行追加成本估算：`ctx ▮▮▯▯ 38% 52K/138K · in/out/cache · $0.013 req / $0.21 session`。上下文占用取最后一次请求的实际计费输入（含缓存三项）对窗口的比例；`req` 是最近一次 API 请求的成本（工具循环一回合发多个请求，所以标签不是 turn），`session` 是累计口径；成本按全价口径估算（缓存折扣因厂商而异，不做臆测）。缺 `context_window` 无进度条只显绝对值，缺价格则整段省略。
+模型配置了成对的 `price_in`/`price_out` 时，回合末 usage 行追加成本估算：`ctx ▮▮▯▯ 38% 52K/138K · in/out/cache · $0.013 req / $0.21 session`。上下文占用取最后一次请求的实际计费输入（含缓存三项）对窗口的比例；`req` 是最近一次 API 请求的成本（工具循环一回合发多个请求，所以标签不是 turn），`session` 是累计口径；成本默认按全价口径估算（缓存折扣因厂商而异，不做臆测）：未配缓存价时三项输入全按 `price_in` 计。catalog 里可选配 `price_cache_read`（缓存读/命中价）与 `price_cache_write`（缓存写/创建价）后按三项拆分计价——未缓存输入按 `price_in`、缓存读按 `price_cache_read`、缓存写按 `price_cache_write`；只配一边时另一边回落 `price_in`。缺 `context_window` 无进度条只显绝对值，缺价格则整段省略。
 
 回合因输出上限被截断时（`[provider] max_tokens`），usage 行的 out 段变为 `out 4013/4096`，差多少一眼可见；未命中上限的回合保持 `out N`。TUI 状态栏同规则。
 
@@ -502,6 +504,7 @@ context_bar = true     # ctx 段：10 格 ▮▯ 进度条 + 百分比 + 绝对�
 cache_hit = true       # in/out/cache 命中明细
 cost = true            # 成对 price_in/price_out 时的 req/session 成本估算
 session_total = true   # session 累计用量
+icons = false          # 段标签换 glyph：↓/↑ 代替 in/out，↻ 代替 cache，Σ 代替 session，进度条去 ctx 字样
 ```
 
 四项的占用口径不同：进度条取最后一次请求的计费输入（事后真相），auto-compact 半窗阈值取 estimated-tokens（事前估计）；两数分叉是设计，不是 bug。
@@ -877,7 +880,7 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 
 > **kimi-code 自研度结论（源码核实）**：agent 核心 `packages/agent-core-v2` 是**一方自研包**，**非 gemini-cli / claude-code / codex 二改**（grep 三家零命中）；仅 TUI 层源自外部 `pi-tui`（入库为 `@moonshot-ai/pi-tui`，README 致谢），并采纳行业开放协议 MCP/ACP 与 Agent Skills 约定。另有一方包可对标 heartflow：`@moonshot-ai/kosong`（"LLM abstraction layer"，直接包 `@anthropic-ai/sdk` + `openai` SDK ≈ heartflow `api`+`provider`）、`@moonshot-ai/kimi-telemetry`（一方遥测）、`acp-server`。下面标注「源码实证」的条目均已对照 `.workbuddy/kimi-code` 当前 HEAD 核实行号。
 
-> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。同日第三批新增 §31（会话中实时调参面与键位设计：调参命令/键位现状盘点、codex/opencode/pi/gemini/Claude Code 五家键位实证、终端安全键位分析、KI-007 修复与新调参键 CycleEffort/CycleModelRecent 设计；见 designs-pending §31）。同日第四批新增 §32（界面折叠与输出详略设计：Claude Code Ctrl+O view modes 三档语义核实、hf fold 基建现状、详略档位=渲染层投影架构、折叠计数与 diff stat 行、键位撞车 Ctrl+O 两案裁决；见 designs-pending §32）。同日第五批新增 §33（memory / rule / role / agent 四件套盘点与记忆生命周期：mem0 四操作裁决 + letta memory blocks 源码实证，role 并入 persona 区，与 §26/§27 三层边界裁决，C 组长期记忆候选改判；源自 `archive/{mem0,letta-archive}` 浅克隆）与 §34（content 清洗与压缩：trafilatura 正文判定判据直译 + reader 清洗规则 + LLMLingua/RECOMP 压缩选型思想 + 20K 硬截断改块级选择；源自 `archive/{trafilatura,reader,LLMLingua,RECOMP}`）——六仓许可证均核实（LLMLingua/RECOMP MIT，mem0/letta/trafilatura/reader Apache-2.0），见 designs-pending §33/§34。同日第六批落地 §27 P5 read ledger（当日会话审计发现 63 次 read_file 约半数为未变更文件复读 → `NativeToolExecutor` 增 `ReadLedger`，同窗未变复读打 `readLedger` banner，四单测 + audit_session.py 计数段；见 designs-pending §27 P5 落地记录）。同日第七批（KI-005/006/007 提交 `535fb0e` + 状态回填）后落地 §15 A2 第二层与 A3 双侧收尾：wall 预算呈现（`/mission` 上限对照 + TUI loop warn-once）/ REPL idle 回调挂编辑器 mascot tick（`editor.rs::read_line` 签名扩展）+ 「会话排队/切换」架构前置定案并入 §30（见 designs-pending §15 A3 前置）。此前未入本段的 §35 与 §36（2026-12-01 批次：REPL 非阻塞化双会话实证、jcode.sh 视觉语言调研）同在 designs-pending；§37（2026-12-03 外部项目扫描候选名录）在 `roadmap-deferred.md`。2026-12-05 批次新增 §38（严格站点处置与搜索链路完备化：站点策略表、正文体检、相关性护栏、重定向逐跳复检、正文解码链；源自 hf 自有路径实测——知乎占中文结果 17%、抓取侧假成功、Bing 离题应答、GBK 乱码、重定向盲区，登记 KI-009 至 KI-013，全文在 `docs/history/roadmap-designs-pending.md`）。同日第二批回溯四个真实会话并用发布版端到端复现，登记 KI-014 至 KI-016（回合结束后保存自锁、64 步上限静默叫停、web_fetch 的 query 对长文档页无效），并更正 §35 的归因。2026-12-06 批次把 KI-009 至 KI-016 八条全部修复：§38 的 P0/P1/P2（站点策略表、正文体检、重定向逐跳、解码链、相关性护栏、Bing 形状）与回合收尾链路（保存自锁加绊线、步数预算、选块分页），journal-only 会话恢复同批落地并找回四个丢失会话；落地记录在 designs-pending §38。
+> **结构（2026-11-27 重排）**：本文件只保留**活动面**——状态总览、文档地图与待评估候选。篇幅较大的研究素材、设计定案与已落地执行序列拆入 `docs/history/`，原文逐字搬运、未删减；「先不做」清单在 `roadmap-deferred.md`。旧快照保留在归档文件头部，不在此处堆积。2026-11-28 批次新增 §22（magpie / CC Switch 桥梁适配判决）、§23（GPUI GUI 取舍）、§24（长回答静默截断事故）、§25（系统提示词 v2 复盘）、§26（记忆 / 会话 / 项目上下文根因与摘要闭环）与 §27（分级上下文注入 / 去重 / 主动提醒 / Agent 与系统能力分层）、§28（搜索与网页工具升级：多引擎、去重、站点适配器），全文在 `docs/history/roadmap-designs-pending.md`（§23 GPUI 例外：2026-11-30 用户裁决现在不做，已移入 `roadmap-deferred.md`）。2026-12-01 批次新增 §29（jcode 能力与稳定性借鉴：命令风险两级瀑布、重试输出回滚缺口、压缩数值工程、429 语义分类；源自 `archive/jcode` 浅克隆源码实证）。2026-12-01 第二批新增 §30（分对话 / 侧聊与 subagent spawn 面：btw 语义、分支会话原语、fork 血缘与安全校验、spawn 执行体、队列递送点位；实证源 `archive/{goose,pydantic-deep,opencode,pi-mono,claude-agent-sdk}` 五仓浅克隆 + 本地既有 `gitmine/{codex,copilot-cli,gemini-cli}`——copilot-cli 为发布产物仅 changelog 证据，gemini-cli 仅 checkpoint 面有效；含 heartflow 接入面盘点，见 designs-pending §30）。同日第三批新增 §31（会话中实时调参面与键位设计：调参命令/键位现状盘点、codex/opencode/pi/gemini/Claude Code 五家键位实证、终端安全键位分析、KI-007 修复与新调参键 CycleEffort/CycleModelRecent 设计；见 designs-pending §31）。同日第四批新增 §32（界面折叠与输出详略设计：Claude Code Ctrl+O view modes 三档语义核实、hf fold 基建现状、详略档位=渲染层投影架构、折叠计数与 diff stat 行、键位撞车 Ctrl+O 两案裁决；见 designs-pending §32）。同日第五批新增 §33（memory / rule / role / agent 四件套盘点与记忆生命周期：mem0 四操作裁决 + letta memory blocks 源码实证，role 并入 persona 区，与 §26/§27 三层边界裁决，C 组长期记忆候选改判；源自 `archive/{mem0,letta-archive}` 浅克隆）与 §34（content 清洗与压缩：trafilatura 正文判定判据直译 + reader 清洗规则 + LLMLingua/RECOMP 压缩选型思想 + 20K 硬截断改块级选择；源自 `archive/{trafilatura,reader,LLMLingua,RECOMP}`）——六仓许可证均核实（LLMLingua/RECOMP MIT，mem0/letta/trafilatura/reader Apache-2.0），见 designs-pending §33/§34。同日第六批落地 §27 P5 read ledger（当日会话审计发现 63 次 read_file 约半数为未变更文件复读 → `NativeToolExecutor` 增 `ReadLedger`，同窗未变复读打 `readLedger` banner，四单测 + audit_session.py 计数段；见 designs-pending §27 P5 落地记录）。同日第七批（KI-005/006/007 提交 `535fb0e` + 状态回填）后落地 §15 A2 第二层与 A3 双侧收尾：wall 预算呈现（`/mission` 上限对照 + TUI loop warn-once）/ REPL idle 回调挂编辑器 mascot tick（`editor.rs::read_line` 签名扩展）+ 「会话排队/切换」架构前置定案并入 §30（见 designs-pending §15 A3 前置）。此前未入本段的 §35 与 §36（2026-12-01 批次：REPL 非阻塞化双会话实证、jcode.sh 视觉语言调研）同在 designs-pending；§37（2026-12-03 外部项目扫描候选名录）在 `roadmap-deferred.md`。2026-12-05 批次新增 §38（严格站点处置与搜索链路完备化：站点策略表、正文体检、相关性护栏、重定向逐跳复检、正文解码链；源自 hf 自有路径实测——知乎占中文结果 17%、抓取侧假成功、Bing 离题应答、GBK 乱码、重定向盲区，登记 KI-009 至 KI-013，全文在 `docs/history/roadmap-designs-pending.md`）。同日第二批回溯四个真实会话并用发布版端到端复现，登记 KI-014 至 KI-016（回合结束后保存自锁、64 步上限静默叫停、web_fetch 的 query 对长文档页无效），并更正 §35 的归因。2026-12-06 批次把 KI-009 至 KI-016 八条全部修复：§38 的 P0/P1/P2（站点策略表、正文体检、重定向逐跳、解码链、相关性护栏、Bing 形状）与回合收尾链路（保存自锁加绊线、步数预算、选块分页），journal-only 会话恢复同批落地并找回四个丢失会话；落地记录在 designs-pending §38（六提交按功能分组：ace0fd6/b54fa43/2a816b9/f7ef14b 等，工作区已清零）。2026-12-06 复盘批次新增 §40（提示词与记忆架构复盘：检索打分子串撞车实测——「来个md示范」以 2 字符 token 把接口面整节拉进上下文、压缩占位交付缺口＝§19 P3 兑现点、记忆四本账无晋升路径；2026-12-07 行号复核后入档，全文在 designs-pending §40）。2026-12-08 批次新增 §41（工程日志内置化——workbuddy 日期 md 范式一手实证与社区 skill 验证、`.heartflow/journal/` 全参数化设计、agent 能力全景对标与 hf A/B/C 功能目录：hooks 面、best-of-N 任务档、A2A 出站等；全文在 designs-pending §41）。同日 §42（工作路径专注与隔离——祖先链 git 边界审计、git 快照全域污染实测、[workspace] 参数化设计与 P0-P2 分相）与 §43（ACP 更新计划四批次、15 项能力覆盖矩阵、聊天/编码/IDE/云端四类 agent 特色化谱系与「三入口一本体」叙事）。
 
 > **状态总览（2026-11-30）**：
 > | 工作流 | 状态 | 下一动作 |
@@ -894,7 +897,7 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 > | §16 稳定性止血四相 | 非流式部分已落地；流式路径已补 idle timeout + blocks 落盘 | TUI autopilot S2 真机冒烟（KI-005/006 已修 535fb0e，冒烟待陪测） |
 > | §17 子 agent 竞态编辑保护 | 三层设计定案 | E1 文件锁基建 → E2 接入三写工具 |
 > | §18 会话回溯 / 自动命名 / 调度治理 | S1 落地（2026-12-05：`session_search` / `session_read` 只读回溯工具，检索覆盖现行转录与压缩归档，见 designs-pending §18 末） | 余 C1 自动标题、B3 的读面（`memory_read`，写面已由 §33 落地）、C2 / C3；真机验收「上次怎么改的一问能回溯」待陪测 |
-> | §19 压缩可恢复性 | P0 压缩前归档已实施；回溯接口已通（§18 S1，2026-12-05，P3 指针文案承诺的两个工具现已存在） | P2 运行中落盘（可顺带让历史库保留被压消息）→ P3 摘要指针 |
+> | §19 压缩可恢复性 | P0 压缩前归档已实施；回溯接口已通（§18 S1）；P3 摘要指针已落地（2026-12-08：压缩续接消息与回放占位都指向 session_read archive，见 designs-pending §19 末） | P2 运行中落盘（可顺带让历史库保留被压消息） |
 > | §20 ACP / 终端状态协议 / 结构化输出 | P1+P2 落地 | `hf acp`（ACP v1，客户端裁决权限 + acp 权限模式）与 `hf prompt --jsonl` 已落地（2026-11-30，见 designs-pending §20 末）；2026-12-01 两批加固：cancel 在飞可达、回合上下文五 host 单源、prompt 图像+内嵌资源、EOF 宽限传输（GracefulStdio，修管道客户端丢响应竞态）、Plan 接线（todo 账本上屏 plan 能力客户端）、摘要账本全 host 补链；P3 OSC 7501 → P4 `--json` 补齐 → P5 观察项 |
 > | §21 发布资产命名统一 | 迁移方案 | V0 冻结，V1 双写待排期 |
 > | §22 外部 agent 桥梁与接口统一 | 事件接缝已通 | 配置/传输两条接缝零代码；事件接缝（ACP+JSONL）随 §20 P1+P2 落地（2026-11-30），magpie/Orca/T3 的被驱动面全通 |
@@ -914,11 +917,15 @@ cd wiki-checkout && git add -A && git commit -m "docs: seed wiki" && git push
 > | §36 jcode.sh 视觉语言（等宽极简站点/界面） | 调研入档（site.css token 一手提取：六阶灰阶 / 860px 单栏 / 60ch 正文 / 渐隐分隔线） | P3 待评估——官网或 GPUI GUI（§23）立项时作视觉基准，不单独排期 |
 > | §37 2026-12 外部项目扫描（未入册候选名录） | 调研入档（2026-12-03 网络批次：Windows agent 沙箱 [Codex AppContainer/MXC]/SDD [spec-kit/OpenSpec]/抓取 [Crawl4AI/Firecrawl]/记忆对照 [cognee/Zep/MemOS]/压缩补遗 [LLMLingua-2]/harness 新面孔 [Crush/Plandex]/本地未入册仓 [system-prompts 合集等]；除 system-prompts 合集已于 2026-12-05 升级实证 [GPL-3.0，仅结构参照，见 §25 行] 外，全部未克隆未源码核实，许可证除 LLMLingua 外未核实，见 roadmap-deferred §37） | 各条目独立排期——升级为深研批次前先克隆并按 §33/§34 流程核实 |
 > | §38 严格站点处置与搜索链路完备化 | 已落地（2026-12-06，P0+P1+P2 一批：站点策略表、搜索剔除与 `excluded`、抓取先拒、正文体检与 `unreadable` 不缓存、重定向逐跳手动跟随（策略/SSRF/robots 三道前置）、正文解码链、相关性护栏、Bing 请求形状与追踪链接解包；测试 161 个 tools 离线用例全绿，联网面真机冒烟待陪测；P3 带密钥引擎与自建指引未动） | 定案与依据见 designs-pending §38；缺陷 KI-009 至 KI-013 全部回填已修复，D38.1–D38.7 待裁决项保留 |
+> | §40 提示词与记忆架构复盘（检索打分 / 压缩占位交付 / 记忆晋升路径） | P0+P1 已落地（2026-12-08，落地段见 designs-pending §40：P1 标题命中降级索引行 + read_file 契约，顺带修掉标题行被二次计分的暗账（×3 权重实为 ×4）；长度下限 3 + 停用词表、ASCII 词边界、密度归一化 DENSITY_SCALE=4096——1024 首版被真仓探针抓到饿死对题大节后校准；「来个md示范」0 命中而同一大节对题请求正常命中。原入档记录：2026-12-06 复盘、2026-12-07 行号复核：实测「来个md示范」以 2 字符子串撞车把 AGENTS.md 接口面整节 6KB 拉进上下文，机制在 context_budget.rs 打分四缺陷；压缩占位未指向 session_read archive＝§19 P3 的兑现点；记忆四本账无晋升路径，账本对位为推断待对齐）。P2 前半已落地（§19 P3 占位指针交付）。P2 后半设计已改判（2026-12-08）：记忆晋升管线——信号源接口化（summary_repeats/read_ledger_hot/收编 record_pitfalls）+ [memory.promotion] 配置表（enabled 默认 false，零行为变化）+ 提议面 notice/agent 两档 + 落层单点纯函数；「对齐四本账定义」前置撤销，骨架约 300-400 行可小批落地，排期待裁（见 designs-pending §40 P2 后半设计改判段） | （P2 后半骨架待裁排期）
+> | §41 工程日志内置化 + agent 能力全景与功能目录 | 调研入档（2026-12-08：workbuddy 范式一手实证 + 社区 skill 验证需求但无一家内置；hf 设计 `.heartflow/journal/YYYY-MM-DD.md` 全参数化 [journal] 表默认关，信号源=回合摘要/坑/用户偏好/会话事件，消费面=人 git+agent 当日连续性+晋升管线联动；能力全景对标 Claude Code hooks~30 事件/`/sandbox`/Codex best-of-N+memory+A2A 1.0；A 级目录=工程日志、hooks 面八个事件与 journal 共用埋点、best-of-N 任务档、晋升管线骨架） | 排期待裁；journal 骨架建议先行（独特性最强）
+> | §42 工作路径专注与隔离 | 审计入档（2026-12-08：AGENTS.md 祖先链已有 git 根边界（实测正例 ×2）；实测坐实三泄漏面——G1 git 快照全域（深层目录的提示词含仓库根无关脏文件）、G2 意外巨型仓无链长上限、G3 读无边界+小文件注入无来源可见；设计 [workspace] 表全参数化：git_status_scope=cwd_subtree、instruction_scope=cwd/depth:N、read_scope=workspace，均默认现状零变化） | P0=git_status_scope+可观测性 → P1=instruction_scope → P2=read_scope |
+> | §43 ACP 更新计划、能力覆盖与 agent 特色化 | 批次 A 已落地（2026-12-09：SDK 升 5.7.0 得 AvailableCommandsUpdate 类型；slash.rs ACP_COMMANDS 白名单 11 条 + dispatch_acp_command 分流——Capture 捕获 handler 输出为 reply chunk，命令永不转模型；session/new 后发公告；harness 测试含「不触模型」证明；AcpSession 增 selection 字段）；计划定案（2026-12-08：四批次——A=available_commands_update（零依赖，slash 白名单入 IDE 面板）、B=Config Options/model_config（SDK v2 类型现成，IDE 下拉切模型，set_mode 废弃轨道收尾）、C=current_mode_update+mcpServers+ask_user 经 elicitation 复活（ACP 面 ask_user 现直接报错）、D=HTTP transport 随 v2；15 项能力覆盖矩阵（v1 核心对话面已全覆盖）；agent 特色化=四类谱系+方向排序（工程日志/回溯/晋升管线/IM 桥/hooks/best-of-N），「三入口一本体」叙事） | 批次 B=Config Options/model_config 待排期 → C=P1 → D 随 v2 |
 > | Tool Choice / Response Format | 已贯通 | — |
 > | KI-003/004（粘贴截断 / eza ANSI） | 已修 | 实机复验 |
 > | KI-005/006/007 | 已修复（2026-12-01，`535fb0e`） | TUI 两条（005 调度 tick / 006 块缝）真机冒烟待陪测；详见 `known-issues.md` |
-> | KI-009 至 KI-013（搜索与抓取链路实测缺陷） | ✅ 已修复（2026-12-06，本批工作区未提交，commit 待回填；按 §38 P0→P2 全部落地，联网面真机冒烟待陪测） | 修复内容与测试见 `known-issues.md` 各条目的「修复」段 |
-> | KI-014 至 KI-016（回合收尾链路：保存自锁 / 64 步静默叫停 / web_fetch query 失效） | ✅ 已修复（2026-12-06，本批工作区未提交，commit 待回填）：KI-014 单语句守卫 + 带超时回归测试 + debug 取锁绊线 + journal-only 会话恢复（四个丢失会话 477 条消息已真机找回）；KI-015 步数预算四件（模型侧预警 / 无工具收尾请求 / 界面一等状态 / `[turn] max_iterations` 与 env 可配）；KI-016 选块粒度加级 + offset 分页 + 零命中明说 + 缓存命中宣告 | 详见 `known-issues.md` 各条目的「修复」段 |
+> | KI-009 至 KI-013（搜索与抓取链路实测缺陷） | ✅ 已修复（2026-12-06，已提交 ace0fd6；按 §38 P0→P2 全部落地，联网面真机冒烟待陪测） | 修复内容与测试见 `known-issues.md` 各条目的「修复」段 |
+> | KI-014 至 KI-016（回合收尾链路：保存自锁 / 64 步静默叫停 / web_fetch query 失效） | ✅ 已修复（2026-12-06，已提交 b54fa43 + 2a816b9）：KI-014 单语句守卫 + 带超时回归测试 + debug 取锁绊线 + journal-only 会话恢复（四个丢失会话 477 条消息已真机找回）；KI-015 步数预算四件（模型侧预警 / 无工具收尾请求 / 界面一等状态 / `[turn] max_iterations` 与 env 可配）；KI-016 选块粒度加级 + offset 分页 + 零命中明说 + 缓存命中宣告 | 详见 `known-issues.md` 各条目的「修复」段 |
 
 ## 文档地图
 
@@ -1522,7 +1529,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **根因核实（2026-12-05，代码实证）**：`search.rs:90-169` 的 `search_with` 与 `fuse.rs:98` 的 `fuse` 没有任何主机级策略，结果集不感知抓取侧的可读性；抓取侧只有 robots 一道检查（`web.rs:574-580`）。
 - **修复（2026-12-06）**：新增 `crates/tools/src/site_policy.rs` 种子表（zhihu/mp.weixin/xiaohongshu/weibo/linkedin=Wall，douyin=Shell，toutiao=Wall），匹配「等于条目或以 `.条目` 结尾」；`HEARTFLOW_WEB_BLOCKED_SITES` 只增不减，非法条目进 note 不阻断。`search_with` 在融合前对每个引擎列表 retain（名次只对存活者递增），报告新增 `excluded`（条目→唯一 URL 数）与 note 说明；`web_fetch` 在解析之后、SSRF 与缓存查询之前拒绝，错误文案带下一步。离线测试：种子匹配/单主机条目/IP 拒绝/融合前剔除计数/抓取拒绝（不触网）。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ---
 
@@ -1534,7 +1541,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **根因核实（2026-12-05，代码实证）**：`web_fetch`（`web.rs:632-696`）只区分是否 2xx，不做正文体检；缓存条件只有 `ok_status && !over_cap` 加非空文本（`web.rs:425`、`:675`）。
 - **修复（2026-12-06）**：`body_sanity`（web.rs，纯函数）五类判定——binary（content-type 非文本类或正文含 NUL，PDF 点名未支持）、undecodable（替换符 >5%）、challenge/login（可见文本 <600 字符命中标记，挑战标记先于空壳判定）、empty（2xx HTML 可见文本 <80 字符判 JS 空壳）；落点 `WebFetchReport.unreadable`（None 不序列化），命中者一律不缓存。缓存命中回复正文前缀宣告 age 与 refresh 提示。测试：五类 fixture 各一，长页面含「登录/验证码」不误判，可读页面不标。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ---
 
@@ -1546,7 +1553,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **疑点·待查位置（假设，未核实）**：Bing 侧为何降级没有查明，最可能的假设是对无 cookie 客户端的软性降级。已实测排除 hf 自己的两种嫌疑：去掉 `count` 后离题依旧；`mkt=zh-CN` 对对题查询的结果无差别。hf 侧的缺口是确定的：`parse_bing`（`engines.rs:232-289`）只校验 `id="b_results"` 容器存在，`search_with` 不做相关性判断。
 - **修复（2026-12-06）**：`search_with` 增相关性护栏——词项按空白切分小写，拉丁词项取前 5 字母前缀匹配、CJK 整串子串，命中率按「该引擎任一条的标题/摘要/URL 含词项」计，≤1/2 判离题；另有对题引擎时离题引擎不进融合、列入 `failed`（写明 n/m 命中），全部离题时结果照给、note 置顶说明，不进冷却闸门。Bing 请求形状对齐：`Accept-Language` 随查询脚本（CJK→zh-CN）、`adlt=moderate`、去掉 `count`；`bing.com/ck/a?u=a1<base64url>` 追踪链接解包为真实目标（www/cn 两主机）。不做会话 cookie 伪造。测试：离题让位/全部离题保结果/解包三例。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ---
 
@@ -1558,7 +1565,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **根因核实（2026-12-05，代码实证）**：reqwest 自动跟随与检查时序错位，检查发生在请求之后。
 - **修复（2026-12-06）**：直接落地 P1——`web_fetch` 的客户端改 `redirect::Policy::none()`，自写逐跳循环（上限 5 跳，`Url::join` 支持相对 Location），每一跳在发送前过站点策略、`ensure_public`、robots 三道检查并按新主机限速；cookie 头按跳构建，Set-Cookie 逐跳收集。reqwest 回调跑在运行时线程做不了阻塞 robots 请求，故不走回调。「内网跳转先发出再被拒」的窗口就此关闭。逐跳行为由真机冒烟覆盖（离线无法起多跳服务）。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；重定向逐跳真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；重定向逐跳真机冒烟待陪测）
 
 ---
 
@@ -1570,7 +1577,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **根因核实（2026-12-05，代码实证）**：`web.rs:650` 对响应字节一律 `String::from_utf8_lossy`，不读 Content-Type 的 charset，也不读 `<meta charset>`。`chardetng` 与 `encoding_rs` 是 runtime 的直接依赖，tools 没有用到。
 - **修复（2026-12-06）**：`decode_body`（web.rs）按权威序解码：Content-Type 的 charset 参数 → BOM → 前 1024 字节的 `<meta charset>` → 严格 UTF-8 → `chardetng` 嗅探 + `encoding_rs` 解码（与 runtime `read_text` 同惯例）；tools 把 chardetng/encoding_rs 声明为直接依赖（已在依赖图，零新增下载）。`raw=true` 同链。测试五个样本：header charset（GBK）、meta charset、BOM 压过一切、纯 UTF-8 逐字节、无声明 GBK 嗅探还原。
 - **登记日期**：2026-12-05
-- **状态**：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填；联网面真机冒烟待陪测）
+- **状态**：✅ 已修复（2026-12-06，已提交 ace0fd6；联网面真机冒烟待陪测）
 
 ## KI-014 · 回合结束后的会话保存自锁，界面永久挂起且不落盘（2026-12-01 起）
 
@@ -1578,7 +1585,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **环境·复现**（2026-12-05）：发布版 `hf.exe`（当日 09:50 构建），`hf prompt "Reply with the single word OK."`：模型 1.3 秒答完，usage 行与 brief 摘要行都已打印，随后进程不再退出，75 秒后被 timeout 终止（exit 124）；`~/.heartflow/sessions` 下只多出 journal，没有 `.json`。真实会话四例同型：`1796120202470-10116`、`1796137631050-10816`（12-01）与 `1796435803014-6688`、`1796440249166-10840`（12-05）都只有 `.jsonl` 没有 `.json`，`sessions` 表查不到，journal 段至今仍是完整正文而未被重置成头部。
 - **影响**：自 9f5b97b 起 REPL 与 TUI 每个回合结束后都挂起；一个回合的工作无法保存，无法 `/sessions` 找回，无法 `--resume`。`hf prompt --quiet/--json`、`/save`、ACP 的保存路径共用同一函数，同样受影响。此前把「每次到这就卡住」归因于模型长思考（designs-pending §35），属误判。
 - **根因核实（2026-12-05，代码实证）**：`storage.rs:244` 的 `let guard = lock_state(state)` 把会话锁持有到函数结束，`:250` 的 `current_session_id(state)` 内部再次 `lock_state(state)`（`:942-947`）。标准库 Mutex 不可重入，同线程重复加锁即永久阻塞。这两行由 9f5b97b（2026-12-01 13:11）引入，其下的 `current_session_id` 是 9 月的老代码；调用链上其余取锁都是单语句临时守卫，只有这一处跨语句持有。现有测试没有覆盖 `save_session`，否则套件会挂起。
-- **修复（2026-12-06）**：`save_session` 拆出可注入目录的 `save_session_in`，死锁守卫改单语句临时；回归测试 `saving_a_session_completes_without_deadlocking` 独立线程 20 秒 deadline（旧代码超时，新代码 0.01s 过）。同类审计两轮启发式扫描（具名守卫存活期对同 state 的任意调用 + match/if-let 审查对象），全仓仅此一处真问题。另加 debug 构建绊线：`lock_state` 返回的 `StateGuard` 在 debug 下记录本线程持有状态，二次取锁立即 panic 点名原因（release 零簿记），绊线本体有测试。**journal-only 会话恢复**同批落地：`Session::from_segment_alone`（base 0 段即全文）接入 `load_saved_session`（加载即物化快照）与 `list_sessions`（无快照的段进列表）；四个丢失会话（152+155+164+6=477 条消息）已真机找回并验证可再加载。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+- **修复（2026-12-06）**：`save_session` 拆出可注入目录的 `save_session_in`，死锁守卫改单语句临时；回归测试 `saving_a_session_completes_without_deadlocking` 独立线程 20 秒 deadline（旧代码超时，新代码 0.01s 过）。同类审计两轮启发式扫描（具名守卫存活期对同 state 的任意调用 + match/if-let 审查对象），全仓仅此一处真问题。另加 debug 构建绊线：`lock_state` 返回的 `StateGuard` 在 debug 下记录本线程持有状态，二次取锁立即 panic 点名原因（release 零簿记），绊线本体有测试。**journal-only 会话恢复**同批落地：`Session::from_segment_alone`（base 0 段即全文）接入 `load_saved_session`（加载即物化快照）与 `list_sessions`（无快照的段进列表）；四个丢失会话（152+155+164+6=477 条消息）已真机找回并验证可再加载。状态：✅ 已修复（2026-12-06，已提交 b54fa43）。
 
 ---
 
@@ -1588,7 +1595,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **环境·复现**（2026-12-05 回溯三个真实会话）：`10116`、`10816`（12-01，「分析一下项目」）与 `6688`（12-05，「搜索总结一下最新的nvim操作和教程.做一个面向熟悉者精深操作的教程.」）的模型请求数都恰好是 64，工具调用分别为 87、90、99 次，assistant 正文合计 1 条（前两个会话为 0）。`6688` 历时 6 分 28 秒，读完了本地的 0.12 news、LSP、vim.pack 等文档，但一个字的教程都没写出来。
 - **影响**：调研类任务在默认配置下必然失败。模型不知道预算存在，无法安排收尾；用户看不到步数进度，判断不了还剩多少；上限触发后没有强制收尾，已有材料全部作废。
 - **根因核实（2026-12-05，代码实证）**：`conversation.rs:1186` 在第 65 次迭代开始时判断 `iterations > max_iterations`（默认 64，`:992`），发一条 `AgentEvent::Truncated` 后 `break`，按成功返回。REPL 把 `Truncated` 渲染成暗色的 `· turn truncated (…)`（`turn.rs:216-238`），与滚动中的 `· tool N` 行同一视觉权重。全程没有向模型注入任何预算信息。
-- **修复（2026-12-06）**：四件全落地。①模型侧预警：剩余 ≤8 步起每请求的系统提示追加独立一块（独立块保 prompt cache 前缀），末步明确要求不再调工具直接写收尾；②上限命中后多发一次**不带工具**的收尾请求（`wrap_up_after_step_budget`），回复作为普通助手消息落盘，只有 Ctrl+C 传播，失败保住软着陆；token 预算截停不加收尾（那是花费上限）；③界面一等状态：`TurnSummary.stop` 带类型，REPL 用 error 色 `■` 停止行（含 continue 与调大预算指引），TUI 全强度入转录+状态栏，JSONL `done` 事件新增 `stop` 字段，回合摘要 `next` 带 `[stopped by the step budget…]` 标记；④上限可配：`[turn] max_iterations`（坏值跳过、0 拒绝）+ `HEARTFLOW_MAX_ITERATIONS` env，解析在 `build_runtime_with_mcp` 四宿主共用。测试：runtime 4 例 + cli 2 例。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+- **修复（2026-12-06）**：四件全落地。①模型侧预警：剩余 ≤8 步起每请求的系统提示追加独立一块（独立块保 prompt cache 前缀），末步明确要求不再调工具直接写收尾；②上限命中后多发一次**不带工具**的收尾请求（`wrap_up_after_step_budget`），回复作为普通助手消息落盘，只有 Ctrl+C 传播，失败保住软着陆；token 预算截停不加收尾（那是花费上限）；③界面一等状态：`TurnSummary.stop` 带类型，REPL 用 error 色 `■` 停止行（含 continue 与调大预算指引），TUI 全强度入转录+状态栏，JSONL `done` 事件新增 `stop` 字段，回合摘要 `next` 带 `[stopped by the step budget…]` 标记；④上限可配：`[turn] max_iterations`（坏值跳过、0 拒绝）+ `HEARTFLOW_MAX_ITERATIONS` env，解析在 `build_runtime_with_mcp` 四宿主共用。测试：runtime 4 例 + cli 2 例。状态：✅ 已修复（2026-12-06，已提交 2a816b9）。
 
 ---
 
@@ -1598,7 +1605,7 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
 - **环境·复现**（2026-12-05，会话 `6688` 实录）：`https://neovim.io/doc/user/lsp/` 用 4 个不同 query 抓 4 次，返回同一哈希的 25,273 字符；`news-0.12/` 3 次同一哈希的 22,891 字符；`pack/` 3 次、`news/` 3 次、`lua/` 2 次。该会话 34 次 web_fetch 里有 10 次是重复抓取，合计返回 599,601 字符。另：`https://neovim.io/doc/user/news.html` 与 `news-0.12.html` 返回 200 加 0 字符正文；3 个页面的结果被工具输出上限从中间切断，JSON 不完整。
 - **影响**：模型手里唯一的旋钮失效，只能换关键词重试；每次重试消耗 1 步预算（KI-015），并把约 25K 字符重复灌进上下文。这是 nvim 任务前 3 分钟一无所获的直接原因。
 - **根因核实（2026-12-05，代码实证）**：`web.rs:1013` 的 `select_blocks_by_budget` 按空行切块，两类页面都会让 query 失效。`lsp/` 转 markdown 后共 34 块，首尾两块无条件保留（`:1053-1058`），两块之和已超过 20,000 字符预算，中间 32 块一个都选不进，而 query 只能给中间块排序。`news-0.12/`、`news/`、`options/` 整页没有空行，只有 1 块，命中 `blocks.len() <= 2` 直接整页返回（`:1018-1020`），返回体超过 20K。`WebFetchInput` 没有 offset、分节或锚点参数。JSON 封装把换行转义成两个字符，20K 正文膨胀到约 30K，再撞上运行时 32,000 字符的工具输出上限（`conversation.rs:548`）被从中间切断。
-- **修复（2026-12-06）**：选块器重写。粒度加级：空行块 → 超大块按标题行（#–######）切 → 行边界切到 ≤1200 字符 → 无边界行按字符硬切，单一巨块不再吞掉预算（`news-0.12/` 类单块页变成可分页单元）；首块恒保，尾块只在 ≤400 字符时保底，query 失效的两条路径都消除。新增 `offset` 参数与报告 `nextOffset`：页一带偏置，后续页是从首个被省略单元起的连续窗口，省略提示改指 offset；query 全程零命中时正文明确说明；缓存命中在正文前缀宣告 age 与 refresh。预算饥饿用例（首尾 >20K）与分页用例入测。`.html` 空正文并入 KI-010 的 empty 类。状态：✅ 已修复（2026-12-06，本批工作区，未提交，commit 待回填）。
+- **修复（2026-12-06）**：选块器重写。粒度加级：空行块 → 超大块按标题行（#–######）切 → 行边界切到 ≤1200 字符 → 无边界行按字符硬切，单一巨块不再吞掉预算（`news-0.12/` 类单块页变成可分页单元）；首块恒保，尾块只在 ≤400 字符时保底，query 失效的两条路径都消除。新增 `offset` 参数与报告 `nextOffset`：页一带偏置，后续页是从首个被省略单元起的连续窗口，省略提示改指 offset；query 全程零命中时正文明确说明；缓存命中在正文前缀宣告 age 与 refresh。预算饥饿用例（首尾 >20K）与分页用例入测。`.html` 空正文并入 KI-010 的 empty 类。状态：✅ 已修复（2026-12-06，已提交 ace0fd6）。
 
 ---
 
@@ -1614,6 +1621,21 @@ pandacode 的「无递归文件 watcher、无后台轮询、bounded transcript �
   - base_url 警告两个假设：**假设 A（误报）**——30d270a 的 base_url 归一化把贴全路径端点剥到 API 根，若会话快照记录或显示的 base_url 已被剥成 `https://api.deepseek.com`，而警告的比较对象是内置表完整值 `https://api.deepseek.com/v1`，则正确的内置默认值也会触发警告；**假设 B（真覆盖）**——该会话保存时的配置确为无 `/v1` 端点。需核对警告的比较代码与该会话快照的 provider_model 字段才能区分。
 - **登记日期**：2026-12-06
 - **状态**：登记未修复（两个症状各自独立可修，修复时回填各自根因）
+
+---
+
+## KI-018 · dock 回合的渲染丢失：转录完整但屏幕输出缺失、顺序错乱，dock 帧冻结滚入历史
+
+- **现象**（2026-12-08 用户截图 + 会话取证）：①回合回复中 `**结论**` 段之后的整段正文在屏幕上不可见（一片空白），但**会话转录完整**——`sessions/1796707490675-20048.json` msg[67]（1256 字符）含 `fixtures草稿 → 目录性质 → … → **结论** → 结论段` 全文；②屏幕渲染顺序与转录顺序不一致：`**目录性质**` 在转录里位于 `**结论**` 之前，屏幕上却出现在回合 summary（Ran/Next）**之后**；③dock 帧冻结在「Tool 41: `bash` · 8.5s · thinking 13k」中途状态被滚进 scrollback 成为静态文本，回合结束、会话退出后仍留在历史区。
+- **环境·复现**：Windows Terminal（带背景图）、PowerShell、release hf、长回合（41 次工具、1m17s、thinking 13k）。单例截图，复现步骤未收敛。
+- **影响**：模型实际交付的正文对用户不可见——读起来像「结论之后没输出」，实际内容已落盘可 resume 找回。
+- **疑点·待查位置（假设，未核实）**：
+  - **假设 A（主嫌疑）**：dock 帧写路径的同步帧不完整——`print_above` 包 `Begin/EndSynchronizedUpdate`，但 `set_phase`/`set_tool`/`refresh`/`add_thinking` 走的 `DockHandle::redraw()` **不包**；150ms ticker 重绘与插入批交错时，WT 可视觉乱序应用，区域切换后的帧差分基于过期屏幕状态。
+  - **假设 B**：冻结帧说明 ticker 停摆（select 循环在长工具期间被什么占住）或帧差判定「无变化」而屏幕实际已滚动——滚动后帧差基线失效，后续 redraw 把过期内容写进错误位置。
+  - **假设 C**：`CompanionTerminal` 的帧差缓存与 DECSTBM 滚动区域的真实屏幕内容脱锚（v1 晃动的远亲），擦除落在历史区制造空白段。
+- **修复方向（登记不动手）**：所有 dock 帧写统一包同步帧；插入/重绘前校验锚点仍在视口（失锚即全量重锚）；真机复现收敛最小步骤后按 §39 纪律改。会话文件是可复用证据（转录完整是「渲染丢失」类判据）。
+- **登记日期**：2026-12-08
+- **状态**：登记未修复（TUI 改动须真机冒烟；无 TTY 环境无法复现）
 
 ---
 

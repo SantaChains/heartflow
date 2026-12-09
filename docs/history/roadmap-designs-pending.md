@@ -393,6 +393,29 @@ ACP v2 Preview（SDK `unstable_protocol_v2`）：`usage_update`、subagent child
 4. **五 host 装配收敛**：TUI 内联装配（missions 加载 + budget + build_turn_context 三行）收敛到 `arm_turn_context`（泛型化 `ConversationRuntime<C, E>` 以适配 TUI 多态 runtime）；`risk_invariant_tests` 模块补上缺失的 `#[cfg(test)]`（普通构建把测试代码编译为死代码）。
 5. **cassette 基线 flake 根因修复**（`a166096`）：`a_recorded_session_replays_through_the_real_loop` 整个 Session `assert_eq!` 把 `runtime_ms`（`conversation.rs` 每回合 `saturating_add` 的真实墙钟耗时）也拉进来比，录制/回放两次 drive 的调度抖动跨 1ms 边界即炸（实测 5 vs 1）。修法：断言前双方归零 + 注释说明保真承诺不涵盖计时。教训：整结构断言必须先过字段确定性清单（墙钟/随机/路径顺序），flake 首次出现就该 diff 出唯一差异字段定性。**测试基建立项（下批）**：ACP cancel 端到端离线测试——现有 acp 测试模块的内存线路 harness（`spawn_agent`）无法驱动真实回合，因 `run_acp_over` 经 `ProviderSelection`（provider crate 枚举）硬构建真实 client，无注入面；需给 `run_acp_over` 加 provider 注入（泛型或 trait object），才能离线断言「session/prompt 在飞 → session/cancel → 回合终止 + StopReason::cancelled + 会话可续」。图像注入、风险分级器（12 测试）、recent_work 注入（本批补齐单测）均已离线覆盖。
 
+**ACP 生态复核与增强候选（2026-12-08 对照，未落地）**
+
+协议已演进三步，hf 钉的 SDK 5.6.1 **已内置对应类型（v2 模块），升级不换依赖**：
+
+1. **Session Config Options 取代 Session Modes**——v1 的 `session/set_mode`（hf 在用，三档映射）已标废弃，过渡期两者可并存；Config Options 是协议首选配置机制（客户端 SHOULD 用它而非旧专用方法）。
+2. **model_config 类目 2026-06-24 稳定**——模型选择的标准化机制（取代 `session/set_model`）：agent 在 `session/new` 响应里声明带 `model_config` 类目的 configOptions，客户端 UI 渲染选择器。
+3. **ACP v2 草案**：config options 直接进 schema（`SessionConfigValueId` variants）、`config_option_update` 通知、HTTP transport（远程 agent 服务）。
+
+**hf 现状盘点（acp/mod.rs 实证）**：已实现 initialize（声明 loadSession + image + embedded_context）、session/new、**session/load（转录回放，比早期「v2 未做」的记录新）**、session/prompt、session/cancel（在飞可达）、session/set_mode（三档）、session/request_permission；session/update 发七种变体（User/AgentMessageChunk、AgentThoughtChunk、ToolCall/Update、Plan、Notice）。SDK 里现成而 hf 未接的面：
+
+| # | 缺口 | 价值 | 成本 |
+|---|---|---|---|
+| G-ACP1 | **Config Options 未实现**——`model_config` 喂 catalog（模型列表进 Zed/JetBrains UI 下拉，客户端原生切模型）；同机制可暴露 effort/web/summary | 高：IDE 内切模型是标准 UX，Codex/Claude Code 均有 | SDK v2 类型现成（`SetSessionConfigOption`）；catalog 即数据源 |
+| G-ACP2 | Session Modes 废弃轨道 | 合规性 | 随 G-ACP1（config option 替代或并存过渡） |
+| G-ACP3 | `available_commands_update` 未发——54 个 slash 命令在 IDE 面板不可见不可用（/compact /save /mode 只在终端活） | 高：ACP 面功能残缺感的主要来源 | v1 变体现成，零依赖 |
+| G-ACP4 | `current_mode_update` 未发——模式变更不反向通知客户端 | 中 | v1 变体现成 |
+| G-ACP5 | `mcpServers`（session/new 入参）接受即弃——客户端声明的 MCP server 不接线 | 中：Zed 的 MCP 生态直通 hf 工具面（§27 deferred 机制已备） | 与既有 McpToolset 合并去重 |
+| G-ACP6 | fs/terminal 客户端能力未声明 | 维持现状刻意（hf 自有工具面完整） | — |
+| G-ACP7 | HTTP transport（v2 草案）——远程 agent 服务 | 中（远程场景/§30 多会话前置） | 等 v2 稳定 |
+| G-ACP8 | 串行一回合（进程 cwd 全局态承重墙） | 架构约束 | §30 多会话裁决 |
+
+**分级**：P0 = G-ACP1（model_config，用户可见价值最大）+ G-ACP3（零依赖补功能残缺）；P1 = G-ACP4 + G-ACP5；P2 = G-ACP7 随 v2 稳定、G-ACP2 迁移随 SDK 大版本。验收沿用 acp 测试模块内存线路 harness（`spawn_agent` 双工），T1-T6 真机陪测清单不变。
+
 ### 21. 发布版本与资产命名的跨平台统一（2026-11-27 批次，迁移方案，未落地）
 
 **用户命题**：当前版本/资产格式是否要提前调整，使 Windows、其他系统与其他包管理器都能统一识别；若需改动则先写入路线图，后续迁移。
@@ -1458,13 +1481,13 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 
 **已核实锚点**：`prompt.rs:638` `load_memory` 只读用户层与项目层 MEMORY.md 两层（公平夹紧后注入）；Session.turn_summaries 快照账本恢复时注入 ≤5 条且永不写 MEMORY.md（§26 P2 纪律）；`memory_history` 审计表只记 agent 经 memory_* 工具的已批准写入（§33 P1）；todo 账本随快照走、每回合投影（§26 P1）。
 
-**推断（标注：四本账的具体所指按上述代码锚点对位，与复盘者原意可能有出入，升级前先对齐）**：四本账——①用户层 MEMORY.md ②项目层 MEMORY.md ③turn_summaries 摘要账本 ④memory_history 审计账——互不晋升：摘要账本按纪律永不进 MEMORY.md；审计账只防错不提炼；没有「同一坑在跨会话反复出现 → 建议晋升为持久记忆」的机制（/remember 永远是人工触发）。这与 §33（记忆生命周期四操作）与 §26（摘要闭环）的边界裁决相容：晋升动作可以沿 §33 的「模型提议 + 用户批准」不变量走，提议源是 turn_summaries 与 read ledger 里重复出现的条目。**升级前置**：先与复盘者对齐四本账定义与晋升判据（重复度阈值？谁提议？），再并入 §33 的批次排期。
+**推断（标注：四本账的具体所指按上述代码锚点对位，与复盘者原意可能有出入）**：四本账——①用户层 MEMORY.md ②项目层 MEMORY.md ③turn_summaries 摘要账本 ④memory_history 审计账——互不晋升：摘要账本按纪律永不进 MEMORY.md；审计账只防错不提炼；没有「同一坑在跨会话反复出现 → 建议晋升为持久记忆」的**通用**机制。**2026-12-08 表述更正**：「无晋升路径」不成立——plan 复盘收尾的 `record_pitfalls`（slash.rs:1999）已经是一条自动晋升特例：任务失败且被跳过（SKIPPED 标记）即静默写入用户层 MEMORY.md，`remember_note`（slash.rs:1959）行级去重。准确的说法是**没有通用管线**：这条特例埋在 plan 收尾里、静默写不过审批（与 §33「模型提议+用户批准」纪律有张力）、且不覆盖其余信号。**升级前置撤销**：三处争议语义（账本定义/晋升判据/落层规则）已改判为配置与单点纯函数，默认关闭，不再等对齐——设计见下方 P2 后半设计改判段。
 
 ### 40.5 分相
 
 - **P0（小批可落）**：D40.1 停用词/下限 + D40.2 词边界 + D40.4 归一化——全部在 `context_budget.rs`，纯函数，离线测试可覆盖，注意 T1 索引行与 `hf capabilities` 契约不受影响。
 - **P1**：D40.3 标题命中改索引行注入（动 build_turn_context 的 T3 投影，须回归 §27 的 6KB/回合预算语义）。
-- **P2**：§19 P3 占位指针文案（问题二的第一步）；问题三的记忆晋升提案（对齐定义后并入 §33 批次）。
+- **P2**：§19 P3 占位指针文案（问题二的第一步，已落地）；问题三的记忆晋升管线——设计改判为默认关闭的可配置骨架（见 40.4 末与 P2 后半设计改判段），骨架排期待裁。
 
 **P0 落地（2026-12-08）**
 
@@ -1482,8 +1505,193 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 
 **P2 落地（2026-12-08，前半）**
 
-§19 P3 占位指针交付完毕：压缩续接消息在有实际丢弃时末尾追加 session_read archive 指针；tool_result 与图像两个回放占位把 recall 路径（session_read）排在重跑/重附之前；测试断言三处跟进，压缩「后变小」不变量的退化夹具同步放大（见 §19 末 P3 落地记录）。后半——问题三的记忆晋升提案——前置是与复盘者对齐四本账定义（见 40.4 的升级前置），对齐后并入 §33 排期。
+§19 P3 占位指针交付完毕：压缩续接消息在有实际丢弃时末尾追加 session_read archive 指针；tool_result 与图像两个回放占位把 recall 路径（session_read）排在重跑/重附之前；测试断言三处跟进，压缩「后变小」不变量的退化夹具同步放大（见 §19 末 P3 落地记录）。后半的设计改判见下段。
+
+**P2 后半设计改判（2026-12-08）：记忆晋升管线——争议语义全部配置化，「对齐前置」撤销**
+
+复盘者问「可以灵活调整吗」，答案是可以：把三处争议语义从设计承诺降为配置项与单点纯函数，特性默认关闭，骨架即可排期。这是灵活性的根——**默认关闭意味着任何争议都不生效，错了的代价是零**。
+
+- **命名改判**：不叫「四本账晋升」（账本对位是 40.4 标注的推断），叫**记忆晋升管线**：信号源 → 聚合去重 → 候选 → 提议面 → 批准写入 → 落层。管线只认信号源接口，账本是信号源实现之一——复盘者心里的账本若与对位不同，增删信号源即可，管线零改动。
+- **信号源首批三个，全是纯函数、全部来自既有账本**：`summary_repeats`（turn_summaries 跨回合重复条目，聚合复用 store/search.rs `memory_candidates` 的 FTS5 trigram 相似度——§33 P1 现成）、`read_ledger_hot`（ReadLedger `times` 超阈值的文件——「该项目动手前先读 X」是可晋升知识的典型形状）、`plan_pitfalls`（收编既有 `record_pitfalls` 特例）。新信号源不改管线。
+- **配置面**：`[memory.promotion]` 表（两层覆盖 + 热重载走既有管线）：`enabled` 默认 **false**（发版零行为变化）、`min_repeats` 默认 3、`window_turns` 默认 20、`per_turn_proposals` 默认 1（沿 §27 P3 封顶纪律）、`mode` 默认 `notice`。
+- **提议面两档（mode 可配，第二个灵活点）**：`notice` = 回合末可选提醒组新增一个源（§27 P3 的封顶/冷却机制直接复用），文案给候选加「/remember 或让我 memory_append 落住它」，操作者完全掌控；`agent` = 候选作为 reminder 注入，agent 自行发起 memory_append。两档都不自动写盘，写路径永远过既有审批（§33 Prompt 门 / 操作者 /remember）。
+- **落层判据单点**：`decide_layer(candidate) -> User|Project` 纯函数，默认规则（仓库路径/构建命令/项目约定 → project；操作者偏好/环境/跨项目习惯 → user）可争议没关系——一个函数，错了改一个函数，且写入过批准，人随时纠正。
+- **审计闭环**：晋升写入走 memory_append → memory_history 审计表（§33 P1 现成），提议→批准→落盘全程可回放，未来调阈值拿审计数据回放评估——调参本身可验证。
+- **不变量红线**：§26 摘要账本仍永不直接写 MEMORY（管线只读）；§33 模型提议+用户批准不破；§27 封顶与沉默默认不破。唯一既有例外是 `record_pitfalls` 的静默写——收编进管线时顺带过审批面（或至少进配置开关），特例转正。
+- **成本**：骨架 ≈ 配置表 + 三个纯函数源 + 一个提醒接入点 + 落层函数，约 300–400 行 + 测试，一个小批次；默认关，无需陪测即可安全发版。排期待裁。
 
 ### 40.6 来源
 
 复盘者提交的复盘文档（2026-12-06，本节 40.1/40.2 正文为其结论的逐字保留，行号按 2026-12-07 HEAD 复核并修正）；`crates/runtime/src/context_budget.rs`、`crates/runtime/src/prompt.rs`、`crates/runtime/src/conversation.rs`、根 `AGENTS.md` 当前行号；§18 S1 / §19 / §26 / §27 / §33 既有裁决（见本文件对应节）。
+
+## 41. 工程日志内置化（workbuddy 范式）与 2026-12 agent 能力全景：hf 特色功能目录（2026-12-08 调研批次，只记录不执行）
+
+**缘起**：用户点名借鉴 workbuddy——把遇到的坑、用户需求偏好、工程日志内化成日期格式 md，落在工作目录 `.heartflow/` 下；并要求全面调研现阶段各家 agent 的特色能力，盘点 hf 还有哪些功能可开发，面向未来提供接口或自研特色以突出能力与独特性。同日确认「灵活调整＝参数可调」：本节全部设计一律表驱动参数化，默认关闭。
+
+### 41.1 工程日志（journal）：范式实证与 hf 设计
+
+**一手范式（本机 `.workbuddy/memory/` 实读，2026-09 起累积 14 个月）**：`YYYY-MM-DD.md` 日结文件（16–64KB/日）+ 一份策展 `MEMORY.md`。日志的分节形状：分主题小节（`## 标题`）承载调研/落地/复盘；**踩坑条目带修法与「下轮别再漏判这点」**；**认知修正**（推翻旧判断注明日期与依据）；门禁数字实录；诚实边界（未 commit/未做/为何不做）；用户指令原文引用。策展层是长期约定（推送铁律、构建坑、已否决勿翻案、工程决策）。这套文件就是此前多个 hf 批次的一手证据来源（§39 的 dock 返工记录、ratatui-textarea 迁移的 DataCursor 坑都在里面）——范式已被实战验证。
+
+**第三方验证（2026-12-08 检索）**：社区以 skill 形式做同一件事——Claude Code 的 Work Log skill（时间戳任务与文件变更日志）、`agent-dev-journal`（per-project Journal.md + 决策日志 + 转录）、doug.sh《Give Your Coding Agent a Journal》（markdown 日志是 harness 最简有效的记忆形态）、Reddit 实践（每会话写 DECISIONS.md 换多日任务连续性）、Tisty（号称捡起工作比重读全文件省 99% token）。**结论：需求已被社区验证，但无一家主流 agent 内置**——都以插件/skill 外挂，不能接触回合摘要、预算事件、权限拒绝这些内部信号源。内置化是 hf 的真实差异点。
+
+**hf 设计（全部参数化，`[journal]` 表，两层覆盖 + 热重载走既有管线）**：
+
+- 落盘：`<workdir>/.heartflow/journal/YYYY-MM-DD.md`，追加式，只增不改（同 §19 归档纪律）。`journal.enabled` 默认 **false**；`journal.dir` 可调；`journal.max_bytes_per_day` 默认 65536。
+- 信号源（`journal.sections` 逐段开关）：①回合摘要——turn boundary 把 TurnSummary brief 压成一条 bullet（目标/改动/命令/未完成/下一步，§26 P2 现成）；②坑——budget stop（KI-015 的 TurnStop）、权限 Catastrophic 拒绝、工具错误簇熔断、wrap-up 触发、压缩事件（含 dropped 规模）；③用户偏好——steer 修正、队列改派、权限拒绝后的用户选择、/remember 原文、/mode //effort 切换（行为信号，非猜测）；④会话事件——start/exit（cwd、provider/model、session id，跨会话当日连续性的锚点）。所有写入 best-effort（同 remember_note 纪律：日志失败绝不影响回合）。
+- 消费面三向：①**人**：git 可提交（`.heartflow/` 在 gitignore，journal 可选择性 un-ignore——用户裁决）、人类可读的日结工程志；②**agent 自己**：新会话读当日日志（read_file 即可）获得跨会话当日连续性——session recall（§18）跨会话、journal 跨会话且按日结构化；③**晋升管线**（§40 P2 后半）：journal 是晋升信号源与人类审计面——`summary_repeats` 直接扫 journal 文件，重复出现的坑经批准晋升 MEMORY.md。write–maintain–retrieve 生命周期（2026 memory 产品共识）就此闭环：write=journal+memory_append、maintain=审计+去重+晋升、retrieve=MEMORY 注入+session_read+journal 检索。
+- **注入纪律（红线）**：日志默认**不注入**回合上下文（`journal.inject_today_head` 默认 false——日志是给人/git/检索的，不是给模型灌的；开了也只注当日尾部 N 条，走 T3 预算）。与 §26「摘要账本不写 MEMORY」同构：journal 不冒充记忆，晋升才进 MEMORY。
+- **独特性论证**：对 §18 session recall 的差异——recall 面向 agent 取回原文转录，journal 面向人 + agent 的**日结蒸馏面**；对 Cursor memories/Windsurf/Devin knowledge 的差异——那些是黑盒抽取，hf 是明文日期文件（可 git、可 diff、可手编、可被 FTS5 检索——`hf search`/session_search 扩一个面即可搜日志）；对 mem0/letta 的差异——零依赖无向量库，纯 markdown，本地优先。
+
+### 41.2 2026-12 agent 能力全景 × hf 现状（对标扫描）
+
+外部事实（2026-12-08 检索 + §37 既有扫描）：Claude Code 12-07 加 Remote Control、`/sandbox` 内置沙箱、hooks 扩到约 30 个生命周期事件（被企业用作 agent governance）、Agent SDK 嵌套子代理 + SessionStore + fail-closed hooks；Codex 12 月预览加 memory 与 future work scheduling（叠加既有 cloud tasks 与 best-of-N）；A2A 1.0 稳定规范（2026-03，150 组织，入 Agentic AI 基金会）与 MCP（10k+ servers）并称企业 agent 栈；Windsurf 并入 Cognition 成 Devin Desktop（整合潮）。memory 产品共识：mem0（事实抽取）/letta（自编辑运行时）/Zep/cognee，竞争在 write–maintain–retrieve 生命周期。
+
+| 能力域 | 各家 | hf 现状 | 判决 |
+|---|---|---|---|
+| 上下文分级注入 | 无一家做节级按需注入（全量或黑盒压缩） | §27 已落地，实测 -84% | **hf 领先**，叙事点 |
+| 会话回溯（含压缩归档） | Claude Code SessionStore/Cursor transcripts 内部面 | §18 S1 工具化 + §19 归档 | **hf 领先**（agent 可自检索） |
+| 步数预算与收尾 | 各家有上限无预警+无工具收尾 | KI-015 四件 | **hf 领先**（细节见 §40 前批次） |
+| 工程日志 | 社区 skill 外挂 | 本节设计（41.1） | **内置化机会** |
+| hooks 生命周期 | Claude Code ~30 事件，企业 governance 用 | 无 | **缺口，A级候选**（见 41.3） |
+| 记忆晋升 | Cursor memories/Devin knowledge 黑盒抽取 | §40 管线已设计默认关 | 已设计，骨架待裁 |
+| 子代理编排 | Claude Code subagents/嵌套、Codex 并行 | §30 已定案未落 | 补强项（B 级） |
+| best-of-N | Codex gpt-5-codex 显式特性 | plan 任务环有重试/换策略/升级，无并行择优 | **A级候选**（任务环天然衔接） |
+| 沙箱 | Claude Code /sandbox、Codex 容器 | §37 已调研（MXC/AppContainer 判据） | B 级（判据现成） |
+| A2A 出站 | A2A 1.0，150 组织 | hf acp 是入站（被客户端驱动） | B 级未来接口 |
+| cloud tasks | Codex Cloud | 本地优先定位 | **不做**（违背定位） |
+| 插件市场 | Claude Code plugins | 生态规模不足 | 观察 |
+
+### 41.3 hf 功能目录（按独特性×契合度×成本分级）
+
+**A 级（独特性强、契合现有架构、小批可落，全部参数化默认关）**：
+
+1. **工程日志内置化**（41.1 设计）——「agent 的工程日志」无一家内置；hf 的集成深度（回合摘要/预算事件/权限拒绝为源、FTS5 检索、晋升管线联动）是外挂 skill 做不到的。首发差异化叙事：「hf 会写工程日志」。
+2. **hooks 生命周期面**：事件少而精（turn_start/turn_end/tool_pre/tool_post/permission_denied/budget_stop/compact/session_start/session_end，八个够用一年），JSON 上下文喂外部命令；与 journal **共用同一事件源**（一次埋点两个消费者——journal 是 hooks 的内置订阅者）。企业 governance 是 Claude Code 验证过的真实需求，Windows 本地 agent 里无人做。
+3. **best-of-N 任务档**：plan.rs 任务环升级——同一任务 N 个新鲜上下文并行尝试（§30 spawn 面的基础设施可复用）+ 既有确定性 verify 择优；预算参数 `[plan] best_of_n` 默认 1（=现状）。Codex 验证了需求，hf 的 verify 已是择优判据，差并行与裁决。
+4. **记忆晋升管线骨架**（§40 P2 后半已设计）：`[memory.promotion]` 全参数表，默认关。
+
+**B 级（能力补强，中批）**：5. 子代理编排（§30 定案：btw 侧聊/spawn/best-of-N 的并行底座）；6. A2A 出站 adapter（hf acp 已是 ACP 入站；A2A 出站让 150 组织生态的编排器可调度 hf——未来接口，等生态信号再动）；7. checkpoint 时间线 UI（基建已有，缺浏览/对比面）；8. 沙箱（§37 判据：MXC → AppContainer → Kilo 实操）。
+
+**C 级（不做/观察）**：cloud tasks（违背本地优先）、voice、插件市场（生态不足）、模型内嵌训练（轻量定位）。已领先点（对外叙事清单）：分级注入 -84%、agent 自检索会话回溯、步数预算收尾链、站点策略表、回合 dock、turn_usage 口径。
+
+### 41.3+ 增补（2026-12-08 第二轮用户反馈，两项入目录）
+
+- **UI 中文化（B 级，建议做、分层做）**：现状全部界面文案为英文（usage 行标签、dock 状态/提示行、notice、slash 输出）。**分层原则是设计核心**：模型面文本（系统提示词、工具描述、给模型看的错误文案）**保持英文不译**——模型对英文指令的遵循度更高，且译文会破坏 prompt cache 前缀稳定性；**UI chrome 可译**——高频面先行（usage 行段标签、dock 提示行/状态段、关键 notice），消息目录（一个 i18n 模块 + en/zh 两个内嵌表，零新依赖）+ `[ui] lang` 参数（默认 en，热重载切换）。成本估计：目录 ~100 条内 + 加载器 + 高频面替换，一个中批；插值用字段槽位避免逐条手拼。不做：会话内容/工具输出不译（那是模型产物）。
+- **md 渲染段落间距参数**（同族观感项）：现状 ParagraphEnd 输出双换行（段间一空行，惯例正确但用户观感偏宽）。提 `[settings] md_spacing = normal（默认，现状）| compact`（段间单换行），ANSI 与 ratatui 两投影同改，真机验收观感后定默认值。
+- **遥测 glyph 档（本批已落地）**：`[status] icons = true` 时 usage 行段标签换 glyph（↓/↑ 代 in/out、↻ 代 cache、Σ 代 session、进度条去 ctx 字样），同数字更省宽。默认关（字面标签）。背景图观感排查结论（2026-12-08）：hf 发 truecolor 不感知终端背景；截图中的可读性问题来自 WT 背景图亮区压低中亮度角色（金箔/雾灰）的对比度——属终端配置，建议调低 backgroundImageOpacity 或换暗图；「高对比主题预设（背景图友好）」记为 C 级候选。两项均参数化默认现状，零行为变化。
+
+### 41.4 参数化纪律（本节总纲）
+
+回应「灵活调整＝参数可调」：本节全部功能一律 `config.toml` 表驱动（`[journal]`/`[memory.promotion]`/`[hooks]`/`[plan] best_of_n`），两层覆盖 + 回合边界热重载走既有管线，**默认关闭 = 发版零行为变化 = 零陪测门槛**；争议语义永远是配置项或单点纯函数，不是设计承诺。§40 P2 后半（[memory.promotion]）与本节同纪律。
+
+### 41.5 来源（2026-12-08 核实）
+
+本机 `.workbuddy/memory/` 14 个月实读（范式一手）；检索：Claude Code changelog（Remote Control/Haiku 5.5，code.claude.com/docs/en/changelog）、sandbox（infralovers.com 2026-12-01）、hooks 与 30 事件（code.claude.com/docs/en/hooks、claudefa.st、Endor Labs governance）、Agent SDK（developersdigest.tech）、Codex memory + future work scheduling（community.openai.com）、cloud tasks/best-of-N（openai.com、learn.chatgpt.com）、Apps SDK/AgentKit（constellationr.com）、A2A 1.0 与 MCP 10k（credal.ai 转引）、journal 社区实践（mcpmarket.com/tools/skills/work-log、github.com/lmcjt37/agent-dev-journal、doug.sh/posts/give-your-coding-agent-a-journal、reddit r/ClaudeCode DECISIONS.md 实践、apps.microsoft.com Tisty）、memory 产品横评（cognee.ai、vectorize.io mem0-vs-letta、agently.dev）、格局（braintrust.dev、sitepoint.com、goremy.ai；Windsurf→Devin Desktop）。§37 既有扫描（sandbox/SDD/crawl/记忆对照）不重复。检索为搜索摘要级，未逐篇深读原文，行号级核实待立项批次。
+
+## 42. 工作路径专注与隔离：约束发现的边界审计（2026-12-08 用户反馈实测，只记录不执行）
+
+**用户反馈**：在启动文件夹里工作，agent 却开始读上层目录的内容，与下达的任务无关，污染上下文——「对工作路径的要求应该专注一点，是不是隔离没设计好」。本节实测定位四个泄漏面，设计全部参数化（`[workspace]` 表，默认行为零变化）。
+
+### 42.1 现状审计（代码实证 + 探针实测，2026-12-08）
+
+设计意图比直觉的好：AGENTS.md 祖先链发现**已有 git 根边界**——`ancestor_chain`（prompt.rs:398）自 cwd 向上遇到最近的 `.git` 即停并反转链，**无 .git 时截断为 cwd 单层**（不爬到文件系统根）。探针实测坐实两条正例：①`outer/repo/sub`（仓库根有 `.git`）只注入仓库根 AGENTS.md，仓库外的上层标记不进；②无仓库的 `plain/child` 只注入 child 本层，上层标记不进。
+
+**实测坐实的三个泄漏面**：
+
+- **G1 git 快照全域**：站在 `repo/sub/deep` 启动，system-prompt 里出现仓库根的无关脏文件名（探针：`unrelated-junk.txt` 在 `sub/deep` 视角的提示词中命中）。`git status` 是仓库全域口径，大仓/monorepo 里所有无关角落的脏文件都进上下文——与「读上层无关内容」的体感直接对应。
+- **G2 意外巨型仓**：边界只在 `.git`，链长无上限。用户在家目录/Downloads 误 `git init` 是常见事故，此后该树下任何 cwd 的祖先链都是「家目录→cwd」全链，链上每层 AGENTS.md 全文注入（≤8KB 走全文）。monorepo 里这是特性，误初始化时是污染。
+- **G3 读无边界 + 可观测性弱**：read/glob/grep 无工作区概念，`../` 自由读（只读工具恒 Allow）；配合 G1/G2 注入的上层内容，模型会顺藤摸瓜走进去。且 ≤8KB 的上层 AGENTS.md 走全文注入，注入了哪个文件、来自哪层，常规流程不可见（>8KB 的索引面有路径，小文件没有）。
+
+**边界确认（不改）**：`.agent/rules`、skills、MEMORY 两层是 cwd + 用户主目录，用户全局注入是刻意设计，不属于「上层泄漏」。
+
+### 42.2 设计定案（`[workspace]` 表，两层覆盖 + 热重载，默认零行为变化）
+
+- `git_status_scope = repo`（默认，现状）| `cwd_subtree`：后者把快照改成 `git status -- <cwd 相对路径>`——站在深层只见本子树脏文件，monorepo 专注的根治。**P0 首选**：一个 flag、纯函数可测、收益直接对应本次反馈。
+- `instruction_scope = git_root`（默认，现状）| `cwd` | `depth:N`：`cwd` 是最强专注档（只读本目录约束）；`depth:N` 封链长防意外巨型仓（N 默认不设）。
+- `read_scope = unrestricted`（默认）| `workspace`：后者 read/glob/grep 限工作根，越界在受限权限模式转 Prompt。读默认放行是 Unix 惯例；专注是 opt-in，不是默认惩罚。
+- **可观测性（与参数无关，直接做）**：启动行与 `/status` 列出「本会话注入的约束文件与来源层」（含 ≤8KB 全文注入的来源路径）；§27 的 ContextManifest 已有数据，缺的只是呈现。
+- 一致性：工作根（workspace root）成为单一概念——config 项目层、`.heartflow/` journal（§41）、漂移清单（§26）、`read_scope` 的界，全部同义同一个发现函数，不再各说各话。
+
+### 42.3 分相
+
+P0 = `git_status_scope` + 可观测性（小批：一个 flag、一个呈现面，纯函数可测）。P1 = `instruction_scope` 两档。P2 = `read_scope`（动权限策略，须 invariant 测试钉「AGENTS.md 内容不进权限判定」不变量仍成立）。验收探针沿用本节三例（git 边界正例 ×2、全域脏文件反例 ×1）。
+
+### 42.4 来源
+
+用户反馈（2026-12-08）；`crates/runtime/src/prompt.rs:398` ancestor_chain 与 `:417` discover_instruction_files 实读；探针三条（临时目录真机 `hf system-prompt --cwd`，跑后已删）。
+
+## 43. ACP 更新计划、常用能力覆盖与 agent 特色化调研（2026-12-08 批次，计划定案；承接 §20 附录缺口矩阵）
+
+### 43.1 更新计划（四个批次，全部沿用 acp 内存线路 harness 验收 + Zed 真机抽验）
+
+**批次 A（P0 小批）：available_commands_update（G-ACP3）——已落地（2026-12-09）**
+
+- **SDK 升 5.7.0**（2026-12-07 发布）：5.6.1 无 `AvailableCommandsUpdate` 类型（schema 在独立 crate agent-client-protocol-schema，1.23.1 才入 `SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate)` 与 `AvailableCommand{name,description,input:Unstructured{hint}}`），升级即得，无新依赖。
+- **白名单**（slash.rs `ACP_COMMANDS`，11 条）：/help /save /sessions /remember /search /checkpoints /compact /clear /summary /effort /web——无状态或磁盘态命令；**裁决差异两处**：/mode 不入列（客户端有原生 mode 选择器，`session/set_mode` 是它的通道），/jobs 不入列（ACP 宿主未装配 JobRegistry）；REPL 深状态命令（/plan /open /queue /restart 等）与 `!CMD` 不入列。
+- **宣布**：session/new 响应后即发 `available_commands_update`（响应先行，公告随后——与 session/load 的「respond 后发回放」同形态）；参数提示 `Unstructured{hint: 命令名}`，描述取 editor::COMMANDS 单源。
+- **分流**：`/` 前缀 prompt 在宿主分流到 `dispatch_acp_command`（slash.rs）——handler 的 println 输出经 slash.rs 的 thread_local **Capture** 转发为 reply chunk（复用 TUI 的 sink 基建，ACP 面零新机制）；白名单外命令如实回「needs the blocking REPL」。**命令永不转模型**；dispatch 不进 in_flight 槽（无可取消回合），会话当场归还。
+- **AcpSession 增 `selection` 字段**：/clear 重建 runtime 与 /effort 的 env 模式判读需要它（此前 ACP 会话不保存 selection）。
+- 验收：harness 新测试 `slash_prompt_dispatches_in_the_host_and_commands_are_announced`——session/new 后断言公告含 /remember /compact /save 且不含 /plan /open、参数提示存在；`/remember`（空参）断言 usage 行经 reply chunk 流出、回合 end_turn 且**不触模型**（无 provider 下完成回合即证明）；`/nope` 断言 honest note。cli 436 全绿；fmt/clippy(-D warnings)/panic 预算（debt=0）全过。Zed 面板命令菜单可见可执行待真机抽验。
+
+**批次 B（P0 中批）：Session Config Options / model_config（G-ACP1+G-ACP2）**
+- 前置裁决：SDK 5.6.1 的 Config Option 类型在 **v2 模块**（`SetSessionConfigOption`/`config_option_update`），hf 现 V1 API——先做 **v1/v2 并存评估**（SDK 已双轨），或按协议「过渡期两者可并存」以 v1 手拼 JSON 起步、SDK 大版本跟进。
+- `session/new` 响应声明三组 configOptions：`model_config`（catalog 当前 provider 模型列表动态生成，catalog 即数据源）、`effort`（none~max）、`web`（on/off/local）。
+- `SetSessionConfigOption` 处理：模型切换复用 `/model` 切换的 selection 变更路径（ACP 面裁决为**会话级临时**——不写 provider.toml/config.toml，避免被驱动会话污染持久配置；持久化仍走终端 `/model`）；effort/web 映射既有 SessionState 原子量，下回合生效。
+- `session/set_mode` 保留并存（过渡期协议允许），标 deprecated 注释。
+- 验收：harness 断言 configOptions 声明与 set 往返；Zed UI 出现选择器且切换后 usage 行模型段变化（真机抽验）。
+
+**批次 C（P1）：模式反向通知 + mcpServers + ask_user 三件（G-ACP4/5/9）**
+- `current_mode_update`：hf 侧模式变化（含 set_mode 与内部变更）反向通知客户端。
+- `mcpServers`（session/new 入参）：客户端声明的 MCP server 接进 McpToolset（与项目 config 合并去重，read_only 标记沿用；§27 deferred 机制天然承接超量）。
+- **ask_user 经 ACP 面复活**（新发现缺口）：现状 ACP 宿主未装配 questioner，`ask_user` 直接报 "requires an interactive session"——用 ACP elicitation 机制把问题推给客户端 UI（SDK 已含 elicitation 通知类型），或退化为 request_permission 形态选项问询。
+- 验收：harness 各一例 + Zed 真机抽验。
+
+**批次 D（P2，随协议节奏）：HTTP transport + v2 迁移收尾（G-ACP7/2 尾）**
+- 等 ACP v2 出草案稳定版与 SDK 双轨收敛后做；`hf acp --serve` 远程形态是 §30 多会话与 IM 桥（43.3）的物理前置。
+
+### 43.2 ACP 常用能力覆盖矩阵（2026-12-08 对照，批次后打勾）
+
+| 能力 | 协议状态 | hf 现状 | 批次 |
+|---|---|---|---|
+| initialize（协议版本/能力声明） | v1 稳定 | ✅ loadSession+image+embedded_context | — |
+| session/new、session/prompt | v1 稳定 | ✅ | — |
+| **session/load（转录回放）** | v1 稳定 | ✅（比早期记录新） | — |
+| session/cancel（在飞可达） | v1 稳定 | ✅（12-01 加固） | — |
+| session/request_permission | v1 稳定 | ✅ | — |
+| session/update：message/thought/tool_call+update/plan/notice 七变体 | v1 稳定 | ✅ | — |
+| **available_commands_update** | v1 稳定 | ❌ | A |
+| **config options / model_config** | v1 首选机制，model_config 已稳定 | ❌ | B |
+| session/set_mode | v1（**已标废弃**） | ✅（并存过渡） | B 收尾 |
+| current_mode_update | v1 | ❌ | C |
+| mcpServers（session/new） | v1 | ❌（接受即弃） | C |
+| elicitation（客户端 UI 问询） | v1（SDK 含类型） | ❌（ask_user 报错） | C |
+| fs/terminal 客户端能力 | v1 可选 | 刻意不声明（自有工具面完整） | — |
+| HTTP transport | v2 草案 | ❌ | D |
+| session info / config_option_update | v2 | ❌ | D |
+
+覆盖小结：v1 核心对话面（prompt/cancel/permission/load/七变体）已全覆盖；缺口集中在**配置与命令的客户端 UI 对接**（批次 A/B 补齐后，hf 在 IDE 里即「完整 agent」而非「阉割版终端」）与 v2 新面。
+
+### 43.3 agent 特色化调研（结合各家：聊天/编码/IDE/云端四类）
+
+**四类 agent 的特色能力谱系**（2026-12 调研，§37/§41 累积 + 本批检索）：
+
+- **聊天 agent**（ChatGPT/Claude chat/Gemini app）：自动记忆提取与个性化（ChatGPT memory）、项目知识库（Claude Projects/GPTs）、canvas/artifacts 富交互、语音。
+- **终端编码 agent**（Claude Code/Codex CLI/Gemini CLI/Aider）：skills、hooks（~30 生命周期事件）、subagents/嵌套、沙箱、best-of-N、git 纪律与 repo map、checkpoint。
+- **IDE agent**（Cursor/Windsurf-Devin Desktop/Copilot/JetBrains ACP agents）：memories 黑盒抽取、background agents、tab 补全、diagnostics 联动。
+- **云端自治 agent**（Devin/Codex Cloud/Antigravity）：knowledge/playbooks 沉淀、并行任务、事后 PR 流。
+
+**hf 特色化方向（按「别人没有×契合现有架构」排序）**：
+
+1. **工程日志**（§41.1 已设计）——四类里**无一家内置日结 md**；社区以 skill 外挂验证需求。hf 内置化 + FTS5 检索 + 晋升管线联动，是最强差异化叙事。
+2. **会话回溯随 agent 走**（已落地）——`session_search/read` + 压缩归档，IDE 内置 agent 均无；ACP 面原样可用。
+3. **记忆晋升管线**（§40 已设计，默认关）——letta 是 agent 自编辑，Cursor 是黑盒抽取；hf 的「管线提议 + 人类批准 + 审计可回放」是第三条路。
+4. **IM 桥（新候选，聊天类借鉴；2026-12-08 生态复核后路径改判）**：Telegram/Slack 桥把 IM 消息变成 prompt 驱动 hf——「手机上下任务，回家看交付」。hf 已有的 queue/mission/schedule 基建就是为异步驱动设计的。**生态复核结论：无跨 IM 平台的标准协议**（各家 Bot API 各自为政），但**桥生态已成型且有桥直接说 ACP**——①OpenACP（自托管桥，把 agent 作为 **ACP subprocess** spawn，流式 tool_call 上聊天、审批走内联 Approve/Deny 按钮，支持 Telegram forum topics/Discord threads/Slack threads，registry 含 Claude Code/Gemini CLI/Codex/Copilot/goose/Junie 等）——**hf 已是 ACP server，核心面（流式 update/request_permission/prompt）全满足桥所需，理论上可被 OpenACP 直接驱动，自研 [bridge] host 降级为兜底**；②CLI 包装系桥（tunaPi、Chat Agent Bridge 等，包装 claude -p/codex exec 式 headless 一次性调用，会话连续性弱于 ACP 常驻）；③第一方先例：Anthropic 官方 Telegram 插件（pairing/allowlist/access 策略 `/telegram:access`）；④平台适配库（AI SDK Chat Platforms：Slack/Teams/Discord/Telegram/WhatsApp 适配器）与 AI gateway 模式（一 agent 多平台常驻）。**接入路径改判：先验证 OpenACP 对 hf 的兼容性**（registry 对本地自定义 agent 命令的支持待核；若桥依赖 ask_user 类能力则等批次 C elicitation），缺口再自研；参数化 `[bridge]` 表，默认关。「本地优先 + 完整工具面 + 会话持久」的 IM 驱动 agent 仍是空位。
+5. **hooks 生命周期面**（§41 A 级已列）——Claude Code 验证的企业治理需求，Windows 本地 agent 空位；与 journal 共用事件源。
+6. **best-of-N 任务档**（§41 A 级已列）——Codex 验证；plan 任务环 + 确定性 verify 天然衔接。
+7. **不做**（沿既有裁决）：云端并行任务、语音、插件市场、tab 补全（编辑器职能）。
+
+**特色化叙事一句话**：终端是全功能站，IDE 是无头引擎，IM 是遥控器——三个入口共享同一份记忆、会话、工具纪律；这份「三入口一本体」的完整性，现阶段没有第二家。
+
+### 43.4 来源
+
+SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、elicitation 通知类型）；agentclientprotocol.com（Session Config Options、Session Modes 废弃说明、model_config 稳定公告 2026-06-24、v2 草案）；Zed external agents 文档；JetBrains ACP 文档（Add Custom Agent 入口）；hf acp/mod.rs 实证（七变体、loadSession、ask_user 无 questioner）。检索为摘要级，行号级核实随批次落地。
