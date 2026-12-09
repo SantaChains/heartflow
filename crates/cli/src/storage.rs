@@ -672,7 +672,22 @@ pub(crate) struct DiskSaver;
 
 impl TurnSaver for DiskSaver {
     async fn save(&mut self, state: &SessionShared, session: &Session) -> io::Result<PathBuf> {
-        save_session_async(state, session).await
+        let path = save_session_async(state, session).await;
+        // §41: the engineering journal rides the turn-boundary save — the
+        // ledger's latest brief becomes a dated bullet in the workspace's
+        // journal. Opt-in ([journal] enabled), best-effort, never fails the
+        // save. The record's `next` already carries the budget-stop marker
+        // (KI-015), so a cut turn reads as cut here too.
+        if let Some(record) = session
+            .turn_summaries
+            .as_ref()
+            .and_then(|records| records.last())
+        {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let settings = crate::journal::settings_for(&cwd);
+            crate::journal::append_turn_summary(&settings, record);
+        }
+        path
     }
 }
 

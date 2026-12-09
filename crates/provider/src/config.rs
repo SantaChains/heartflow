@@ -447,6 +447,92 @@ impl SummaryConfig {
     }
 }
 
+/// `[journal]` table (§41): the per-project engineering journal — daily
+/// markdown files under `.heartflow/journal/` capturing turn digests,
+/// budget stops and session events for the operator (git-able) and for later
+/// recall. Every field optional with the same layer discipline as
+/// `[summary]`; `enabled` defaults to **false** — the whole feature ships
+/// inert, so a workspace opts in explicitly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournalConfig {
+    /// Master switch. False (the default) means nothing is ever written and
+    /// nothing is ever injected.
+    pub enabled: Option<bool>,
+    /// Journal directory, relative to the workspace. Default
+    /// `.heartflow/journal`.
+    pub dir: Option<String>,
+    /// Per-day byte ceiling: the journal never grows past this in one UTC
+    /// day; further entries that day are skipped (documented, not silent
+    /// truncation mid-file).
+    pub max_bytes_per_day: Option<u64>,
+    /// Inject a short tail of today's entries into the turn context (§41:
+    /// cross-session same-day continuity). Default false — the journal is
+    /// for the operator and for recall tools, not for context stuffing.
+    pub inject_today_head: Option<bool>,
+}
+
+impl JournalConfig {
+    #[must_use]
+    pub fn from_table(table: &toml::Table, source: &str) -> Self {
+        let Some(journal) = table.get("journal").and_then(toml::Value::as_table) else {
+            return Self::default();
+        };
+        for key in journal.keys() {
+            if !matches!(
+                key.as_str(),
+                "enabled" | "dir" | "max_bytes_per_day" | "inject_today_head"
+            ) {
+                debug!(file = %source, field = %key, "unknown [journal] field; ignored");
+            }
+        }
+        Self {
+            enabled: bool_field(journal, "enabled", source),
+            dir: string_field(journal, "dir", source),
+            max_bytes_per_day: u64_field(journal, "max_bytes_per_day", source),
+            inject_today_head: bool_field(journal, "inject_today_head", source),
+        }
+    }
+
+    pub fn merge(&mut self, source: Self) {
+        if source.enabled.is_some() {
+            self.enabled = source.enabled;
+        }
+        if source.dir.is_some() {
+            self.dir = source.dir;
+        }
+        if source.max_bytes_per_day.is_some() {
+            self.max_bytes_per_day = source.max_bytes_per_day;
+        }
+        if source.inject_today_head.is_some() {
+            self.inject_today_head = source.inject_today_head;
+        }
+    }
+
+    /// Absent means off — the whole feature is opt-in.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(false)
+    }
+
+    /// Absent means `.heartflow/journal`.
+    #[must_use]
+    pub fn dir(&self) -> &str {
+        self.dir.as_deref().unwrap_or(".heartflow/journal")
+    }
+
+    /// Absent means 64 KiB per UTC day.
+    #[must_use]
+    pub fn max_bytes_per_day(&self) -> u64 {
+        self.max_bytes_per_day.unwrap_or(65_536)
+    }
+
+    /// Absent means never injected.
+    #[must_use]
+    pub fn inject_today_head(&self) -> bool {
+        self.inject_today_head.unwrap_or(false)
+    }
+}
+
 /// `[turn]` table: the per-turn step budget, i.e. how many model requests one
 /// turn may spend before it soft-lands (KI-015). Same `Option` discipline as
 /// the other tables, so a layer that does not mention it never erases a value
@@ -515,6 +601,9 @@ pub struct ProviderSettings {
     pub summary: SummaryConfig,
     /// `[turn]` table: per-turn step budget. See [`TurnConfig`].
     pub turn: TurnConfig,
+    /// `[journal]` table: per-project engineering journal (§41). See
+    /// [`JournalConfig`].
+    pub journal: JournalConfig,
 }
 
 impl ProviderSettings {
@@ -544,6 +633,7 @@ impl ProviderSettings {
         // provider table is missing (same reason `proxy` does).
         let status = StatusConfig::from_table(table, source);
         let summary = SummaryConfig::from_table(table, source);
+        let journal = JournalConfig::from_table(table, source);
         let turn = TurnConfig::from_table(table, source);
 
         let Some(provider) = table.get("provider").and_then(toml::Value::as_table) else {
@@ -553,6 +643,7 @@ impl ProviderSettings {
                 status,
                 summary,
                 turn,
+                journal,
                 ..Self::default()
             };
         };
@@ -615,6 +706,7 @@ impl ProviderSettings {
             status,
             summary,
             turn,
+            journal,
         }
     }
 
@@ -681,6 +773,7 @@ impl ProviderSettings {
         self.status.merge(source.status);
         self.summary.merge(source.summary);
         self.turn.merge(source.turn);
+        self.journal.merge(source.journal);
     }
 
     /// Render as canonical config.toml text (version header plus `[provider]`).
@@ -779,6 +872,21 @@ impl ProviderSettings {
         if let Some(max_iterations) = self.turn.max_iterations {
             out.push_str("\n[turn]\n");
             let _ = writeln!(out, "max_iterations = {max_iterations}");
+        }
+        if self.journal.enabled.is_some() {
+            out.push_str("\n[journal]\n");
+            if let Some(enabled) = self.journal.enabled {
+                let _ = writeln!(out, "enabled = {enabled}");
+            }
+            if let Some(dir) = &self.journal.dir {
+                let _ = writeln!(out, "dir = {}", quote_toml_string(dir));
+            }
+            if let Some(max_bytes) = self.journal.max_bytes_per_day {
+                let _ = writeln!(out, "max_bytes_per_day = {max_bytes}");
+            }
+            if let Some(inject) = self.journal.inject_today_head {
+                let _ = writeln!(out, "inject_today_head = {inject}");
+            }
         }
         out
     }
@@ -2002,6 +2110,12 @@ mod tests {
             },
             summary: super::SummaryConfig {
                 mode: Some(super::TurnSummaryMode::Detailed),
+            },
+            journal: super::JournalConfig {
+                dir: None,
+                max_bytes_per_day: None,
+                enabled: Some(true),
+                inject_today_head: Some(false),
             },
             turn: super::TurnConfig {
                 max_iterations: Some(96),

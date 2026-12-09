@@ -6,6 +6,7 @@ mod dock;
 mod doctor;
 mod editor;
 mod interact;
+mod journal;
 mod keymap;
 mod markdown;
 mod mascot;
@@ -125,7 +126,7 @@ const DEFAULT_DATE: &str = "2026-03-31";
 /// deliberate: the CLI ships no timezone database, and a UTC date is honest and
 /// identical across machines. Falls back to `DEFAULT_DATE` only for a pre-epoch
 /// clock, which never happens on real systems.
-fn current_date() -> String {
+pub(crate) fn current_date() -> String {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(elapsed) => format_iso_date(i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)),
         Err(_) => DEFAULT_DATE.to_string(),
@@ -1217,6 +1218,20 @@ async fn run_repl(
     let mut restart = false;
     mascot::draw_banner(&theme::Theme::current(), &mut io::stdout())?;
     print_repl_preamble();
+    // §41: the day file opens with the session's start line — model,
+    // transport and workspace, so the day reads as a session timeline.
+    {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let settings = crate::journal::settings_for(&cwd);
+        crate::journal::append_event(
+            &settings,
+            &format!(
+                "session started — {} · {}",
+                selection.model(),
+                cwd.display()
+            ),
+        );
+    }
     // §35 P0: slash commands captured by the turn dock run between turns, one
     // per loop iteration, in the order they were typed; the loop drains the
     // backlog past the editor read until it is empty.
@@ -1808,8 +1823,17 @@ async fn exit_with_resume_hint(state: &SessionShared, runtime: &AgentRuntime) {
         Ok(path) => {
             println!("session saved -> {}", path.display());
             println!("to resume this section: hf --resume=\"{}\"", path.display());
+            // §41: the day file closes with the session's exit line.
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let settings = crate::journal::settings_for(&cwd);
+            crate::journal::append_event(&settings, "session exited (saved)");
         }
-        Err(error) => println!("failed to save session: {error}"),
+        Err(error) => {
+            println!("failed to save session: {error}");
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let settings = crate::journal::settings_for(&cwd);
+            crate::journal::append_event(&settings, "session exited (save failed)");
+        }
     }
 }
 

@@ -192,6 +192,20 @@ max_iterations = 64   # 内置默认 64；0 与负数视为未设，回落内置
 
 预算的形状：剩余 ≤8 步起，每个请求的系统提示追加一块收尾预警（末步明确要求不再调工具）；预算用尽后回合按软着陆结束——已完成的工作全部保留——并自动追加一次**不带工具**的收尾请求，让模型产出「已完成/未完成/下一步」的交付说明（只有 Ctrl+C 会打断它；收尾请求失败不影响软着陆）。触发点在 REPL 是 error 色的 `■` 停止行、TUI 是全强度转录行加状态栏标记、`hf prompt --jsonl` 是 `done` 事件的 `stop: "step_budget"`；回合摘要的「下一步」也带 `[stopped by the step budget …]` 标记，恢复会话时能看出任务是被截停的。回合 token 预算（mission 预算）截停同形（`stop: "token_budget"`），但**不**追加收尾请求——那是花费上限。
 
+## 工程日志（config.toml `[journal]`）
+
+按 UTC 日写入 `.heartflow/journal/YYYY-MM-DD.md`（`# 日期` 标题 + `- HH:MM:SS` bullet）：回合摘要（目标/改动文件/下一步，预算截停自带标记）、会话 start/exit 事件。写给人看、可 git、可被 `hf search` 检索，也是记忆晋升（后续）的信号源；默认**不注入**回合上下文。整个特性 opt-in，默认关——关时零写入零注入：
+
+```toml
+[journal]
+enabled = true              # 默认 false
+dir = ".heartflow/journal"  # 可调，工作区相对路径
+max_bytes_per_day = 65536   # 单 UTC 日字节上限，超限跳过当日后续条目
+inject_today_head = false   # true 时把当日尾部（≤8 条/1.5KB）注入回合上下文
+```
+
+写入是 best-effort：journal 失败绝不影响回合；时间戳去重防止同一回合重复成条。日期为 UTC（与 `hf system-prompt --date` 同约定）；只覆盖 REPL/TUI 宿主，ACP/prompt 宿主待后续批次。
+
 ## Shell 行为（settings.toml）
 
 若干此前为编译期常量的 shell 行为旋钮，可免重编调校。回合 dock（§35/§39）的三旋钮也在本表：`dock_enabled = true`（回合中底部常驻输入区/状态行；`false` 回到纯滚动渲染）、`dock_hints = true`（提示行）、`dock_status = true`（横线+状态行：spinner 相位/thinking 量/queue/steered/todo/运行中 job 及时长/mode/web/effort/model/ctx）。文件位于 `~/.heartflow/settings.toml`（用户）与 `.heartflow/settings.toml`（项目，逐项胜出）。每个字段可选，缺省复现内置行为；类型错或越界的值跳过并告警，绝不阻断启动。改后于下一回合边界热重载生效（`frame_budget_ms` 例外，仅启动时读取）。`hf config export settings` 导出当前生效值作为模板。

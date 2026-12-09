@@ -1580,6 +1580,15 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 - **md 渲染段落间距参数**（同族观感项）：现状 ParagraphEnd 输出双换行（段间一空行，惯例正确但用户观感偏宽）。提 `[settings] md_spacing = normal（默认，现状）| compact`（段间单换行），ANSI 与 ratatui 两投影同改，真机验收观感后定默认值。
 - **遥测 glyph 档（本批已落地）**：`[status] icons = true` 时 usage 行段标签换 glyph（↓/↑ 代 in/out、↻ 代 cache、Σ 代 session、进度条去 ctx 字样），同数字更省宽。默认关（字面标签）。背景图观感排查结论（2026-12-08）：hf 发 truecolor 不感知终端背景；截图中的可读性问题来自 WT 背景图亮区压低中亮度角色（金箔/雾灰）的对比度——属终端配置，建议调低 backgroundImageOpacity 或换暗图；「高对比主题预设（背景图友好）」记为 C 级候选。两项均参数化默认现状，零行为变化。
 
+**骨架落地（2026-12-09，批次一：写入面 + 注入面，工作区已合理 commit）**
+
+- **[journal] 配置表**（provider/config.rs JournalConfig）：enabled/dir/max_bytes_per_day/inject_today_head 四参数，Option 纪律同 [summary]，`hf config export config` 带出；**enabled 默认 false——发版零行为变化**。
+- **写入面**（cli/src/journal.rs）：`# UTC 日期` 标题 + `- HH:MM:SS bullet` 追加式日结；回合摘要 bullet（goal≤80/changed 列表/next≤160，next 自带 KI-015 截停标记）经 **DiskSaver 拒点**（REPL/TUI 单一回合边界咽喉）写入，时间戳（AtomicU64）去重防重放；会话 start（model+cwd）与 exit（saved/failed）事件在 REPL 装配/exit_with_resume_hint 接线；单 UTC 日字节上限（默认 64KiB）超限跳过当日后续条目（文件永不截断）；全程 best-effort，写失败绝不影响回合。
+- **注入面**：build_turn_context 增 journal_head 段——`inject_today_head = true` 时注入当日尾部 ≤8 条/1.5KB（默认 false，红线：日志不进上下文除非明确要求）。
+- **测试**：6 个单测（建文件带标题/关开关与空文本不写/字节上限不截断文件/时间戳去重与旧记录拒绝/长字段截断/注入开与关），provider round-trip 测试同步；cli 442、provider 85 全绿；fmt/clippy/panic 预算全过。
+- **两个自查抓出的 bug，教训入档**：①日期日历数学在 journal.rs 重新发明写错（mp 公式 (d+5)/153，产出 `2026-04-253.md`）——main.rs 已有正确的 civil_from_days，修复=删复制代码改调 `crate::current_date()`，**同一算法仓库里已有就复用，别抄写**；②注入尾判空写成 `used > out.len()`——used 是含已推入内容的运行总数，恒等 out.len()，比较恒假导致 tail 静默变 None——修复为 pushed 计数。两个都是探针（eprintln 进 today_tail）一次定位。
+- **诚实边界**：只覆盖 REPL/TUI 宿主（DiskSaver 咽喉）+ REPL start/exit；ACP/prompt 宿主接线、坑/偏好信号源（权限拒绝、steer 修正）、FTS5 检索联动、晋升管线接 journal 为后续批次。
+
 ### 41.4 参数化纪律（本节总纲）
 
 回应「灵活调整＝参数可调」：本节全部功能一律 `config.toml` 表驱动（`[journal]`/`[memory.promotion]`/`[hooks]`/`[plan] best_of_n`），两层覆盖 + 回合边界热重载走既有管线，**默认关闭 = 发版零行为变化 = 零陪测门槛**；争议语义永远是配置项或单点纯函数，不是设计承诺。§40 P2 后半（[memory.promotion]）与本节同纪律。

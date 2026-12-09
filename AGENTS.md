@@ -225,6 +225,8 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 
 [turn] 字段：max_iterations（每回合步数预算，内置默认 64；0 与负数视为未设）。解析与合并同 [summary] 的纪律，定义在 crates/provider/src/config.rs 的 TurnConfig。KI-015：剩余 ≤8 步起每请求系统提示追加独立一块收尾预警（独立块保 prompt cache 前缀），上限命中后 wrap_up_after_step_budget 发一次不带工具的收尾请求（只有 Ctrl+C 传播），TurnSummary.stop 带类型（TurnStop），REPL/TUI 醒目停止状态，JSONL done 带 stop 字段，回合摘要 next 带 [stopped by the step budget…] 标记；token 预算截停不加收尾。解析点 build_runtime_with_mcp 四宿主共用。
 
+[journal] 字段（§41，工程日志，全部默认关）：enabled（默认 false——整个特性 opt-in，关时零写入零注入）、dir（默认 .heartflow/journal）、max_bytes_per_day（默认 65536，单 UTC 日字节上限，超限跳过不截断）、inject_today_head（默认 false，开启才把当日尾部 ≤8 条/1.5KB 注入回合上下文）。日结文件 = # UTC 日期 标题 + - HH:MM:SS bullet（回合摘要 goal/changed/next，next 自带 KI-015 截停标记；时间戳去重防重放）；best-effort——journal 写失败绝不影响回合。骨架只覆盖 REPL/TUI 宿主（DiskSaver 拒点）与 REPL start/exit 事件；ACP/prompt 宿主与晋升信号源待后续批次。实现面 crates/cli/src/journal.rs。
+
 [proxy] 字段：mode（direct、global、auto，默认 auto）、address（如 http://127.0.0.1:7890、socks5://…）、rules（Clash 风格 TYPE,VALUE,ACTION 行数组）、no_proxy（绕过列表）。解析归 crates/proxy 的 ProxyConfig::from_table，空表折叠为无意见。
 
 代理生效链：[proxy] config.toml（项目层盖用户层，字段级）> HEARTFLOW_PROXY* env > HTTPS_PROXY→ALL_PROXY→HTTP_PROXY 加 NO_PROXY > Windows WinINET 注册表（crates/proxy/src/system.rs，仅 Windows）> direct。回环、RFC1918、link-local、IPv6 ULA 永不走代理。启动时做 1s TCP 探测，死代理降级 direct 并 tracing::warn。所有 reqwest 客户端构造点（api/retry.rs、tools/web.rs、tools/image.rs、mcp/http.rs）一律用 .no_proxy() 加 hfproxy::resolution() 闭包，禁止裸 Client::new()。
@@ -264,6 +266,7 @@ ConfigWatcher 在 crates/cli/src/config.rs，每回合边界按 mtime 逐面探�
 | ~/.agent/rules/*.md、.agent/rules/ | 规则全量注入，按名排序，上限 32 个，单个截断 32KB |
 | ~/.agent/skills/*/SKILL.md、.agent/skills/ | 技能仅注入 name 与 description 元数据，上限 64 个，正文按需读取 |
 | .heartflow/plans/ | /plan 规划期唯一可写目录。.heartflow/reflections/ 收尾复盘，可选沉淀为 .agent/skills/<slug>/SKILL.md |
+| .heartflow/journal/YYYY-MM-DD.md | 工程日志（§41，[journal] enabled 默认关）：UTC 日结 markdown，回合摘要 bullet（含预算截停标记）与会话 start/exit 事件，best-effort 只增不改；默认不注入上下文（inject_today_head 才注入当日尾部）；是记忆晋升管线（§40）的信号源 |
 
 ## 上下文注入纪律
 

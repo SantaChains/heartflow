@@ -672,12 +672,21 @@ pub(crate) fn build_turn_context(
     // Recomputed every turn on purpose — turn context never persists into the
     // transcript, so last turn's hits are invisible to this turn's model.
     let on_demand = on_demand_constraints(request);
+    // §41: today's journal tail when `inject_today_head` opts in — the
+    // cross-session same-day continuity knob (default off; the journal is
+    // the operator's file, never context stuffing unless asked).
+    let journal_head = {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let settings = crate::journal::settings_for(&cwd);
+        crate::journal::today_tail(&settings, 8, 1_500)
+    };
     let sections: Vec<String> = [
         mission_section,
         mode_section.map(str::to_string),
         task_section,
         optional,
         on_demand,
+        journal_head,
     ]
     .into_iter()
     .flatten()
