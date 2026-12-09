@@ -19,13 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
-    self as v1, AgentCapabilities, CancelNotification, ContentBlock as AcpContentBlock,
+    self as v1, AgentCapabilities, AvailableCommand, AvailableCommandInput,
+    AvailableCommandsUpdate, CancelNotification, ContentBlock as AcpContentBlock,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
     PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, SessionId, SessionMode, SessionModeState, SessionNotification,
     SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent,
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    UnstructuredCommandInput,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, ConnectTo, Lines, Responder, V1};
@@ -46,6 +48,10 @@ const ACP_DEFAULT_MODE: &str = "workspace-write";
 /// thread, keyed by the session id the client sees.
 struct AcpSession {
     runtime: crate::AgentRuntime,
+    /// The transport selection this session was built with: `/effort` reads it
+    /// for the env-mode "no knob" case and `/clear` rebuilds the runtime from
+    /// it (§43 批次 A).
+    selection: ProviderSelection,
     state: SessionShared,
     cancel: CancellationToken,
 }
@@ -186,6 +192,7 @@ async fn run_acp_over(
     let (hf_tx, hf_rx) = mpsc::unbounded_channel::<HfCommand>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outbound>();
     let load_out = out_tx.clone();
+    let new_out = out_tx.clone();
     // Whether the client advertised `plan` support at initialize: the
     // protocol forbids plan updates without that advertisement, and hf's
     // turn loop consults the flag before pushing the task ledger (§20).
@@ -249,10 +256,21 @@ async fn run_acp_over(
                     reply,
                 });
                 match reply_rx.await {
-                    Ok(Ok(id)) => responder.respond(
-                        NewSessionResponse::new(SessionId::new(id))
-                            .modes(mode_state(ACP_DEFAULT_MODE)),
-                    ),
+                    Ok(Ok(id)) => {
+                        responder.respond(
+                            NewSessionResponse::new(SessionId::new(id.clone()))
+                                .modes(mode_state(ACP_DEFAULT_MODE)),
+                        )?;
+                        // §43 批次 A: announce the slash commands this host
+                        // executes, so the client's command menu lists them.
+                        let _ = new_out.send(Outbound::Update {
+                            session: SessionId::new(id),
+                            update: Box::new(SessionUpdate::AvailableCommandsUpdate(
+                                available_commands_update(),
+                            )),
+                        });
+                        Ok(())
+                    }
                     Ok(Err(message)) => responder.respond_with_result(Err(
                         agent_client_protocol::Error::internal_error().data(message),
                     )),
@@ -591,6 +609,37 @@ fn run_hf_side(
                         let _ = reply.send(Err(format!("unknown session {session_id}")));
                         continue;
                     };
+                    // §43 批次 A: a prompt starting with `/` is a command,
+                    // never model text — dispatch the whitelisted subset and
+                    // stream the handler's output as reply chunks (the dock
+                    // captures lines, the TUI captures a sink; ACP captures
+                    // into session updates). The bool only distinguishes the
+                    // honest note; both outcomes end the turn cleanly.
+                    if text.trim().starts_with('/') {
+                        let cmd_out = out.clone();
+                        let cmd_sid = session_id.clone();
+                        let capture = crate::slash::Capture::install(Box::new(move |line| {
+                            let _ = cmd_out.send(Outbound::Update {
+                                session: SessionId::new(cmd_sid.clone()),
+                                update: Box::new(SessionUpdate::AgentMessageChunk(
+                                    v1::ContentChunk::new(AcpContentBlock::Text(TextContent::new(
+                                        format!("{line}\n"),
+                                    ))),
+                                )),
+                            });
+                        }));
+                        let _handled = crate::slash::dispatch_acp_command(
+                            &session.state,
+                            &mut session.runtime,
+                            &mut session.selection,
+                            text.trim(),
+                        )
+                        .await;
+                        drop(capture);
+                        let _ = reply.send(Ok(StopReason::EndTurn));
+                        lock_sessions(&sessions).insert(session_id, session);
+                        continue;
+                    }
                     let sessions = Arc::clone(&sessions);
                     let out = out.clone();
                     let cancel = session.cancel.clone();
@@ -639,6 +688,33 @@ fn turn_in_flight_message() -> String {
         .to_string()
 }
 
+/// The slash commands this host executes, as the ACP announcement (§43 批次
+/// A): descriptions come from [`editor::COMMANDS`]; a command whose entry
+/// carries an argument placeholder takes unstructured input (everything the
+/// user typed after the name arrives as the prompt text).
+fn available_commands_update() -> AvailableCommandsUpdate {
+    let whitelist: std::collections::HashSet<&str> =
+        crate::slash::ACP_COMMANDS.iter().copied().collect();
+    let commands = crate::editor::COMMANDS
+        .iter()
+        .filter_map(|(entry, description)| {
+            let name = entry.split([' ', '<', '[']).next()?;
+            whitelist.contains(name).then(|| {
+                let takes_input = entry.contains('<') || entry.contains('[');
+                let command = AvailableCommand::new(name, *description);
+                if takes_input {
+                    command.input(AvailableCommandInput::Unstructured(
+                        UnstructuredCommandInput::new(name),
+                    ))
+                } else {
+                    command
+                }
+            })
+        })
+        .collect();
+    AvailableCommandsUpdate::new(commands)
+}
+
 /// Build a fresh session runtime rooted at the requested cwd. hf's prompt
 /// builder, MCP connections, and git snapshot all read the process cwd, so
 /// the process enters the requested workspace for the build; ACP runs one
@@ -651,14 +727,21 @@ fn new_session(
     std::env::set_current_dir(&cwd)
         .map_err(|error| format!("cannot enter {}: {error}", cwd.display()))?;
     let state: SessionShared = storage::new_session_state();
-    let runtime = crate::build_runtime(&state, crate::Session::new(), selection, false, "acp")
-        .map_err(|error| error.to_string())?;
+    let runtime = crate::build_runtime(
+        &state,
+        crate::Session::new(),
+        selection.clone(),
+        false,
+        "acp",
+    )
+    .map_err(|error| error.to_string())?;
     let id = storage::current_session_id(&state);
     lock_state_mode(&state, ACP_DEFAULT_MODE);
     sessions.insert(
         id.clone(),
         AcpSession {
             runtime,
+            selection,
             state,
             cancel: CancellationToken::new(),
         },
@@ -687,7 +770,7 @@ fn load_session(
     }
     let state: SessionShared = storage::new_session_state();
     storage::rebind_conversation(&state, id.to_string());
-    let runtime = crate::build_runtime(&state, session, selection, false, "acp")
+    let runtime = crate::build_runtime(&state, session, selection.clone(), false, "acp")
         .map_err(|error| error.to_string())?;
     lock_state_mode(&state, ACP_DEFAULT_MODE);
     // §26 P2: a resumed snapshot's summaries inject once into the next turn
@@ -701,6 +784,7 @@ fn load_session(
         id.to_string(),
         AcpSession {
             runtime,
+            selection,
             state,
             cancel: CancellationToken::new(),
         },
@@ -1308,6 +1392,11 @@ mod tests {
             "ACP sessions start in workspace-write: {opened}"
         );
 
+        // §43 批次 A: the response is followed by the executable-commands
+        // announcement (its shape has a dedicated test below).
+        let announcement = read_line(&mut from_agent).await;
+        assert_eq!(announcement["method"], "session/update", "{announcement}");
+
         // An unknown method is a JSON-RPC error, not a hang.
         send(
             &to_agent,
@@ -1326,6 +1415,138 @@ mod tests {
         let capabilities = &hello["result"]["agentCapabilities"]["promptCapabilities"];
         assert_eq!(capabilities["image"], true, "{hello}");
         assert_eq!(capabilities["embeddedContext"], true, "{hello}");
+    }
+
+    /// §43 批次 A: session/new announces the executable slash commands, and a
+    /// `/`-prompt dispatches in the host — the handler's output streams back
+    /// as reply chunks and the model is never called (a real turn would fail
+    /// with no provider, so completing the turn proves the dispatch path).
+    #[tokio::test(flavor = "current_thread")]
+    async fn slash_prompt_dispatches_in_the_host_and_commands_are_announced() {
+        let selection = resolve_selection(None, None).expect("provider resolution offline");
+        let (to_agent, mut from_agent) = spawn_agent(selection);
+        let send = |to_agent: &mpsc::UnboundedSender<io::Result<String>>, message: Value| {
+            let _ = to_agent.unbounded_send(Ok(message.to_string()));
+        };
+
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1, "clientInfo": {"name": "t", "version": "0"}},
+            }),
+        );
+        let _hello = read_line(&mut from_agent).await;
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": std::env::current_dir().expect("cwd"), "mcpServers": []},
+            }),
+        );
+        let opened = read_line(&mut from_agent).await;
+        assert_eq!(opened["id"], 2, "session/new answered: {opened}");
+        let session_id = opened["result"]["sessionId"]
+            .as_str()
+            .expect("id")
+            .to_string();
+
+        // The announcement follows the response: the whitelist names the
+        // stateless subset — with the REPL-deep commands absent.
+        let announcement = read_line(&mut from_agent).await;
+        assert_eq!(
+            announcement["method"], "session/update",
+            "the announcement is a session/update: {announcement}"
+        );
+        assert_eq!(announcement["params"]["sessionId"], session_id);
+        let commands = &announcement["params"]["update"]["availableCommands"];
+        assert!(commands.is_array(), "{announcement}");
+        let names: Vec<&str> = commands
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|command| command["name"].as_str())
+            .collect();
+        assert!(names.contains(&"/remember"), "{names:?}");
+        assert!(names.contains(&"/compact"), "{names:?}");
+        assert!(names.contains(&"/save"), "{names:?}");
+        assert!(
+            !names.contains(&"/plan") && !names.contains(&"/open"),
+            "REPL-deep commands stay out: {names:?}"
+        );
+        // An argument-taking command carries the unstructured input hint.
+        let remember = commands
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|command| command["name"] == "/remember")
+            .expect("/remember announced");
+        assert!(
+            remember["input"]["hint"].is_string(),
+            "argument hint present: {remember}"
+        );
+
+        // A `/`-prompt dispatches: bare /remember answers its usage line
+        // through a reply chunk and the turn ends — no model involved.
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "/remember"}],
+                },
+            }),
+        );
+        let mut saw_usage = false;
+        let mut answered = None;
+        for _ in 0..12 {
+            let line = read_line(&mut from_agent).await;
+            if line["id"] == 3 {
+                answered = Some(line);
+                break;
+            }
+            let text = line["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            if text.contains("usage: /remember") {
+                saw_usage = true;
+            }
+        }
+        assert!(saw_usage, "the usage note streamed to the client");
+        let answered = answered.expect("prompt answered");
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+
+        // An unknown `/`-command answers honestly instead of reaching the
+        // model — and still ends the turn.
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "/nope"}],
+                },
+            }),
+        );
+        let mut saw_note = false;
+        let mut answered = None;
+        for _ in 0..12 {
+            let line = read_line(&mut from_agent).await;
+            if line["id"] == 4 {
+                answered = Some(line);
+                break;
+            }
+            let text = line["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            if text.contains("needs the blocking REPL") {
+                saw_note = true;
+            }
+        }
+        assert!(saw_note, "the honest note streamed: saw {saw_note}");
+        let answered = answered.expect("prompt answered");
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
     }
 
     /// Transcript replay keeps every text block of a message: a multi-block

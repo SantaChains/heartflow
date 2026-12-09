@@ -962,7 +962,7 @@ pub(crate) fn stdin_is_terminal() -> bool {
 /// Bundling them replaces four separate `&mut` params per signature and
 /// retired nine `too_many_arguments` allows.
 #[derive(Default)]
-struct ReplPlanState {
+pub(crate) struct ReplPlanState {
     /// `/plan` mode active: research/design turns run under `BlockPrompter`.
     planning: bool,
     /// Path of the markdown contract reserved for the planning session.

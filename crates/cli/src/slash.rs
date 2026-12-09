@@ -76,6 +76,86 @@ pub(crate) const TUI_COMMANDS: &[(&str, &str)] = &[
     ("/init", "Write a starter AGENTS.md"),
 ];
 
+/// Slash commands the ACP host executes directly (§43 批次 A): the
+/// stateless/disk-state subset of [`editor::COMMANDS`] — a prompt starting
+/// with `/` dispatches here instead of reaching the model, the same
+/// discipline as the dock's captured lines. Descriptions come from
+/// [`editor::COMMANDS`]; commands outside this list answer honestly over
+/// ACP. Mode switching is deliberately absent: the client has the native
+/// mode selector (`session/set_mode`).
+pub(crate) const ACP_COMMANDS: &[&str] = &[
+    "/help",
+    "/save",
+    "/sessions",
+    "/remember",
+    "/search",
+    "/checkpoints",
+    "/compact",
+    "/clear",
+    "/summary",
+    "/effort",
+    "/web",
+];
+
+/// `/help` for the ACP host: the executable subset, through the module sink —
+/// raw stdout under ACP is the JSON-RPC channel.
+pub(crate) fn emit_acp_help() {
+    sink::emit("Commands available in this client:");
+    for head in ACP_COMMANDS {
+        let entry = editor::COMMANDS
+            .iter()
+            .find(|(name, _)| name.split([' ', '<', '[']).next() == Some(*head));
+        match entry {
+            Some((name, desc)) => sink::emit(&format!("  {name:<24}{desc}")),
+            None => sink::emit(&format!("  {head}")),
+        }
+    }
+    sink::emit("");
+    sink::emit("Mode switching lives in this client's mode selector.");
+    sink::emit("Other commands need the blocking REPL and are not available here.");
+}
+
+/// Dispatch an ACP `/command` (§43 批次 A): `text` is the full trimmed
+/// prompt whose head names one of [`ACP_COMMANDS`]. Handler output streams
+/// through the module sink — the ACP host installs a [`Capture`] that
+/// forwards every line to the client as reply chunks. `Ok(false)` means the
+/// command is not available here; the honest note is already emitted. None of
+/// these arms reach the model.
+pub(crate) async fn dispatch_acp_command(
+    state: &SessionShared,
+    runtime: &mut AgentRuntime,
+    selection: &mut ProviderSelection,
+    text: &str,
+) -> bool {
+    let head = text.split_whitespace().next().unwrap_or("");
+    match head {
+        "/help" => emit_acp_help(),
+        "/save" => save_and_report(state, runtime).await,
+        "/sessions" => {
+            let filter = text
+                .strip_prefix("/sessions")
+                .map(str::trim)
+                .filter(|rest| !rest.is_empty());
+            print_sessions_listing(filter);
+        }
+        "/remember" => handle_remember_command(text.trim()),
+        "/search" => handle_search_command(text.trim()),
+        "/checkpoints" => handle_checkpoints_command(),
+        "/compact" => force_compact(state, runtime),
+        "/clear" => {
+            let mut plan = crate::ReplPlanState::default();
+            handle_clear_command(state, selection, "acp", runtime, &mut plan);
+        }
+        "/summary" => handle_summary_command(text.trim()),
+        "/effort" => handle_effort_command(state, text.trim(), selection, runtime, "acp"),
+        "/web" => handle_web_command(state, text.trim()),
+        other => sink::emit(&format!(
+            "{other} needs the blocking REPL and is not available in this client."
+        )),
+    }
+    ACP_COMMANDS.contains(&head)
+}
+
 /// Dispatch a slash command typed into the full-screen shell. Every handler's
 /// output is captured through [`Capture`] so nothing writes to raw stdout under
 /// the alternate screen. Unknown and REPL-only commands come back as lines that
@@ -164,7 +244,7 @@ fn report_unknown_command(input: &str) {
 
 /// Reset the live session to a fresh runtime, dropping planning state. Extracted
 /// so `/clear` stays a one-token arm and `run_repl` remains under the line cap.
-fn handle_clear_command(
+pub(crate) fn handle_clear_command(
     state: &SessionShared,
     selection: &ProviderSelection,
     mode: &str,
@@ -194,7 +274,7 @@ pub(crate) enum LoopControl {
 
 /// `/save` from the REPL: persist the live session and report the path or the
 /// failure inline (a failed save is a status message, never an abort).
-async fn save_and_report(state: &SessionShared, runtime: &AgentRuntime) {
+pub(crate) async fn save_and_report(state: &SessionShared, runtime: &AgentRuntime) {
     match save_session_async(state, runtime.session()).await {
         Ok(path) => println!("session saved -> {}", path.display()),
         Err(error) => println!("failed to save session: {error}"),
@@ -502,7 +582,7 @@ pub(crate) async fn handle_bang_command(state: &SessionShared, mode: &str, input
 /// gates while honoring every knob of the active policy (preserve window,
 /// replay tail, tail budget, summary mode). Reports when the session is
 /// still too short to have anything to compact.
-fn force_compact(state: &SessionShared, runtime: &mut AgentRuntime) {
+pub(crate) fn force_compact(state: &SessionShared, runtime: &mut AgentRuntime) {
     let result = runtime.compact_now(runtime.compaction());
     // Archive before the next snapshot save (the compacted transcript is the
     // only other copy once the snapshot is rewritten).
@@ -520,7 +600,7 @@ fn force_compact(state: &SessionShared, runtime: &mut AgentRuntime) {
 
 /// List the shadow-git snapshots recorded for this project (§6 checkpoints).
 /// The listing is what `/restore` indexes into; newest snapshot is 1.
-fn handle_checkpoints_command() {
+pub(crate) fn handle_checkpoints_command() {
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {
@@ -707,7 +787,7 @@ fn handle_mode_command(
 /// is unreadable as a list entry) with the path after it. With a filter, only
 /// sessions whose topic contains it (case-insensitive) are shown, up to a
 /// larger cap since the point is narrowing a long list down.
-fn print_sessions_listing(filter: Option<&str>) {
+pub(crate) fn print_sessions_listing(filter: Option<&str>) {
     let sessions = list_sessions();
     if sessions.is_empty() {
         println!("no saved sessions found");
@@ -930,7 +1010,7 @@ fn handle_expand_command(state: &SessionShared, input: &str) {
 }
 
 /// Search saved conversation history (the `SQLite` store) for a text query.
-fn handle_search_command(input: &str) {
+pub(crate) fn handle_search_command(input: &str) {
     let query = input
         .strip_prefix("/search")
         .map(str::trim)
@@ -1979,7 +2059,7 @@ pub(crate) fn remember_note(home: &Path, text: &str) -> io::Result<bool> {
 }
 
 /// `/remember <note>`: persist a pitfall or preference the user asked to keep.
-fn handle_remember_command(input: &str) {
+pub(crate) fn handle_remember_command(input: &str) {
     let note = input.trim().strip_prefix("/remember").unwrap_or("").trim();
     if note.is_empty() {
         println!("usage: /remember <note>   (persist a durable pitfall or preference)");
@@ -2272,7 +2352,7 @@ async fn reorganize_memory(state: &SessionShared, runtime: &mut AgentRuntime) {
 
 /// `/web on|off|local` — 联网三态 (roadmap C-1). Rebuilds the runtime so the
 /// model sees the tool set change; memory and transcript are unaffected.
-fn handle_web_command(state: &SessionShared, input: &str) {
+pub(crate) fn handle_web_command(state: &SessionShared, input: &str) {
     let requested = input
         .strip_prefix("/web")
         .map(str::trim)
@@ -2298,7 +2378,7 @@ fn handle_web_command(state: &SessionShared, input: &str) {
 
 /// `/effort [none|low|medium|high|max]` — reasoning depth switch. Rebuilds the
 /// runtime; `none` turns thinking off (reasoning_effort cleared).
-fn handle_effort_command(
+pub(crate) fn handle_effort_command(
     state: &SessionShared,
     input: &str,
     selection: &mut ProviderSelection,
@@ -2369,7 +2449,7 @@ fn handle_effort_command(
 /// boundary without a runtime rebuild. `detailed` currently degrades to a
 /// brief deterministic digest; the model polish pass is planned but not yet
 /// implemented, and the command says so rather than promising it.
-fn handle_summary_command(input: &str) {
+pub(crate) fn handle_summary_command(input: &str) {
     use provider::config::{load_merged_settings, TurnSummaryMode};
 
     let requested = input
