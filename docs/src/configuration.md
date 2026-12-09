@@ -103,12 +103,14 @@ id = "deepseek-v4-flash"
 context_window = 1000000            # 可选；不确定就删掉这行，不要臆造
 price_in = 0.28                     # 可选；USD 每 1M tokens（输入），成对配置才显示成本
 price_out = 1.10                    # 可选；USD 每 1M tokens（输出）
+price_cache_read = 0.028            # 可选；缓存读/命中价，缺省回落 price_in 计全价
+price_cache_write = 0.28            # 可选；缓存写/创建价，缺省回落 price_in 计全价
 note = "reasoning"                  # 可选自由标签
 source = "user"                     # seed | user | discovered（seed 不会出现在此文件）
 last_seen = 1730000000              # 可选；最近记录/发现的 Unix 秒
 ```
 
-模型配置了成对的 `price_in`/`price_out` 时，回合末 usage 行追加成本估算：`ctx ▮▮▯▯ 38% 52K/138K · in/out/cache · $0.013 req / $0.21 session`。上下文占用取最后一次请求的实际计费输入（含缓存三项）对窗口的比例；`req` 是最近一次 API 请求的成本（工具循环一回合发多个请求，所以标签不是 turn），`session` 是累计口径；成本按全价口径估算（缓存折扣因厂商而异，不做臆测）。缺 `context_window` 无进度条只显绝对值，缺价格则整段省略。
+模型配置了成对的 `price_in`/`price_out` 时，回合末 usage 行追加成本估算：`ctx ▮▮▯▯ 38% 52K/138K · in/out/cache · $0.013 req / $0.21 session`。上下文占用取最后一次请求的实际计费输入（含缓存三项）对窗口的比例；`req` 是最近一次 API 请求的成本（工具循环一回合发多个请求，所以标签不是 turn），`session` 是累计口径；成本默认按全价口径估算（缓存折扣因厂商而异，不做臆测）：未配缓存价时三项输入全按 `price_in` 计。catalog 里可选配 `price_cache_read`（缓存读/命中价）与 `price_cache_write`（缓存写/创建价）后按三项拆分计价——未缓存输入按 `price_in`、缓存读按 `price_cache_read`、缓存写按 `price_cache_write`；只配一边时另一边回落 `price_in`。缺 `context_window` 无进度条只显绝对值，缺价格则整段省略。
 
 回合因输出上限被截断时（`[provider] max_tokens`），usage 行的 out 段变为 `out 4013/4096`，差多少一眼可见；未命中上限的回合保持 `out N`。TUI 状态栏同规则。
 
@@ -159,6 +161,7 @@ context_bar = true     # ctx 段：10 格 ▮▯ 进度条 + 百分比 + 绝对�
 cache_hit = true       # in/out/cache 命中明细
 cost = true            # 成对 price_in/price_out 时的 req/session 成本估算
 session_total = true   # session 累计用量
+icons = false          # 段标签换 glyph：↓/↑ 代替 in/out，↻ 代替 cache，Σ 代替 session，进度条去 ctx 字样
 ```
 
 四项的占用口径不同：进度条取最后一次请求的计费输入（事后真相），auto-compact 半窗阈值取 estimated-tokens（事前估计）；两数分叉是设计，不是 bug。

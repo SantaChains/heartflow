@@ -74,6 +74,13 @@ pub struct CatalogModel {
     pub price_in: Option<f64>,
     /// Display price, USD per 1M output tokens.
     pub price_out: Option<f64>,
+    /// Display price, USD per 1M cache-read (cache-hit) input tokens. When
+    /// unset the cost estimate charges cached input at `price_in` — the
+    /// honest full-price baseline instead of a guessed discount ratio.
+    pub price_cache_read: Option<f64>,
+    /// Display price, USD per 1M cache-creation (cache-write) input tokens.
+    /// Same fallback as `price_cache_read`.
+    pub price_cache_write: Option<f64>,
     /// Free-form tag (e.g. "reasoning", "vision", "free tier").
     pub note: Option<String>,
     pub source: ModelSource,
@@ -212,6 +219,8 @@ impl ProviderCatalog {
                 id: model_id.to_string(),
                 context_window,
                 price_in: None,
+                price_cache_read: None,
+                price_cache_write: None,
                 price_out: None,
                 note: None,
                 source,
@@ -257,6 +266,8 @@ impl ProviderCatalog {
                         context_window: u64_field(model_table, "context_window", source),
                         price_in: f64_field(model_table, "price_in", source),
                         price_out: f64_field(model_table, "price_out", source),
+                        price_cache_read: f64_field(model_table, "price_cache_read", source),
+                        price_cache_write: f64_field(model_table, "price_cache_write", source),
                         note: string_field(model_table, "note", source),
                         source: string_field(model_table, "source", source)
                             .and_then(|text| ModelSource::parse(&text))
@@ -314,6 +325,12 @@ impl ProviderCatalog {
                 if let Some(price) = model.price_out {
                     let _ = writeln!(out, "price_out = {price}");
                 }
+                if let Some(price) = model.price_cache_read {
+                    let _ = writeln!(out, "price_cache_read = {price}");
+                }
+                if let Some(price) = model.price_cache_write {
+                    let _ = writeln!(out, "price_cache_write = {price}");
+                }
                 if let Some(note) = &model.note {
                     let _ = writeln!(out, "note = {}", quote_toml_string(note));
                 }
@@ -346,6 +363,8 @@ fn seed_provider(
                 // Seed carries no prices: endpoints reprice constantly and a
                 // stale compiled-in number would mislead the usage line.
                 price_in: None,
+                price_cache_read: None,
+                price_cache_write: None,
                 price_out: None,
                 note: (*note).map(str::to_string),
                 source: ModelSource::Seed,

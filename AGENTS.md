@@ -159,9 +159,9 @@ REPL 补全不止命令名。/model 、/mode 、/open 后跟空格按命令弹�
 
 回合遥测与终端标记属于接口面的一部分。
 
-回合末 usage 行由以下段构成。ctx 段是 10 格 ▮▯ 进度条，对窗口取比例并给出余量。占用口径是最后一次请求的计费输入，含缓存三项，属事后真相。auto-compact 的 estimated-tokens 用半窗阈值，属事前估计。两者并存，是双口径，两数分叉是设计而非 bug，文档需保留这个说明。in/out/cache 段给出命中；provider 在输出上限截断该回合时（§24，`hit_output_ceiling` 分类）out 段变 `out N/上限`（plain 与 TUI 同规则，TUI 上限来自 selection）。session 段给出累计。成本估算仅在 price_in 与 price_out 成对时追加，显示 req/session；req 是最近一次请求，工具循环一回合发多个请求，故标签不是 turn。
+回合末 usage 行由以下段构成。ctx 段是 10 格 ▮▯ 进度条，对窗口取比例并给出余量。占用口径是最后一次请求的计费输入，含缓存三项，属事后真相。auto-compact 的 estimated-tokens 用半窗阈值，属事前估计。两者并存，是双口径，两数分叉是设计而非 bug，文档需保留这个说明。in/out/cache 段给出命中；provider 在输出上限截断该回合时（§24，`hit_output_ceiling` 分类）out 段变 `out N/上限`（plain 与 TUI 同规则，TUI 上限来自 selection）。session 段给出累计。成本估算仅在 price_in 与 price_out 成对时追加，显示 req/session；req 是最近一次请求，工具循环一回合发多个请求，故标签不是 turn。默认全价口径（缓存三项也按 price_in 计）；catalog 配了 price_cache_read / price_cache_write 后按三项拆分（未缓存×price_in + 缓存读×price_cache_read + 缓存写×price_cache_write），只配一边时另一边回落 price_in——默认回落保证未配置时与旧全价估算逐字节一致。
 
-各段由 config.toml [status] 四开关控制：context_bar、cache_hit、cost、session_total。热重载生效。
+各段由 config.toml [status] 五开关控制：context_bar、cache_hit、cost、session_total、icons。icons 开启后段标签换 glyph（↓ 代 in、↑ 代 out、↻ 代 cache、Σ 代 session，进度条去 ctx 字样），默认关（字面标签）。热重载生效。
 
 终端侧发 OSC 133。A 是提示符，B 与 C 是提交，D 是回合结束。B 提交、D 提交，一次提交恰一次 D，由 REPL 循环按 TurnOutcome.ok 发送，turn.rs 不发 D。
 
@@ -239,7 +239,7 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 
 ~/.heartflow/provider.toml（crates/provider/src/load.rs）是 provider 与模型目录，即已知宇宙的注册表，不是活动配置。它从不决定某回合打哪个端点，那由 config.toml 经 resolve_spec 与 materialize 选定。目录只服务 /model 状态行、补全下拉与 hf --provider NAME 的可选清单。
 
-目录三层合并：编译进二进制的国内常用 OpenAI 兼容供应商种子（default_catalog，永不落盘）、用户可编辑覆盖层、heartflow 自记层（hf models 发现记 source=discovered，/model 切换记 source=user）。表结构是 [providers.KEY] 的 protocol、base_url、api_key_env，以及 [[providers.KEY.models]] 的 id、context_window、price_in、price_out、note、source、last_seen。坏字段跳过并告警，文件缺失或损坏降级回种子，绝不阻断启动。只有用户层与发现层被原子回写，即 temp 加 rename。
+目录三层合并：编译进二进制的国内常用 OpenAI 兼容供应商种子（default_catalog，永不落盘）、用户可编辑覆盖层、heartflow 自记层（hf models 发现记 source=discovered，/model 切换记 source=user）。表结构是 [providers.KEY] 的 protocol、base_url、api_key_env，以及 [[providers.KEY.models]] 的 id、context_window、price_in、price_out、price_cache_read、price_cache_write、note、source、last_seen（缓存价可选，缺省回落 price_in 计全价）。坏字段跳过并告警，文件缺失或损坏降级回种子，绝不阻断启动。只有用户层与发现层被原子回写，即 temp 加 rename。
 
 种子含 context_window，因为错窗会错触发 compact 且有 env/config 覆盖链兜底；种子不含价格，因为 price_in 与 price_out 只能由用户写入，端点随时改价，编译进二进制的陈旧价格会误导成本段。成对价格才显示成本，缺失即降级省略。这是有意分级，勿补全。
 

@@ -481,7 +481,7 @@ pub(crate) fn usage_line(
     current: &TokenUsage,
     session: &TokenUsage,
     window_tokens: usize,
-    price: Option<(f64, f64)>,
+    price: Option<(f64, f64, Option<f64>, Option<f64>)>,
     status: StatusConfig,
     timing: TurnTiming,
     ceiling: Option<u32>,
@@ -499,39 +499,56 @@ pub(crate) fn usage_line(
     // `context_input_tokens` is the prompt size actually charged for last
     // request — the honest proxy for "how full is the window right now".
     let ctx = u64::from(current.context_input_tokens());
+    // `[status] icons = true` swaps the worded labels for the glyph ladder
+    // (§41: the bar reads as occupancy without its caption, arrows read as
+    // token flow, ↻ as reuse, Σ as a sum) — the same numbers, fewer cells.
+    let icons = status.icons_on();
+    let (in_label, out_label, cache_label, session_label) = if icons {
+        (
+            glyphs::TEL_IN,
+            glyphs::TEL_OUT,
+            glyphs::TEL_CACHE,
+            glyphs::TEL_SESSION,
+        )
+    } else {
+        ("in", "out", "cache", "session")
+    };
     let ctx_part = if window_tokens == 0 {
-        format!("ctx {}", humanize_tokens(ctx))
+        let label = if icons { "" } else { "ctx " };
+        format!("{label}{}", humanize_tokens(ctx))
     } else if status.context_bar_on() {
         let window = window_tokens as u64;
         let pct = (ctx.saturating_mul(100) / window.max(1)).min(100);
         let cells = usize::try_from(pct / 10).unwrap_or(10);
         let bar = "▮".repeat(cells) + &"▯".repeat(10 - cells);
+        let label = if icons { "" } else { "ctx " };
         format!(
-            "ctx {bar} {pct}% {}/{}",
+            "{label}{bar} {pct}% {}/{}",
             humanize_tokens(ctx),
             humanize_tokens(window)
         )
     } else {
         // Bar off: the segment keeps the absolute counts, drops bar and pct.
         format!(
-            "ctx {}/{}",
+            "{}{}/{}",
+            if icons { "" } else { "ctx " },
             humanize_tokens(ctx),
             humanize_tokens(window_tokens as u64)
         )
     };
     let out_part = match ceiling {
-        Some(cap) => format!("out {}/{}", current.output_tokens, cap),
-        None => format!("out {}", current.output_tokens),
+        Some(cap) => format!("{out_label} {}/{}", current.output_tokens, cap),
+        None => format!("{out_label} {}", current.output_tokens),
     };
     let mut segments = vec![
         ctx_part,
-        format!("in {} / {out_part}", current.input_tokens),
+        format!("{in_label} {} / {out_part}", current.input_tokens),
     ];
     if status.cache_hit_on() {
-        segments.push(format!("cache {hit}%"));
+        segments.push(format!("{cache_label} {hit}%"));
     }
     if status.session_total_on() {
-        segments.push(format!("session {}", session.total_tokens()));
+        segments.push(format!("{session_label} {}", session.total_tokens()));
     }
     if timing.turn_ms > 0 {
         let tools = if timing.tool_ms > 0 {
@@ -545,19 +562,15 @@ pub(crate) fn usage_line(
         segments.push(format!("ran {}", fmt_duration(timing.session_ms)));
     }
     if status.cost_on() {
-        if let Some((price_in, price_out)) = price {
-            let turn_cost = estimate_cost(
-                current.context_input_tokens(),
-                current.output_tokens,
-                price_in,
-                price_out,
-            );
-            let session_cost = estimate_cost(
-                session.context_input_tokens(),
-                session.output_tokens,
-                price_in,
-                price_out,
-            );
+        if let Some((price_in, price_out, price_cache_read, price_cache_write)) = price {
+            let sides = PriceSides {
+                input: price_in,
+                output: price_out,
+                cache_read: price_cache_read,
+                cache_write: price_cache_write,
+            };
+            let turn_cost = estimate_cost(current, &sides);
+            let session_cost = estimate_cost(session, &sides);
             segments.push(format!(
                 "{} req / {} session",
                 fmt_cost(turn_cost),
@@ -568,14 +581,37 @@ pub(crate) fn usage_line(
     format!("[{}]", segments.join(" · "))
 }
 
-/// Cost estimate at USD-per-Mtok prices, charging every input token (cached or
-/// not) at the input price: cache discounts differ per provider, and ignoring
-/// the discount is the honest baseline rather than a guessed ratio. The "req"
-/// label on the per-side segment is deliberate: `latest_turn` covers only the
-/// last API request of a turn (tool loops issue several), while "session" sums
-/// every request via the cumulative tracker.
-fn estimate_cost(context_input: u32, output: u32, price_in: f64, price_out: f64) -> f64 {
-    (u64::from(context_input) as f64 * price_in + u64::from(output) as f64 * price_out)
+/// The four USD-per-Mtok sides a cost estimate can charge, in catalog order.
+/// Unset cache sides fall back to `input` in the estimate — the honest
+/// full-price baseline rather than a guessed discount ratio.
+#[derive(Debug, Clone, Copy)]
+struct PriceSides {
+    input: f64,
+    output: f64,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+}
+
+/// Cost estimate at USD-per-Mtok [`PriceSides`]. The billed input
+/// (`context_input_tokens`, the sum of all three input axes) splits three
+/// ways: non-cached input at the input price, cache reads at the cache-read
+/// price, cache creations at the cache-write price — unset cache sides fall
+/// back to the input price, which reproduces the old full-price estimate
+/// exactly. The "req" label on the per-side segment is deliberate:
+/// `latest_turn` covers only the last API request of a turn (tool loops
+/// issue several), while "session" sums every request via the cumulative
+/// tracker.
+fn estimate_cost(usage: &TokenUsage, sides: &PriceSides) -> f64 {
+    let billed_input = u64::from(usage.context_input_tokens());
+    let uncached = billed_input
+        .saturating_sub(u64::from(usage.cache_read_input_tokens))
+        .saturating_sub(u64::from(usage.cache_creation_input_tokens));
+    let read_price = sides.cache_read.unwrap_or(sides.input);
+    let write_price = sides.cache_write.unwrap_or(sides.input);
+    (uncached as f64 * sides.input
+        + u64::from(usage.cache_read_input_tokens) as f64 * read_price
+        + u64::from(usage.cache_creation_input_tokens) as f64 * write_price
+        + u64::from(usage.output_tokens) as f64 * sides.output)
         / 1_000_000.0
 }
 

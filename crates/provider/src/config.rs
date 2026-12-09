@@ -281,6 +281,10 @@ pub struct StatusConfig {
     pub cost: Option<bool>,
     /// Session cumulative token total segment.
     pub session_total: Option<bool>,
+    /// Telemetry segment labels as glyphs (`↓ in`, `↑ out`, `↻ cache`,
+    /// `Σ session`, the ctx bar unlabeled) — a space-saving compact readout.
+    /// Off keeps the worded labels.
+    pub icons: Option<bool>,
 }
 
 impl StatusConfig {
@@ -294,7 +298,7 @@ impl StatusConfig {
         for key in status.keys() {
             if !matches!(
                 key.as_str(),
-                "context_bar" | "cache_hit" | "cost" | "session_total"
+                "context_bar" | "cache_hit" | "cost" | "session_total" | "icons"
             ) {
                 debug!(file = %source, field = %key, "unknown [status] field; ignored");
             }
@@ -304,6 +308,7 @@ impl StatusConfig {
             cache_hit: bool_field(status, "cache_hit", source),
             cost: bool_field(status, "cost", source),
             session_total: bool_field(status, "session_total", source),
+            icons: bool_field(status, "icons", source),
         }
     }
 
@@ -320,6 +325,9 @@ impl StatusConfig {
         }
         if source.session_total.is_some() {
             self.session_total = source.session_total;
+        }
+        if source.icons.is_some() {
+            self.icons = source.icons;
         }
     }
 
@@ -345,6 +353,13 @@ impl StatusConfig {
     #[must_use]
     pub fn session_total_on(&self) -> bool {
         self.session_total.unwrap_or(true)
+    }
+
+    /// Glyph labels are opt-in: an absent key keeps the worded labels (the
+    /// historical readout).
+    #[must_use]
+    pub fn icons_on(&self) -> bool {
+        self.icons.unwrap_or(false)
     }
 
     /// Whether any segment would render; false means the whole line is empty.

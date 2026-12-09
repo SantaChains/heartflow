@@ -1964,14 +1964,16 @@ pub(crate) fn humanize_tokens(tokens: u64) -> String {
     }
 }
 
-/// USD-per-Mtok (in, out) for the active model, looked up in the catalog by
-/// host match for profile selections. Both prices must be set for a cost
-/// segment to display (half a price would imply the other side is free); the
+/// USD-per-Mtok (in, out, optional cache-read, optional cache-write) for the
+/// active model, looked up in the catalog by host match for profile
+/// selections. Both base prices must be set for a cost segment to display
+/// (half a price would imply the other side is free); the cache sides stay
+/// optional and fall back to the input price in the estimate. The
 /// env-Anthropic path has no catalog key, so it never shows cost.
 pub(crate) fn active_model_price(
     selection: &ProviderSelection,
     catalog: &ProviderCatalog,
-) -> Option<(f64, f64)> {
+) -> Option<(f64, f64, Option<f64>, Option<f64>)> {
     let provider = match selection {
         ProviderSelection::Profile(profile) => catalog.provider_by_host(&profile.base_url)?,
         ProviderSelection::Env { .. } => return None,
@@ -1980,7 +1982,12 @@ pub(crate) fn active_model_price(
         .models
         .iter()
         .find(|model| model.id == selection.model())?;
-    Some((model.price_in?, model.price_out?))
+    Some((
+        model.price_in?,
+        model.price_out?,
+        model.price_cache_read,
+        model.price_cache_write,
+    ))
 }
 
 /// Permission modes exposed to `/mode`, ordered from most to least restrictive.
@@ -3322,6 +3329,46 @@ mod tests {
         );
     }
 
+    /// `[status] icons = true`: the worded labels swap for the glyph ladder —
+    /// same numbers, fewer cells. Off keeps the worded readout byte-for-byte.
+    #[test]
+    fn usage_line_icon_labels_compact_the_readout() {
+        use super::{usage_line, TurnTiming};
+        use provider::StatusConfig;
+        use runtime::TokenUsage;
+        let current = TokenUsage {
+            input_tokens: 2800,
+            output_tokens: 120,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 8400,
+        };
+        let session = TokenUsage {
+            input_tokens: 50_000,
+            output_tokens: 900,
+            cache_creation_input_tokens: 200,
+            cache_read_input_tokens: 120_000,
+        };
+        let icons = StatusConfig {
+            icons: Some(true),
+            ..StatusConfig::default()
+        };
+        // hit = 8400 / (2800 + 8400) = 75%; session total 171100 — the same
+        // figures as the worded test, glyphs instead of labels, and the bar
+        // carries no "ctx" caption. 11200/131072 = 8%, zero filled cells.
+        assert_eq!(
+            usage_line(
+                &current,
+                &session,
+                131_072,
+                None,
+                icons,
+                TurnTiming::default(),
+                None
+            ),
+            "[▯▯▯▯▯▯▯▯▯▯ 8% 11K/131K · ↓ 2800 / ↑ 120 · ↻ 75% · Σ 171100]"
+        );
+    }
+
     /// §24 P2: a ceiling-capped turn renders `out N/ceiling` so the shortfall
     /// is readable at a glance; `None` keeps the plain `out N`.
     #[test]
@@ -3413,7 +3460,7 @@ mod tests {
             &current,
             &session,
             0,
-            Some((0.28, 1.10)),
+            Some((0.28, 1.10, None, None)),
             StatusConfig::default(),
             TurnTiming::default(),
             None,
@@ -3430,7 +3477,7 @@ mod tests {
             &tiny,
             &tiny,
             0,
-            Some((0.28, 1.10)),
+            Some((0.28, 1.10, None, None)),
             StatusConfig::default(),
             TurnTiming::default(),
             None,
@@ -3446,6 +3493,51 @@ mod tests {
             None
         )
         .contains('$'));
+    }
+
+    /// Cache pricing: configured cache sides split the billed input three
+    /// ways; unset cache sides fall back to the input price and reproduce the
+    /// old full-price estimate exactly.
+    #[test]
+    fn usage_line_cost_honors_cache_prices() {
+        use super::{usage_line, TurnTiming};
+        use provider::StatusConfig;
+        use runtime::TokenUsage;
+        // 1M billed input = 700K uncached + 200K cache-read + 100K cache-write.
+        let current = TokenUsage {
+            input_tokens: 700_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: 100_000,
+            cache_read_input_tokens: 200_000,
+        };
+        let no_cache_prices = usage_line(
+            &current,
+            &TokenUsage::default(),
+            0,
+            Some((0.28, 1.10, None, None)),
+            StatusConfig::default(),
+            TurnTiming::default(),
+            None,
+        );
+        // All input at $0.28: exactly 1M x 0.28 / 1M = $0.28.
+        assert!(no_cache_prices.contains("$0.28 req"), "{no_cache_prices}");
+        // Cache sides at DeepSeek-ish discounts: 0.7x0.28 + 0.2x0.028 + 0.1x0.28
+        // = 0.196 + 0.0056 + 0.028 = $0.2296 → rendered $0.23 at the >=1-cent
+        // two-decimal precision.
+        let discounted = usage_line(
+            &current,
+            &TokenUsage::default(),
+            0,
+            Some((0.28, 1.10, Some(0.028), Some(0.28))),
+            StatusConfig::default(),
+            TurnTiming::default(),
+            None,
+        );
+        assert!(discounted.contains("$0.23 req"), "{discounted}");
+        assert!(
+            !discounted.contains("$0.28 req"),
+            "configured cache prices must change the estimate: {discounted}"
+        );
     }
 
     #[test]
@@ -3471,6 +3563,7 @@ mod tests {
                 cache_hit: Some(cache_hit),
                 cost: Some(cost),
                 session_total: Some(session_total),
+                icons: None,
             };
 
         // Bar off: the ctx segment keeps absolute counts, drops bar and pct.
@@ -3519,7 +3612,7 @@ mod tests {
             &current,
             &session,
             0,
-            Some((0.28, 1.10)),
+            Some((0.28, 1.10, None, None)),
             toggles(true, true, false, true),
             TurnTiming::default(),
             None,
@@ -3531,7 +3624,7 @@ mod tests {
             &current,
             &session,
             128_000,
-            Some((0.28, 1.10)),
+            Some((0.28, 1.10, None, None)),
             toggles(false, false, false, false),
             TurnTiming::default(),
             None,
@@ -3558,6 +3651,8 @@ mod tests {
             context_window: Some(131_072),
             price_in: Some(0.28),
             price_out: None, // half-priced: no cost segment
+            price_cache_read: None,
+            price_cache_write: None,
             note: None,
             source: ModelSource::User,
             last_seen: None,

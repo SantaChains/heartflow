@@ -679,6 +679,13 @@ pub mod glyphs {
     pub const STOPPED: &str = "■";
     /// Heading level-2 left bar (§39 document-style ladder).
     pub const HEADING_BAR: &str = "▌ ";
+    /// Telemetry glyphs (`[status] icons = true`): tokens in (a request
+    /// download), tokens out (a reply upload), cache hit, session cumulative.
+    /// Arrows read as flow direction; the circle-arrow as reuse; Σ as a sum.
+    pub const TEL_IN: &str = "↓";
+    pub const TEL_OUT: &str = "↑";
+    pub const TEL_CACHE: &str = "↻";
+    pub const TEL_SESSION: &str = "Σ";
     /// Table grid, light box drawing: corners, tees, cross and the two edges.
     /// Kept here so the grid is one typographic decision alongside the code
     /// fence and rule marks above.
