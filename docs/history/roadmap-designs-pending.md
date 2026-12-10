@@ -573,6 +573,29 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 
 批次划分：批次一 = 缺陷 1+2（provider/config.rs 预算链 + adapter.rs 空流回落 + runtime tool_result 文案，夹具四组：半截 tool_use+length、空流 SSE、非流重试、预算三态）；批次二 = 缺陷 3（单点文案 + 断言）。两批均不动流式事件线型与 cassette 兼容性。
 
+### 46. 会话链显示重构：用户消息块 / 思考标题 / 工具智能折叠（2026-12-10 用户实证 + pi/omp 调研，未落地）
+
+**问题实证**（用户原话：对话链上没有用户消息，没有思考标题，全是运行时的工具调用）：
+
+- `crates/cli/src/tui/fold.rs:9-31`：会话链渲染模型 `Item` 仅 `Line`/`Thinking`/`Tool` 三型——**没有 User 条目类型**，用户消息不进会话链（loop_tests.rs:411-435 只断言 transcript_len>0，输入框提交是否进 transcript 未覆盖）。这是「看不到自己说的话」的根因。
+- `fold.rs:75-145`：`Thinking` 固定渲染 `· thinking...`——无标题、无耗时、无首句摘要；`Tool` 渲染为 `· name done...` 单行累积，无三态、无结果预览、无语义截断。多回合探路任务下满屏 `· bash done...`，信息量为零。
+
+**对标调研**（2026-12-10 浅克隆 %TEMP%\ref-pi、%TEMP%\ref-omp 留存）：
+
+- pi（badlogic/pi-mono，packages/coding-agent/src）：用户消息 = 整块背景色 markdown 块（user-message.ts，块间内置 spacer）；思考 = 连续块并 run，流式斜体 muted 全文，完成默认折叠单行 "Thinking..."，逐 run 记忆展开状态（assistant-message.ts thinkingVisibilityOverrides）；工具 = 单行 bold 工具名+参数（timeout 作 muted 后缀），整块背景三态染色 pending/success/error，结果默认预览 keep:end（bash 保尾 5 行、通用保前 10 行）+ "(N more lines, ctrl+o to expand)"，partial 更新 100ms 节流；diff 红/绿行 + 行内 token 反色；布局 = 会话区 follow:end，运行状态嵌输入框上边框不占行（interactive-mode.ts embedWorkingStatus）；主题集中 token 表，无图标用粗体做层级。
+- omp（JanDeDobbeleer/oh-my-posh，纯 prompt 引擎）：可借鉴其宽度与截断算法——terminal/width.go runeCells 三档 0/1/2 cell（Mn/Me/Cf=0、EastAsianWide=2，自实现全码点验证）；path 截断 getAgnosterMaxWidth 父目录逐个换 ".." → 丢前缀 → 尾省略号；Run 承载逐段颜色。
+
+**设计**（ratatui，四批）：
+
+1. **User 条目型**：`Item` 增 `User` 变体，输入框提交即入 transcript；渲染 = 整块主题背景色（keymap/theme 可调 token）+ markdown 管线复用 + 块前空行；多行/引用原样保真。fold.rs 三档详略投影把 User 永远保留（不参与折叠）。
+2. **Thinking 标题化**：流式期间斜体 muted 全文展开；`ThinkingEnd`（或 run 关闭）时折叠为单行标题「思考 · Ns · 首句截断 40 cell」（首句摘要比纯 "Thinking..." 信息量大；耗时来自 thinking run 的首尾时间戳，runtime 已有计时基建）。逐 run 记忆展开状态；折叠层三档投影中 mid 档显示标题、low 档并入计数。宽字符按 unicode-width + omp 三档规则（Cf/ combining = 0 cell）。
+3. **Tool 智能折叠**：单行 = bold 工具名 + 参数语义摘要（bash 原样命令 + 时长 muted 后缀、read/edit 显示路径按 omp 式父目录折叠截断、grep 显示 pattern+命中数）；三态整行染色（running/pending、success、error，error 常显不折叠）；结果预览 keep:end N 行 + "(N more lines, ctrl+o)"，键位展开（项目键位规范避开常用冲突键）；连续同类调用折叠为计数行——与既有渲染层三档详略投影合并（折叠状态无损、切档不丢内容，现状保留）；partial 更新 100ms 节流防高频重绘。
+4. **可选**：运行状态嵌入输入框上边框（省一行，pi 式）；视口已有 visible_window 虚拟化，补 follow:end 边界（用户上滚即停跟随、回底恢复）。
+
+**故意不做**：图标/Nerd Font 字形（终端字体依赖不可控，粗体+颜色做层级）；鼠标点击展开（键盘为主）；OSC133 块级定位（已有全链路 OSC133）。
+
+**测试与验收**：fold.rs 单测——User 进链断言、Thinking 标题含耗时与首句、keep:end 预览行数、同类计数折叠、宽字符 cell 计算（中文/emoji/零宽三组）；TUI 快照——探路任务回放（连发 6 个 bash）后链上应见「用户块 → 思考标题 → 6 行工具摘要」，而非满屏 done。真机验收场景即 2026-12-10 会话 1796892796422-28896 的探路流。
+
 ### 25. 系统提示词 v2：信任边界、完成判据与注意力预算（2026-11-28 复盘 + 网络调研，未落地）
 
 **问题来源**：`doc/会话.md` 是对当前内置提示词的一次自评，逐条对应 `crates/runtime/src/prompt.rs:584-648`。它指出的不是“措辞不好”，而是五个结构性缺口；其中前三个会直接改变行为。
