@@ -1,13 +1,13 @@
 name: Release
 
-# heartflow 自动发布,三段式:plan(dry) → publish → windows-zip(便携包,随每次发布) + linux-gnu(tar.gz)
+# heartflow 自动发布,三段式:plan(dry) → publish → windows-zip ‖ linux-gnu 并行 → checksums 聚合
 #   - 零 Node:版本计算/CHANGELOG/Release 全部走 scripts/release.sh + git-cliff,本地可先行验证省 Actions
 #   - 语义:feat→minor、fix→patch;!/BREAKING CHANGE 也只进 minor,中间位 0..99 用尽(99→100)才升 major;chore 等 push 在 plan 秒级短路
-#   - Windows amd64 便携 zip(hf.exe 置于压缩包根 + sha256)上传到 Release;§21 V1 起资产名双写:
-#     旧名 heartflow-<v>-win-amd64.zip(既有链接/缓存兼容) + 新名 heartflow-<v>-x86_64-pc-windows-msvc.zip
-#     (Rust target triple,mise/aqua/cargo-binstall 零配置识别),内容相同;bucket manifest 已切新名。
-#   - Linux x86_64 tar.gz(hf 置于压缩包根,gnu 目标,全 rustls 无 openssl 依赖)随每次发布产出,
-#     命名 heartflow-<v>-x86_64-unknown-linux-gnu.tar.gz;SHA256SUMS.txt 由 linux job 聚合全部资产生成。
+#   - 依赖图:两个平台 job 只依赖 plan+publish(checkout release tag 保证构建内容与 tag 严格一致),
+#     并行构建后由 checksums job 聚合 SHA256SUMS.txt(单一写入者)。总时长 ≈ plan + publish + max(两平台)。
+#   - Windows amd64 便携 zip(hf.exe 置于压缩包根 + sha256);Linux x86_64 tar.gz(hf 置根,gnu 目标,全 rustls)。
+#     资产名一律 Rust target triple:heartflow-<v>-x86_64-pc-windows-msvc.zip / heartflow-<v>-x86_64-unknown-linux-gnu.tar.gz
+#     (§21 V1 双写期已结束:旧名 win-amd64 于 2026-12-10 起下线,不再随新版本产出)
 #   - 并用 actions/attest-build-provenance 签发 SLSA/in-toto 构建溯源(id-token: write)
 #   - bucket manifest 由 windows-zip job 直接写真实 version/url/hash(CI 单一写入者,无外部 autoupdate 机器人)
 #   - 本链只做"发版":不跑 fmt/clippy/test,不做任何代码风格检查。风格与测试由作者在
@@ -148,37 +148,31 @@ jobs:
           # 一律显示 0.0.0.0。build.rs 只在显式设此变量时把该失败当致命错误。
           HF_REQUIRE_WINRES: "1"
         run: cargo build --release -p heartflow --target x86_64-pc-windows-msvc
-      - name: pack zip + sha256（§21 V1 双写：旧名 + target-triple 新名，同内容两份名）
+      - name: pack zip + sha256（资产名一律 target triple,旧名已下线）
         id: pack
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $v = ("${{ needs.plan.outputs.tag }}" -replace "^v", "")
-          $legacy = "heartflow-$v-win-amd64.zip"
-          $triple = "heartflow-$v-x86_64-pc-windows-msvc.zip"
+          $name = "heartflow-$v-x86_64-pc-windows-msvc.zip"
           # hf.exe 置于压缩包根目录,scoop 解包后直接挂 bin;sha256 文件供 manifest 校验
-          Compress-Archive -Path "target\x86_64-pc-windows-msvc\release\hf.exe" -DestinationPath $legacy -Force
-          Copy-Item $legacy $triple
-          foreach ($name in @($legacy, $triple)) {
-            $sha = (Get-FileHash $name -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$sha  $name" | Set-Content "$name.sha256" -Encoding ascii
-          }
-          "sha=$((Get-FileHash $triple -Algorithm SHA256).Hash.ToLowerInvariant())" >> $Env:GITHUB_OUTPUT
-      - name: upload zips + sha256 to release
+          Compress-Archive -Path "target\x86_64-pc-windows-msvc\release\hf.exe" -DestinationPath $name -Force
+          $sha = (Get-FileHash $name -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $name" | Set-Content "$name.sha256" -Encoding ascii
+          "sha=$sha" >> $Env:GITHUB_OUTPUT
+      - name: upload zip + sha256 to release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           $v = ("${{ needs.plan.outputs.tag }}" -replace "^v", "")
-          $legacy = "heartflow-$v-win-amd64.zip"
-          $triple = "heartflow-$v-x86_64-pc-windows-msvc.zip"
-          gh release upload "${{ needs.plan.outputs.tag }}" $legacy "$legacy.sha256" $triple "$triple.sha256" --clobber
+          $name = "heartflow-$v-x86_64-pc-windows-msvc.zip"
+          gh release upload "${{ needs.plan.outputs.tag }}" $name "$name.sha256" --clobber
       - name: attest build provenance (SLSA/in-toto)
-        # Binds the zips (both names) to this repo + commit + runner via an
-        # OIDC-signed provenance statement, so consumers can verify the binary
-        # was built by this pipeline rather than merely that its hash matches
-        # the manifest.
+        # Binds the zip to this repo + commit + runner via an OIDC-signed
+        # provenance statement, so consumers can verify the binary was built by
+        # this pipeline rather than merely that its hash matches the manifest.
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: heartflow-*.zip
@@ -218,8 +212,8 @@ jobs:
     name: linux-x86_64 tar.gz(gnu 目标,§21 V2 第一格)
     # Linux x86_64 便携 tar.gz:hf 置于压缩包根,mise/aqua 按 target-triple 资产名零配置识别。
     # 依赖链全 rustls(libssl 无关),ubuntu runner 直接构建 gnu 目标无需额外系统包。
-    # 排在 windows-zip 之后:SHA256SUMS.txt 聚合两个平台的全部资产,一次写全(单一写入者)。
-    needs: [plan, windows-zip]
+    # 与 windows-zip 并行(都只等 plan+tag),SHA256SUMS 聚合在独立 checksums job。
+    needs: [plan]
     if: needs.plan.outputs.released == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -279,10 +273,20 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: heartflow-*-linux-gnu.tar.gz
-      - name: publish SHA256SUMS manifest(聚合全部资产)
-        # Tooling-consumable checksum manifest (`sha256sum` format): 从 Release
-        # 下载各资产的逐项 .sha256 拼成单一清单,再上传。SHA256SUMS.txt 不匹配
-        # `*.sha256` 通配(结尾是 .txt),幂等重跑不会把自己拼进去。
+
+  checksums:
+    name: SHA256SUMS.txt 聚合(单一写入者)
+    # 两平台并行完成后,从 Release 下载各资产的逐项 .sha256 拼成单一工具可消费清单。
+    # SHA256SUMS.txt 不匹配 `*.sha256` 通配(结尾是 .txt),幂等重跑不会把自己拼进去。
+    # plan 需显式进 needs:needs.outputs 只对直接依赖可见,transitive 不传。
+    needs: [plan, windows-zip, linux-gnu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: aggregate checksums and upload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.plan.outputs.tag }}
