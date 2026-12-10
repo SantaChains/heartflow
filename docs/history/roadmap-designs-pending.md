@@ -603,6 +603,13 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 
 **测试与验收**：fold.rs 单测——User 进链断言、Thinking 标题含耗时与首句、keep:end 预览行数、同类计数折叠、宽字符 cell 计算（中文/emoji/零宽三组）；TUI 快照——探路任务回放（连发 6 个 bash）后链上应见「用户块 → 思考标题 → 6 行工具摘要」，而非满屏 done。真机验收场景即 2026-12-10 会话 1796892796422-28896 的探路流。
 
+**批次 1-3 落地（2026-12-10）**：
+
+1. **User 条目型**：`Item::User{text}`——渲染 = 空行 spacer + 共享 markdown 管线投影 + 每 span 叠 `theme.user_bg()` 底色 + 首行 `❯` gutter。**实现偏差记录**：pi 的整行背景（补空格到终端宽）在宽度无关的 memoized 投影架构下不可做（render_items 不知道终端宽），降级为 span 级底色——块止于文字尽头，视觉分层保留。theme 加 `user_bg` token（Kurosawa 夜靛 #1c263e / Dracula selection / 浅色终端自动换浅雾 LIGHT_USER_BG，theme.toml 可覆盖）。三提交点（route_submission 直发与 queued、submit_steer 的 steering）全部产 User 块，queued/steering 的状态语义移到状态行，不再拼进回显文本；slash 命令回显保持 Line（命令不是对话内容）。永不折叠（is_process=false）。
+2. **Thinking 标题化**：`Item::Thinking` 加 `duration_ms`（ThinkingDelta 首到即记 Instant，flush_assistant 结算）；折叠行变 `· thinking · 首句gist · 3.1s · ▸ N lines`——gist 用 first_gist（首非空行，unicode-width 40 cell CJK 安全截断加省略号）。
+3. **Tool 语义摘要 + keep:end**：`Item::Tool` 加 `summary`（ToolUse 事件经 tool_summary 按工具名取语义字段：bash=command、read/write/edit/apply_patch/search_files=path、grep=gpattern 优先、glob=pattern、web_fetch=url、web_search/session_search=query；60 cell 截断，坏 JSON/未知工具=空摘要退化为裸名）；running_tool 槽升为 `(name, summary)`，render.rs 的 running banner 同带摘要；折叠行变 `· bash · cargo test -p heartflow done (1.2s) · ▸ N more lines`。**keep:end 预览**：折叠态显示尾 3 行（失败原因在尾部，正是裸 hint 藏掉的部分），hint 改 `▸ N more lines`（N=隐藏数）。**裁剪两项（与设计的偏差记录）**：①running 三态染色不做独立条目——hf 是结果后上屏（pi 是 ToolUse 即上屏），running 态由状态行 banner 承担，架构不同不硬抄；②同类计数折叠留位——合并破坏逐条时长与错误染色，收益不明。
+4. 测试：user_submission_renders_as_a_tinted_block（spacer/gutter/多行保真/底色/永不折叠）、queued_submit_lands_as_a_user_block、first_gist 三组（空/短/CJK 截断）、thinking_marker_carries_gist_and_duration、tool_summary 语义字段六例+截断+退化、long_tool_output 与 zero_tool_inline_lines 按 keep:end 新语义更新（折叠行数 1→4、hint 改 more lines）。全仓 1234+ 绿。
+
 ### 25. 系统提示词 v2：信任边界、完成判据与注意力预算（2026-11-28 复盘 + 网络调研，未落地）
 
 **问题来源**：`doc/会话.md` 是对当前内置提示词的一次自评，逐条对应 `crates/runtime/src/prompt.rs:584-648`。它指出的不是“措辞不好”，而是五个结构性缺口；其中前三个会直接改变行为。

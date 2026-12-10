@@ -118,7 +118,7 @@ permission_policy_for_mode_in（permissions.rs:58）的归一化白名单覆盖 
 
 REPL 循环在 crates/cli/src/main.rs，slash 分发在 crates/cli/src/slash.rs。
 
-回合 dock（§35 P0 + §39 v2，crates/cli/src/dock.rs）：真机 TTY 上回合不再独占终端——四行内嵌视口（空行间隔/横线+状态行/输入行/提示行，`DockLayout` 按 settings 旋钮收缩为 2–4 行）钉在底部；回合输出经 **DECSTBM 滚动区域**插入 dock 上方的历史区（codex insert_history 机制，csi() 裸序列），dock 行从机制上不可写——v1 的锚点自愈逐行写已返工废除（同位覆盖 bug：块首行即标题被删）。`turn.rs` 的 Sink Plain/Dock 双投影，print 点全收敛。thinking 计数：dock 隐藏 raw 思考流（fold_thinking 的默认姿态），状态行显示 thinking 字符量（`add_thinking` 千位节流重绘）。回合内 Enter 入队（loop 顶 `deliver_queued_injection` 逐条投递）、Ctrl+S steer（SteerMailbox，未消费的回合后降级入队）、键位走 keymap 可重绑、Ctrl+C 恒中断；`/` 开头的行被截留进 `captured`，回合后进 `held_backlog`（FIFO，loop 顶每迭代出队一条）重走完整 dispatch，命令永不进提示队列，且先于 autopilot 的下一回合。权限提示（DockedPrompter）与 ask_user（interact.rs 经 ACTIVE_DOCK 槽位）各自挂起 dock（停读键线程、退 raw、抹视口）再恢复。管道与测试自动回落 plain 路径（dock_available 双流 TTY 才启用）；dock 建立失败也回落 plain；`[settings] dock_enabled=false` 同样回落（dock_hints/dock_status 收行，走 settings.toml 两层覆盖与热重载）。11 处 `run_turn_interactive` 调用点显式传 `DockEnv`（model/jobs/captured 三槽）。折叠（Ctrl+O/工具组 Disclosure）是 §39 留位设计，沿 §32 合流，未实现。
+回合 dock（§35 P0 + §39 v2，crates/cli/src/dock.rs）：真机 TTY 上回合不再独占终端——四行内嵌视口（空行间隔/横线+状态行/输入行/提示行，`DockLayout` 按 settings 旋钮收缩为 2–4 行）钉在底部；回合输出经 **DECSTBM 滚动区域**插入 dock 上方的历史区（codex insert_history 机制，csi() 裸序列），dock 行从机制上不可写——v1 的锚点自愈逐行写已返工废除（同位覆盖 bug：块首行即标题被删）。`turn.rs` 的 Sink Plain/Dock 双投影，print 点全收敛。thinking 计数：dock 隐藏 raw 思考流（fold_thinking 的默认姿态），状态行显示 thinking 字符量（`add_thinking` 千位节流重绘）。回合内 Enter 入队（loop 顶 `deliver_queued_injection` 逐条投递）、Ctrl+S steer（SteerMailbox，未消费的回合后降级入队）、键位走 keymap 可重绑、Ctrl+C 恒中断；`/` 开头的行被截留进 `captured`，回合后进 `held_backlog`（FIFO，loop 顶每迭代出队一条）重走完整 dispatch，命令永不进提示队列，且先于 autopilot 的下一回合。权限提示（DockedPrompter）与 ask_user（interact.rs 经 ACTIVE_DOCK 槽位）各自挂起 dock（停读键线程、退 raw、抹视口）再恢复。管道与测试自动回落 plain 路径（dock_available 双流 TTY 才启用）；dock 建立失败也回落 plain；`[settings] dock_enabled=false` 同样回落（dock_hints/dock_status 收行，走 settings.toml 两层覆盖与热重载）。11 处 `run_turn_interactive` 调用点显式传 `DockEnv`（model/jobs/captured 三槽）。折叠（Ctrl+O/工具组 Disclosure）是 §39 留位设计，沿 §32 合流，未实现。TUI 会话链投影（§46，fold.rs Item）：用户提交是 tinted 块（theme user_bg 底色+markdown 管线+❯ gutter，多行保真，永不折叠），thinking 折叠行带首句 gist（40 cell CJK 安全截断）与流式墙钟时长，工具折叠行带调用语义摘要（tool_summary 按 name 取字段：bash 命令/read 路径/grep pattern/web url，60 cell）与 keep:end 尾 3 行预览（hint 计数隐藏行数）；running 态由状态行承担（render.rs 的 running banner 同带摘要），同类计数折叠留位未做。
 
 可用命令如下。
 
@@ -235,7 +235,7 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 
 [mcp.servers.NAME] 字段：command、args、env、url、headers（值支持 ${VAR} 展开）、bearer_token_env、read_only。url 与 command 二选一，两者皆缺则跳过并告警。url 存在即走 Streamable-HTTP/SSE，见 crates/cli/src/config.rs:12-29 与 :55-110。
 
-[theme] 字段：heading、accent、muted、success、error，可选 emphasis、strong、inline_code、link、quote。用户层 ~/.heartflow/theme.toml 与项目层 .heartflow/theme.toml 逐项覆盖，加载器是 crates/cli/src/theme.rs 的 theme_file_paths。
+[theme] 字段：heading、accent、muted、success、error，可选 emphasis、strong、inline_code、link、quote、user_bg（§46 会话链用户消息块底色，浅色终端适配自动换浅雾）。用户层 ~/.heartflow/theme.toml 与项目层 .heartflow/theme.toml 逐项覆盖，加载器是 crates/cli/src/theme.rs 的 theme_file_paths。
 
 [keymap] 把动作名映射到键串或键串数组。动作包括 submit、steer_submit、interrupt、escape、toggle_fold、scroll_up、scroll_down、guide、queue_panel、next_section、prev_section、new_section、help。steer_submit 默认 Ctrl+S，回合运行中把输入注入在飞回合（§11.2 Steer），空闲时等同 submit。queue_panel 默认 Ctrl+Q，待发队列编辑面板，支持选择、取出回炉、撤条、重排、改派 lane（§11.1 P-C）。空数组解绑，键回落编辑器。ctrl、alt、super 参与匹配，shift 忽略，字符大小写不敏感。同 theme 两层逐动作覆盖，见 crates/cli/src/keymap.rs。
 

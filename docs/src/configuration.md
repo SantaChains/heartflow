@@ -128,6 +128,7 @@ muted = "#e8b44a"        # 次要文本（增量、空闲提示，金箔）
 success = "#8fbf6a"      # 完成（苔）
 error = "#e14b63"        # 失败（绯）
 # 其余可选：emphasis / strong / inline_code / link / quote
+user_bg = "#1c263e"  # 会话链用户消息块的底色（§46，浅色终端自动换浅雾）
 ```
 
 ## 键位（keymap.toml）
