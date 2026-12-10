@@ -1649,6 +1649,14 @@ P0 = `git_status_scope` + 可观测性（小批：一个 flag、一个呈现面�
 - `session/set_mode` 保留并存（过渡期协议允许），标 deprecated 注释。
 - 验收：harness 断言 configOptions 声明与 set 往返；Zed UI 出现选择器且切换后 usage 行模型段变化（真机抽验）。
 
+**批次 B（P0 中批）：Config Options / model_config（G-ACP1+G-ACP2）——已落地（2026-12-09）**
+
+- **前置评估结论**：SDK 5.7.0 的 **v1 面已全支持**——`session/set_config_option` 方法注册在 v1 requests（schema 1.23.1），`NewSessionResponse`/`LoadSessionResponse` 均带 `configOptions` 字段；无需 v2 迁移，开 `unstable_session_options` feature（纯编译门，空实现）即可。
+- **声明三组选择器**（`session_config_options`）：`model_config` 类目 Model=模型下拉（catalog 当前 provider 模型列表动态生成，仅 Profile selection——env-anthropic 无目录无 effort 旋钮，只声明 web）；ThoughtLevel=effort 五档；web 三态（Other 类目）。current value 标当前值，客户端 UI 直接渲染。
+- **应用**（`apply_config_option`）：model/effort 改会话 selection 并经 `rebuild_session_runtime` 重建会话 runtime（transcript 与 session id 保留——同 /clear 路径），**会话级永不持久化**（被驱动会话不污染 provider.toml/config.toml，持久化仍走终端 /model）；model 宽容语义同终端 /model（catalog 外 id 也接受）；effort 校验五档枚举；web 翻 tool_exec 原子量下回合生效。`session/set_mode` 保留并存（权限模式走既有通道）。
+- **wire 契约**：响应即刷新——`SetSessionConfigOptionResponse` 携带全量刷新后的 configOptions，客户端 UI 原地更新；ValueId fallback 允许 value 为裸字符串 id。
+- **测试**：harness `config_options_declared_and_applied_over_the_wire`——声明断言（三 id 齐）/set effort=max → /effort 命令回读 max（应用可见）/set model=deepseek-v4-pro ok/未知 configId 报 JSON-RPC 错；附带修复批次 A 测试漏读公告行的次序问题。cli 443 全绿；fmt/clippy/panic 预算全过。Zed/JetBrains UI 下拉真实渲染待真机抽验。
+
 **批次 C（P1）：模式反向通知 + mcpServers + ask_user 三件（G-ACP4/5/9）**
 - `current_mode_update`：hf 侧模式变化（含 set_mode 与内部变更）反向通知客户端。
 - `mcpServers`（session/new 入参）：客户端声明的 MCP server 接进 McpToolset（与项目 config 合并去重，read_only 标记沿用；§27 deferred 机制天然承接超量）。

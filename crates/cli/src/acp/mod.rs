@@ -24,13 +24,15 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
     PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionId, SessionMode, SessionModeState, SessionNotification,
-    SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent,
-    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    UnstructuredCommandInput,
+    RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent, ToolCall,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, ConnectTo, Lines, Responder, V1};
+use provider::ProviderCatalog;
 use runtime::{PermissionPromptDecision, PermissionPrompter, PermissionRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -58,16 +60,18 @@ struct AcpSession {
 
 /// Commands the connection side may send to the hf thread.
 enum HfCommand {
-    /// Create a session rooted at `cwd`; reply carries the hf session id.
+    /// Create a session rooted at `cwd`; reply carries the hf session id and
+    /// the session's config options (§43 批次 B).
     NewSession {
         cwd: PathBuf,
-        reply: oneshot::Sender<Result<String, String>>,
+        reply: oneshot::Sender<Result<(String, Vec<SessionConfigOption>), String>>,
     },
-    /// Resume the persisted session `id`; reply carries the id back.
+    /// Resume the persisted session `id`; reply carries the id and config
+    /// options.
     LoadSession {
         id: String,
         cwd: PathBuf,
-        reply: oneshot::Sender<Result<String, String>>,
+        reply: oneshot::Sender<Result<(String, Vec<SessionConfigOption>), String>>,
     },
     /// Run one turn; the stream flows through the shared outbound channel.
     /// `blocks` is the full prompt mapped onto hf turn blocks (text, images,
@@ -85,6 +89,15 @@ enum HfCommand {
         session_id: String,
         mode: String,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Apply a session config option (§43 批次 B, an ACP
+    /// `session/set_config_option`); the reply carries the refreshed option
+    /// set for the response.
+    SetConfigOption {
+        session_id: String,
+        config_id: String,
+        value: String,
+        reply: oneshot::Sender<Result<Vec<SessionConfigOption>, String>>,
     },
 }
 
@@ -193,6 +206,7 @@ async fn run_acp_over(
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outbound>();
     let load_out = out_tx.clone();
     let new_out = out_tx.clone();
+    let set_config_tx = hf_tx.clone();
     // Whether the client advertised `plan` support at initialize: the
     // protocol forbids plan updates without that advertisement, and hf's
     // turn loop consults the flag before pushing the task ledger (§20).
@@ -256,10 +270,11 @@ async fn run_acp_over(
                     reply,
                 });
                 match reply_rx.await {
-                    Ok(Ok(id)) => {
+                    Ok(Ok((id, options))) => {
                         responder.respond(
                             NewSessionResponse::new(SessionId::new(id.clone()))
-                                .modes(mode_state(ACP_DEFAULT_MODE)),
+                                .modes(mode_state(ACP_DEFAULT_MODE))
+                                .config_options(options),
                         )?;
                         // §43 批次 A: announce the slash commands this host
                         // executes, so the client's command menu lists them.
@@ -293,9 +308,11 @@ async fn run_acp_over(
                     reply,
                 });
                 match reply_rx.await {
-                    Ok(Ok(_)) => {
+                    Ok(Ok((_id, options))) => {
                         responder.respond(
-                            LoadSessionResponse::new().modes(mode_state(ACP_DEFAULT_MODE)),
+                            LoadSessionResponse::new()
+                                .modes(mode_state(ACP_DEFAULT_MODE))
+                                .config_options(options),
                         )?;
                         // Transcript replay (§20): user and assistant text so
                         // the client's history view fills before the next
@@ -368,6 +385,40 @@ async fn run_acp_over(
                 });
                 match reply_rx.await {
                     Ok(Ok(())) => responder.respond(SetSessionModeResponse::new()),
+                    Ok(Err(message)) => responder.respond_with_result(Err(
+                        agent_client_protocol::Error::internal_error().data(message),
+                    )),
+                    Err(_) => responder
+                        .respond_with_result(Err(agent_client_protocol::Error::internal_error()
+                            .data("hf agent side stopped"))),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionConfigOptionRequest,
+                        responder: Responder<SetSessionConfigOptionResponse, V1>,
+                        _connection: ConnectionTo<Client>| {
+                // §43 批次 B: client-native model / effort / web selectors.
+                // Select values are plain ids on the wire; anything else
+                // (boolean payloads) is not advertised and refused.
+                let Some(value) = request.value.as_value_id() else {
+                    let _ = responder
+                        .respond_with_result(Err(agent_client_protocol::Error::invalid_request()
+                            .data("unsupported config value type; this option takes a select id")));
+                    return Ok(());
+                };
+                let (reply, reply_rx) = oneshot::channel();
+                let _ = set_config_tx.send(HfCommand::SetConfigOption {
+                    session_id: request.session_id.to_string(),
+                    config_id: request.config_id.0.to_string(),
+                    value: value.0.to_string(),
+                    reply,
+                });
+                match reply_rx.await {
+                    Ok(Ok(options)) => {
+                        responder.respond(SetSessionConfigOptionResponse::new(options))
+                    }
                     Ok(Err(message)) => responder.respond_with_result(Err(
                         agent_client_protocol::Error::internal_error().data(message),
                     )),
@@ -553,7 +604,19 @@ fn run_hf_side(
                     // Entering the request cwd is process-global; no turn is
                     // running, so the window is unobserved.
                     let mut guard = lock_sessions(&sessions);
-                    let _ = reply.send(new_session(&mut guard, selection.clone(), cwd));
+                    match new_session(&mut guard, selection.clone(), cwd) {
+                        Ok(id) => {
+                            let catalog = provider::load_catalog(&crate::storage::home_dir());
+                            let options = guard
+                                .get(&id)
+                                .map(|session| session_config_options(session, &catalog))
+                                .unwrap_or_default();
+                            let _ = reply.send(Ok((id, options)));
+                        }
+                        Err(message) => {
+                            let _ = reply.send(Err(message));
+                        }
+                    }
                 }
                 HfCommand::LoadSession { id, cwd, reply } => {
                     if in_flight.is_some() {
@@ -561,7 +624,19 @@ fn run_hf_side(
                         continue;
                     }
                     let mut guard = lock_sessions(&sessions);
-                    let _ = reply.send(load_session(&mut guard, selection.clone(), &id, cwd));
+                    match load_session(&mut guard, selection.clone(), &id, cwd) {
+                        Ok(id) => {
+                            let catalog = provider::load_catalog(&crate::storage::home_dir());
+                            let options = guard
+                                .get(&id)
+                                .map(|session| session_config_options(session, &catalog))
+                                .unwrap_or_default();
+                            let _ = reply.send(Ok((id, options)));
+                        }
+                        Err(message) => {
+                            let _ = reply.send(Err(message));
+                        }
+                    }
                 }
                 HfCommand::Cancel { session_id } => {
                     // Cancel must be servable while a turn runs — that is the
@@ -593,6 +668,31 @@ fn run_hf_side(
                     }
                     let mut guard = lock_sessions(&sessions);
                     let _ = reply.send(set_mode(&mut guard, &session_id, &mode));
+                }
+                HfCommand::SetConfigOption {
+                    session_id,
+                    config_id,
+                    value,
+                    reply,
+                } => {
+                    // Session-level switches (§43 批次 B): never persisted —
+                    // terminal /model stays the owner of provider.toml.
+                    let session = lock_sessions(&sessions).remove(&session_id);
+                    let Some(mut session) = session else {
+                        let _ = reply.send(Err(format!("unknown session {session_id}")));
+                        continue;
+                    };
+                    let catalog = provider::load_catalog(&crate::storage::home_dir());
+                    let refreshed = match apply_config_option(&mut session, &config_id, &value) {
+                        Ok(()) => session_config_options(&session, &catalog),
+                        Err(message) => {
+                            lock_sessions(&sessions).insert(session_id, session);
+                            let _ = reply.send(Err(message));
+                            continue;
+                        }
+                    };
+                    lock_sessions(&sessions).insert(session_id, session);
+                    let _ = reply.send(Ok(refreshed));
                 }
                 HfCommand::Prompt {
                     session_id,
@@ -713,6 +813,138 @@ fn available_commands_update() -> AvailableCommandsUpdate {
         })
         .collect();
     AvailableCommandsUpdate::new(commands)
+}
+
+/// The session's configuration options (§43 批次 B): model, reasoning effort
+/// and web access as client-native selectors — the IDE renders these as UI
+/// (Zed/JetBrains dropdowns) instead of the operator typing `/model`.
+/// Declared on session/new and session/load; values are **session-level** —
+/// switching here never writes provider.toml/config.toml, because a
+/// client-driven session must not pollute persisted configuration (terminal
+/// `/model` remains its owner).
+fn session_config_options(
+    session: &AcpSession,
+    catalog: &ProviderCatalog,
+) -> Vec<SessionConfigOption> {
+    let web_current = crate::tool_exec::WebAccess::from_u8(
+        crate::storage::lock_state(&session.state)
+            .web_access
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let mut options = vec![SessionConfigOption::select(
+        "web",
+        "Web access",
+        web_current.label(),
+        ["on", "off", "local"]
+            .iter()
+            .map(|value| SessionConfigSelectOption::new(*value, *value))
+            .collect::<Vec<_>>(),
+    )];
+    // Model and effort selectors only exist for catalog-bound selections:
+    // env-anthropic has neither a model list nor an effort knob.
+    let ProviderSelection::Profile(profile) = &session.selection else {
+        return options;
+    };
+    let Some(provider) = catalog.provider_by_host(&profile.base_url) else {
+        return options;
+    };
+    let models: Vec<SessionConfigSelectOption> = provider
+        .models
+        .iter()
+        .map(|model| SessionConfigSelectOption::new(model.id.clone(), model.id.clone()))
+        .collect();
+    if !models.is_empty() {
+        options.push(
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                session.selection.model().to_string(),
+                models,
+            )
+            .category(SessionConfigOptionCategory::Model)
+            .description("Model for this session (session-level; terminal /model persists)"),
+        );
+    }
+    let current = profile
+        .reasoning_effort
+        .clone()
+        .unwrap_or_else(|| String::from("none"));
+    options.push(
+        SessionConfigOption::select(
+            "effort",
+            "Reasoning effort",
+            current,
+            ["none", "low", "medium", "high", "max"]
+                .iter()
+                .map(|level| SessionConfigSelectOption::new(*level, *level))
+                .collect::<Vec<_>>(),
+        )
+        .category(SessionConfigOptionCategory::ThoughtLevel),
+    );
+    options
+}
+
+/// Apply a `session/set_config_option` (§43 批次 B): model and effort mutate
+/// the session's selection and rebuild its runtime (transcript and session id
+/// survive — the same path `/clear` uses); web flips the shared atomic the
+/// tool executor already reads. All values are **session-level**: nothing
+/// here persists to provider.toml/config.toml.
+fn apply_config_option(
+    session: &mut AcpSession,
+    config_id: &str,
+    value: &str,
+) -> Result<(), String> {
+    match config_id {
+        "model" | "effort" => {
+            let mut selection = session.selection.clone();
+            let ProviderSelection::Profile(profile) = &mut selection else {
+                return Err(format!(
+                    "{config_id} is not configurable on env-anthropic sessions"
+                ));
+            };
+            match config_id {
+                // Permissive like terminal /model: an endpoint accepts models
+                // the catalog never heard of.
+                "model" => profile.model = value.to_string(),
+                _ => {
+                    if !matches!(value, "none" | "low" | "medium" | "high" | "max") {
+                        return Err(format!(
+                            "unknown effort '{value}'; choose none, low, medium, high or max"
+                        ));
+                    }
+                    profile.reasoning_effort = (value != "none").then(|| value.to_string());
+                }
+            }
+            rebuild_session_runtime(session, selection)
+        }
+        "web" => {
+            let Some(access) = crate::tool_exec::WebAccess::parse(value) else {
+                return Err(format!(
+                    "unknown web access '{value}'; use on, off or local"
+                ));
+            };
+            crate::storage::lock_state(&session.state)
+                .web_access
+                .store(access.as_u8(), std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        other => Err(format!("unknown config option '{other}'")),
+    }
+}
+
+/// Rebuild a session's runtime over its existing transcript with a new
+/// selection — the ACP twin of the REPL's selection-driven runtime rebuilds.
+/// Transcript, session id and journal survive; only the transport changes.
+fn rebuild_session_runtime(
+    session: &mut AcpSession,
+    selection: ProviderSelection,
+) -> Result<(), String> {
+    let transcript = session.runtime.session().clone();
+    session.runtime =
+        crate::build_runtime(&session.state, transcript, selection.clone(), false, "acp")
+            .map_err(|error| error.to_string())?;
+    session.selection = selection;
+    Ok(())
 }
 
 /// Build a fresh session runtime rooted at the requested cwd. hf's prompt
@@ -1306,7 +1538,10 @@ mod tests {
     use super::{run_acp_over, ProviderSelection};
     use crate::resolve_selection;
 
-    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    // Generous per-line bound: the workspace suite runs many test binaries in
+    // parallel and CPU starvation once pushed a read past 10s (flake observed
+    // 2026-12-09), while the agent itself answers in milliseconds offline.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// One end of a newline-delimited JSON-RPC connection to the agent,
     /// mirroring the SDK's own integration-test harness: raw wire traffic, no
@@ -1415,6 +1650,123 @@ mod tests {
         let capabilities = &hello["result"]["agentCapabilities"]["promptCapabilities"];
         assert_eq!(capabilities["image"], true, "{hello}");
         assert_eq!(capabilities["embeddedContext"], true, "{hello}");
+    }
+
+    /// §43 批次 B: session/new declares the session's config options (model,
+    /// effort, web), `session/set_config_option` applies them session-level,
+    /// and the effect is observable through the `/effort` command — no model
+    /// call involved (a real turn would fail with no provider).
+    #[tokio::test(flavor = "current_thread")]
+    async fn config_options_declared_and_applied_over_the_wire() {
+        let selection = resolve_selection(None, None).expect("provider resolution offline");
+        let (to_agent, mut from_agent) = spawn_agent(selection);
+        let send = |to_agent: &mpsc::UnboundedSender<io::Result<String>>, message: Value| {
+            let _ = to_agent.unbounded_send(Ok(message.to_string()));
+        };
+
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1, "clientInfo": {"name": "t", "version": "0"}},
+            }),
+        );
+        let _hello = read_line(&mut from_agent).await;
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": std::env::current_dir().expect("cwd"), "mcpServers": []},
+            }),
+        );
+        let opened = read_line(&mut from_agent).await;
+        let session_id = opened["result"]["sessionId"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        // The 批次 A commands announcement follows the response; consume it.
+        let announcement = read_line(&mut from_agent).await;
+        assert_eq!(announcement["method"], "session/update", "{announcement}");
+
+        // The declaration: three selectors with ids model / effort / web.
+        let options = &opened["result"]["configOptions"];
+        assert!(options.is_array(), "{opened}");
+        let ids: Vec<&str> = options
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|option| option["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"model") && ids.contains(&"effort") && ids.contains(&"web"),
+            "{ids:?}"
+        );
+
+        // Set effort to max: the response echoes the refreshed option set.
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
+                "params": {"sessionId": session_id, "configId": "effort", "value": "max"},
+            }),
+        );
+        let applied = read_line(&mut from_agent).await;
+        assert_eq!(applied["id"], 3, "{applied}");
+        assert!(applied["result"]["configOptions"].is_array(), "{applied}");
+
+        // Observable through the /effort command dispatch.
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "/effort"}],
+                },
+            }),
+        );
+        let mut saw_effort = false;
+        let mut answered = None;
+        for _ in 0..12 {
+            let line = read_line(&mut from_agent).await;
+            if line["id"] == 4 {
+                answered = Some(line);
+                break;
+            }
+            let text = line["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            if text.contains("reasoning effort: max") {
+                saw_effort = true;
+            }
+        }
+        assert!(saw_effort, "the applied effort shows via /effort");
+        let answered = answered.expect("prompt answered");
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+
+        // A model id outside the catalog still applies (permissive like
+        // terminal /model); an unknown config id is a JSON-RPC error.
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "session/set_config_option",
+                "params": {"sessionId": session_id, "configId": "model", "value": "deepseek-v4-pro"},
+            }),
+        );
+        let model_set = read_line(&mut from_agent).await;
+        assert_eq!(model_set["id"], 5, "{model_set}");
+        assert!(model_set["result"].is_object(), "{model_set}");
+
+        send(
+            &to_agent,
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "session/set_config_option",
+                "params": {"sessionId": session_id, "configId": "nope", "value": "x"},
+            }),
+        );
+        let unknown = read_line(&mut from_agent).await;
+        assert_eq!(unknown["id"], 6);
+        assert!(unknown["error"].is_object(), "{unknown}");
     }
 
     /// §43 批次 A: session/new announces the executable slash commands, and a

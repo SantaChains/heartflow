@@ -206,6 +206,11 @@ inject_today_head = false   # true 时把当日尾部（≤8 条/1.5KB）注入�
 
 写入是 best-effort：journal 失败绝不影响回合；时间戳去重防止同一回合重复成条。日期为 UTC（与 `hf system-prompt --date` 同约定）；只覆盖 REPL/TUI 宿主，ACP/prompt 宿主待后续批次。
 
+## ACP 客户端的会话选择器（model / effort / web）
+
+通过 ACP 客户端（Zed / JetBrains 等）驱动时，`session/new` 与 `session/load` 响应声明三组 configOptions 选择器：模型（catalog 当前 provider 列表）、reasoning effort 五档、web 三态——客户端原生 UI 直接切换，等价于终端的 `/model` `/effort` `/web`。切换是**会话级**的：改在会话的 selection 上并重建会话 runtime，**永不写 provider.toml / config.toml**（持久化仍走终端命令）；`session/set_mode` 保留并存（权限模式）。
+
+
 ## Shell 行为（settings.toml）
 
 若干此前为编译期常量的 shell 行为旋钮，可免重编调校。回合 dock（§35/§39）的三旋钮也在本表：`dock_enabled = true`（回合中底部常驻输入区/状态行；`false` 回到纯滚动渲染）、`dock_hints = true`（提示行）、`dock_status = true`（横线+状态行：spinner 相位/thinking 量/queue/steered/todo/运行中 job 及时长/mode/web/effort/model/ctx）。文件位于 `~/.heartflow/settings.toml`（用户）与 `.heartflow/settings.toml`（项目，逐项胜出）。每个字段可选，缺省复现内置行为；类型错或越界的值跳过并告警，绝不阻断启动。改后于下一回合边界热重载生效（`frame_budget_ms` 例外，仅启动时读取）。`hf config export settings` 导出当前生效值作为模板。
