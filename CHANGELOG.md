@@ -1,4 +1,20 @@
 
+# heartflow 1.10.0 - 2026-12-10
+
+## 新功能
+
+- **release**: §21 V1 资产命名双写 + V2 linux-x86_64 tar.gz——mise 文档扩充 (`d2c55cb`)
+
+
+## 缺陷修复
+
+- **ci+ecosystem**: 补提 D1-D3 修复体——CI 占位密钥、llms 回写、binstall 元数据 (`31e3f06`)
+
+- **ci+ecosystem**: 2026-12-10 审计 D1-D3/D5 修复——CI 占位密钥、llms 回写、binstall 元数据、后缀统一 (`4c9c23a`)
+
+- **release**: 补 v1.9.0 bucket manifest（CI 竞态被拒的手工恢复）+ manifest 推送前 rebase 加固 (`067748b`)
+
+
 # heartflow 1.9.0 - 2026-12-10
 
 ## 新功能
