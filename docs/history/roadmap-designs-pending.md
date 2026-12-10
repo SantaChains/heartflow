@@ -563,6 +563,16 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 - 测试：provider 新增 2 个（分类器六文案正反例、ceiling helper 表默认/env 三态），cli 新增 1 个（`usage_line` 命中渲染 `in 2800 / out 4013/4096`、`None` 保持裸计数）；cli 380 / provider 74 全绿，fmt/clippy(-D warnings)/panic 预算（debt=0 justified=7）全绿。顺带把 `tool_exec.rs` ReadLedger 的 `lock().expect("read ledger poisoned")`（a21be8d 带入、违反锁污染恢复约定）改回 `unwrap_or_else(PoisonError::into_inner)` 惯用法——该文件属于约定点名的「工具入参校验缓存」家族，字段独立无跨字段不变量。
 - 接口面四面同步：AGENTS.md usage 行段、docs/src/configuration.md、bucket/heartflow.json notes、llms 重跑（.devin/wiki.json 无 usage 行提及，免）。P3（预算评估）未动。
 
+**登记（2026-12-10）：P3 预算 + 空流重试补强 + 续传头前缀（实证：会话 1796892796422-28896，deepseek-flash，fixtures 目录探路任务）**
+
+会话快照 `C:\Users\<user>\.heartflow\sessions\1796892796422-28896.json` 三处实证：
+
+1. **P3 实证——4096 上限截断 tool_use 参数**：第 173-182 行，assistant 的 bash 调用（写 D3D/D2D 探针程序）在 output_tokens=4096 恰好截断，tool input JSON 半截 → runtime 判 `invalid tool input: EOF while parsing a string` → 以 is_error tool_result 回给模型 → 模型整回合重发（第 187-193 行完整重试成功）。正文截断（§24 P1 覆盖）至少内容可见，参数截断直接报废一回合且多计一轮 input 费——P1 的 Truncated 通知对该形态的 UX 增益有限。**P3 落地设计**：(a) 预算来源优先级——catalog `max_output_tokens` > 配置 `max_tokens` > 内置默认；内置默认 4096 是否提 8192 按成本 A/B（DeepSeek 按量计费下 4096→8192 只影响天花板不影响实际计费，倾向提）；(b) tool_use 参数截断时合成 tool_result 文案升级——现有 invalid JSON 提示附加「输出预算用尽，建议拆分命令或调高 max_tokens」，让模型第一次重试就走对路；(c) 不做参数截断自动续写（与 §24「不自动续写」判例一致：截断的 JSON 无法安全续接）。
+2. **空流重试补强**：REPL 报 `assistant stream produced no content`（流正常结束、0 文本 0 工具 0 usage，DeepSeek 偶发过载形态）。§24 P1 注「无内容即截断的场景维持既有回落非流重试语义」——本次仍直出，需核对回落触发条件与该形态的差距：预计是回落只覆盖「SSE 断流/解析失败」等 Transport 错误，而「优雅完成但零内容」走了正常完成路径。**设计**：流结束时零内容零工具调用即视为失败，自动回落非流重试一次（同 key 同参），仍空才报错；重试不计入会话 usage 统计的输出侧。夹具：SSE 流仅 heartbeat 无 delta。
+3. **续传头双重前缀（归属 §26 摘要闭环）**：快照首行 system 块为 `Summary:\nConversation summary:` 叠加——摘要生成措辞与续传模板各写一遍。**设计**：去一处前缀（保留续传模板的，摘除 summarizer 输出的），加一条压缩回归断言；注意 §26 判例「跳过上一会话续传头防递归污染」不与此冲突——这是单层头内文案去重。
+
+批次划分：批次一 = 缺陷 1+2（provider/config.rs 预算链 + adapter.rs 空流回落 + runtime tool_result 文案，夹具四组：半截 tool_use+length、空流 SSE、非流重试、预算三态）；批次二 = 缺陷 3（单点文案 + 断言）。两批均不动流式事件线型与 cassette 兼容性。
+
 ### 25. 系统提示词 v2：信任边界、完成判据与注意力预算（2026-11-28 复盘 + 网络调研，未落地）
 
 **问题来源**：`doc/会话.md` 是对当前内置提示词的一次自评，逐条对应 `crates/runtime/src/prompt.rs:584-648`。它指出的不是“措辞不好”，而是五个结构性缺口；其中前三个会直接改变行为。
