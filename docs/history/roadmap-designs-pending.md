@@ -1868,3 +1868,38 @@ SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、
 - **三线合流注记**：A4 经验库 = §40 晋升管线 = §41 journal 信号源 = §44 ironclaw memory-curation hook——四份路线指向同一接缝，落地时一次设计四个消费面；B4 与 A3 是同一衰减/命中函数的两个调用点（B4 已落，A3 随 A1）；C6 与 §18 回溯、§41 埋点共用。
 
 **来源（2026-12-10 网络核实，未克隆仓库）**：记忆轴 arXiv 2310.08560 (MemGPT) / 2504.19413 (mem0) / 2501.13956 (Zep) / 2405.14831 与 2502.14802 (HippoRAG 1/2) / 2502.12110 (A-MEM) / 2505.22101 (MemOS) / 2309.02427 (CoALA) / 2310.10134 (CLIN)；上下文轴 anthropic.com/engineering/effective-context-engineering-for-ai-agents / platform.claude.com/docs/en/build-with-claude/context-editing / claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything / arXiv 2309.17453 (StreamingLLM) / 2510.11967 (AgentFold) / research.trychroma.com/context-rot / arXiv 2403.12968 (LLMLingua-2)；安全轴 arXiv 2503.18813 (CaMeL) / 2505.22852 / 2403.14720 (Spotlighting) / 2406.13352 (AgentDojo) / 2606.27567 (防御不可达) / 2607.01641 (循环失败) / 2505.14534 (Gemini 检测经验) / codex.danielvaughan.com 沙箱与回滚系列 / owasp.org AST10；思考轴 arXiv 2504.13828 (TTS 综述) / 2502.20379 (MAV) / 2509.02761 (plan 验证) / 2505.15400 (ASRR) / 2505.02811 (SIM-RAG) / anthropic.com/research/multi-agent-research-system / arXiv 2607.23933 (SpecBox) / 2607.03333 (SPORK)。许可证核实：本文档仅采设计判据与论文思想，未移植代码，不入 NOTICE。
+
+## 45. FreeHand（微软极简 harness）与 REDox（CAPCOM token 数据引擎）深读：面向数据编程对 hf 数据存储的借鉴评估（2026-12-10 批次，浅克隆源码实证，只记录不执行）
+
+**缘起**：用户点名克隆 microsoft/FreeHand 与 CAPCOM-TD-OSS/REDox，问它们对 hf 的**数据存储**、「组合大于继承」与**面向数据编程**有什么帮助、可否合理借鉴移植。两仓均已浅克隆入 `archive/`（FreeHand @ HEAD，MIT © Microsoft；REDox @ HEAD，Apache-2.0 © CAPCOM CO., LTD.）——只取设计判据不取代码，不入 NOTICE。
+
+### 45.1 FreeHand（微软 AgentOpt 系列）：「把决定留给模型」的极简 harness 实证
+
+**定位**：Python 极简编码 harness（PyPI `freehand-ai`，2026-12 开源 + arXiv 论文）。全系统提示词实测 **1159 字节**（约 200 词）：一句身份、一句循环描述、一个 bash 工具、一段「可编辑上下文」契约、一行回合遥测约定、一句结束条件——没了。基准五项三模型族上得分最高、成本最低（$3.41/task）、平均最快，胜过 Codex/Claude Code/Gemini CLI/OpenCode/Pi/DeepSeek Harness。**自带校准警告**：fuller harness 在弱模型下仍然更好——「把决定留给模型」只对能做好决定的 frontier 模型成立。
+
+**机制核心（src/freehand/runtime/agent.py + prompt.md 实证）**：①**模型可编辑的 transcript 文件**——框架每回合把发送给模型的输入项写进 `transcript.json`，模型可以编辑它（删除/缩短/重组任何内容），改过的文件就是下一回合实际发送的内容（API 拒绝则回滚并显示错误）；②工具输出中段截断（tool_output_max_chars）；③`.state/` 存 transcript.last_good.json 与 last_error.txt（上一个好版本可回退）；④每回合框架追加一行遥测（回合号/上下文大小/tokens/成本/耗时）；⑤回复不带工具调用即结束任务。
+
+**对 hf 的判定**：
+- **已验证领先**：回合末遥测行（hf usage 行含 ctx/Σ/turn/ran，比 FreeHand 更全）；「回复不带工具即结束」（hf StopReason::end_turn 同语义）；快照时间旅行（hf checkpoints+archive 比 FreeHand 的 last_good.json 更完整）。这三项 hf 不需要动。
+- **真正的新判据——模型可编辑上下文文件**：FreeHand 的核心赌注是把 transcript 的编辑权交给模型自己。hf 的对应面：MEMORY.md 模型可编辑（已有）但**与上下文分离**；journal（§41）由框架写、模型只读；transcript 完全框架管（§27 红线）。可借鉴的实验形态：journal 的 `inject_today_head` 之外加一个**模型可编辑的当日工作区文件**（如 `.heartflow/journal/today-notes.md`，模型可用 edit_file 改写自己的当日笔记，下一回合原样可见）——这与 §27「框架管注入」不冲突（注入的是模型自己写的笔记，不是框架拼接）。**判据为实验性 P2**：先在自身工作流试用（本 session 即可用 journal 手工模拟），有正收益再参数化。
+- **基准方法论可借鉴**：FreeHand 的评测口径（五基准×三模型族，平均分/成本/归一化时间三指标）值得 hf 未来做 harness 对比时复用；其「weaker models 下传统 harness 更好」的校准结论直接支持 hf 对国内模型的保守姿态。
+- **明确不借**：无沙箱裸奔（hf 有权限门禁与 §37 判据）；桌面/WebUI 形态。
+
+### 45.2 REDox（CAPCOM REX 技术）：token DOM/IR 数据引擎对 hf 数据存储的评估
+
+**定位**：.NET 的高性能结构化数据引擎（NuGet CAPCOM.REDox，Apache-2.0）。核心：把 JSON/JSON5/CBOR/MessagePack/TOML/XML/HTML/CSV/INI 解析为**紧凑定长 token 数组 + 结构索引**（`DToken` 为打包 64 位值：类型高位 + 载荷；`MakeJump` 令牌做开闭链接与 `$id/$ref` 乱序绑定），同一 IR 供读取/原地编辑/格式转换/序列化/自动并行反序列化共用。基准宣称对 System.Text.Json 顺序反序列化最高 ~1.8×、并行 ~2.8×、序列化 ~1.6×，分配显著更低（canada.json 2.56MB vs 8.53MB）。
+
+**「组合大于继承」的具体形状**：`DataConverter<T>` 面向抽象 `DataReader`/`DataWriter` 而非具体格式——每个格式是一个 converter 组合件而不是序列化基类的子类；兼容层（System.Text.Json/Newtonsoft/DataContractJson）也作为组合件挂在同一 IR 上。这正是 hf 已有设计的同构验证：hf 的 provider 抽象（`ProviderSelection`→方言 adapter）、`TurnSaver` trait + `DiskSaver`、`ToolExecutor` trait、Sink Plain/Dock、`MemoryService` 式接缝（§44 ironclaw 同判据）——**hf 的组合纪律与 REDox 同构，无需改造**。
+
+**对 hf 数据存储的逐面评估（诚实判定）**：
+- **会话快照**：hf 每回合原子重写全量 JSON（simd-json）。token DOM 的「解析一次多读者复用」在 hf 的写主导负载上收益有限——真正的热点已由 `.jsonl` 追加段解决（保存点之后的消息只追加不重写）。**判定：不移植**；但 REDox 的「定长 token 支持随机访问与并行反解析」思想为未来「快照局部读」保留判据。
+- **journal/transcript 追加段**：已是 append-only jsonl——与 REDox 的 token 流同构方向一致，无需改。
+- **trivia/格式保全**：REDox 的注释保全编辑对 hf 的 MEMORY.md（人手编辑+模型编辑混合面）有微弱相关性——hf 用 markdown 纯文本追加已天然保全。判定：已有。
+- **SQLite 镜像**：FTS5 已提供检索面；token IR 不改变镜像逻辑。判定：不动。
+- **多格式转换**：hf 无多格式需求（JSON 单一权威）。REDox 的价值在「同一 IR 多格式」，hf 单格式不适用。
+
+**总判定**：两仓对 hf 的**数据存储本体均无可移植增量**——hf 的追加段+原子快照+FTS5 镜像架构在其负载规模下已是合理解；REDox 的价值是**思想对照**（扁平 IR+跳跃链接+结构索引的读写分离、组合件式格式转换器）与「组合大于继承」的再验证（hf 已在同构纪律上）。FreeHand 的价值在 **harness 哲学校准**（极简派证据 + 弱模型校准警告）与一个实验性新判据（模型可编辑当日笔记，P2）。
+
+### 45.3 来源（2026-12-10 核实）
+
+`archive/FreeHand`（浅克隆 @ HEAD，MIT © Microsoft；src/freehand/prompt.md 全文实测 1159 字节；runtime/agent.py transcript 机制；README 基准声明与 AgentOpt 系列）；`archive/REDox`（浅克隆 @ HEAD，Apache-2.0 © CAPCOM CO., LTD.；README 架构与基准声明；src/REDox/DToken.cs/DTokenType.cs/DDocument.Enumerator.cs token/jump 结构实读）。检索为源码直读，无行号漂移风险；两仓均只取思想判据。
