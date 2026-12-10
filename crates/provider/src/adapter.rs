@@ -17,7 +17,7 @@ use tracing::debug;
 
 use crate::config::{ProviderProfile, ProviderProtocol};
 
-const DEFAULT_MAX_TOKENS: u32 = 4096;
+const DEFAULT_MAX_TOKENS: u32 = 8192;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Structured failure class for an [`ApiError`], straight from the variant —
@@ -319,7 +319,11 @@ async fn drive_stream(
         }
     }
 
-    if saw_stop {
+    // §24 P3: a graceful message_stop with zero content (DeepSeek overload
+    // shape) must also fall back — the old `if saw_stop` returned first and
+    // let the empty stream through to the runtime, which surfaced it as a
+    // bare `assistant stream produced no content` error.
+    if saw_stop && saw_content {
         return Ok(());
     }
     if saw_content {

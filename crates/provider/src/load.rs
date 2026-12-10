@@ -68,6 +68,10 @@ pub struct CatalogModel {
     /// Context window in tokens when confidently known; `None` rather than a
     /// guess (the plan's "不确定的留空而非臆造").
     pub context_window: Option<u64>,
+    /// The model's real output ceiling in tokens (§24 P3). When present it
+    /// beats the config-layer `[provider] max_tokens`: the catalog describes
+    /// the model, config describes the account default.
+    pub max_output_tokens: Option<u32>,
     /// Display price, USD per 1M input tokens. Optional because endpoints
     /// reprice constantly: unset means the usage line omits the cost segment
     /// rather than showing a stale number.
@@ -218,6 +222,7 @@ impl ProviderCatalog {
             None => entry.models.push(CatalogModel {
                 id: model_id.to_string(),
                 context_window,
+                max_output_tokens: None,
                 price_in: None,
                 price_cache_read: None,
                 price_cache_write: None,
@@ -264,6 +269,7 @@ impl ProviderCatalog {
                     models.push(CatalogModel {
                         id,
                         context_window: u64_field(model_table, "context_window", source),
+                        max_output_tokens: u32_field(model_table, "max_output_tokens", source),
                         price_in: f64_field(model_table, "price_in", source),
                         price_out: f64_field(model_table, "price_out", source),
                         price_cache_read: f64_field(model_table, "price_cache_read", source),
@@ -319,6 +325,9 @@ impl ProviderCatalog {
                 if let Some(context_window) = model.context_window {
                     let _ = writeln!(out, "context_window = {context_window}");
                 }
+                if let Some(ceiling) = model.max_output_tokens {
+                    let _ = writeln!(out, "max_output_tokens = {ceiling}");
+                }
                 if let Some(price) = model.price_in {
                     let _ = writeln!(out, "price_in = {price}");
                 }
@@ -360,6 +369,9 @@ fn seed_provider(
             .map(|(id, context_window, note)| CatalogModel {
                 id: (*id).to_string(),
                 context_window: *context_window,
+                // Seed carries no output ceiling either: same stale-number
+                // discipline as prices.
+                max_output_tokens: None,
                 // Seed carries no prices: endpoints reprice constantly and a
                 // stale compiled-in number would mislead the usage line.
                 price_in: None,
@@ -903,6 +915,23 @@ fn u64_field(table: &toml::Table, key: &str, source: &str) -> Option<u64> {
     }
 }
 
+fn u32_field(table: &toml::Table, key: &str, source: &str) -> Option<u32> {
+    match table.get(key).map(toml::Value::as_integer) {
+        Some(Some(value)) => u32::try_from(value).map_or_else(
+            |_| {
+                warn!(file = %source, field = key, value, "catalog field out of range; skipped");
+                None
+            },
+            Some,
+        ),
+        Some(None) => {
+            warn!(file = %source, field = key, "catalog field type mismatch; skipped");
+            None
+        }
+        None => None,
+    }
+}
+
 /// TOML float (or integer, e.g. `price_in = 1`) for display-price fields.
 fn f64_field(table: &toml::Table, key: &str, source: &str) -> Option<f64> {
     let value = table.get(key)?;
@@ -990,6 +1019,46 @@ mod tests {
                 .as_deref(),
             Some("zhipu")
         );
+    }
+
+    #[test]
+    fn max_output_tokens_round_trips_and_skips_junk() {
+        // §24 P3: the per-model output ceiling rides the catalog, so it must
+        // survive a persist/reload cycle byte-for-byte.
+        let table: toml::Table = toml::from_str(concat!(
+            "[providers.acme]
+",
+            "base_url = \"https://api.acme.test/v1\"
+",
+            "protocol = \"openai\"
+",
+            "[[providers.acme.models]]
+",
+            "id = \"acme-large\"
+",
+            "max_output_tokens = 16384
+",
+            "[[providers.acme.models]]
+",
+            "id = \"acme-small\"
+",
+            "max_output_tokens = \"lots\"
+",
+            "[[providers.acme.models]]
+",
+            "id = \"acme-huge\"
+",
+            "max_output_tokens = -4
+",
+        ))
+        .expect("toml should parse");
+        let catalog = ProviderCatalog::from_table(&table, "test.toml");
+        let models = &catalog.providers["acme"].models;
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).expect(id);
+        assert_eq!(by_id("acme-large").max_output_tokens, Some(16_384));
+        // A junk ceiling is skipped, not fatal — and the model id survives.
+        assert_eq!(by_id("acme-small").max_output_tokens, None);
+        assert_eq!(by_id("acme-huge").max_output_tokens, None);
     }
 
     #[test]

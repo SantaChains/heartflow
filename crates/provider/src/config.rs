@@ -8,7 +8,11 @@ use proxy::ProxyConfig;
 use tracing::{debug, warn};
 
 pub const DEFAULT_MODEL: &str = "mimo-v2.5-pro";
-pub const DEFAULT_MAX_TOKENS: u32 = 4096;
+/// The output ceiling when nothing narrows it (§24 P3: raised from 4096 —
+/// a real session had a tool_use argument cut exactly at 4096, wasting the
+/// whole turn; under usage-based billing the ceiling does not change what is
+/// actually billed, only how much room long tool inputs get).
+pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 /// Config schema version. Readers accept older files (missing fields default),
 /// tolerate unknown fields (forward compatibility), and skip broken fields.

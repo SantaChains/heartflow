@@ -441,13 +441,44 @@ pub(crate) fn resolve_selection(
     model: Option<&str>,
 ) -> Result<ProviderSelection, String> {
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
-    let selection = load_provider_selection(&cwd, &home_dir(), provider, model)?;
+    let mut selection = load_provider_selection(&cwd, &home_dir(), provider, model)?;
+    apply_catalog_output_ceiling(&mut selection);
     // Name anchor: the CLI flag, else the persisted `[provider] name`.
     let name = provider
         .map(str::to_string)
         .or_else(|| provider::load_merged_settings(&cwd, &home_dir()).name);
     warn_endpoint_residue(&selection, name.as_deref());
     Ok(selection)
+}
+
+/// §24 P3: a per-model `max_output_tokens` in the catalog wins over the
+/// config-layer `[provider] max_tokens` — the catalog entry describes the
+/// model, config describes the account default. Best-effort: a missing
+/// catalog entry or host mismatch leaves the selection untouched, and env
+/// selections have no profile to narrow.
+fn apply_catalog_output_ceiling(selection: &mut ProviderSelection) {
+    let catalog = load_catalog(&home_dir());
+    apply_catalog_output_ceiling_from(selection, &catalog);
+}
+
+/// Testable core: the catalog is an argument, not a load.
+fn apply_catalog_output_ceiling_from(selection: &mut ProviderSelection, catalog: &ProviderCatalog) {
+    let ProviderSelection::Profile(profile) = selection else {
+        return;
+    };
+    let Some(provider) = catalog.provider_by_host(&profile.base_url) else {
+        return;
+    };
+    let Some(model) = provider
+        .models
+        .iter()
+        .find(|model| model.id == profile.model)
+    else {
+        return;
+    };
+    if let Some(ceiling) = model.max_output_tokens {
+        profile.max_tokens = ceiling;
+    }
 }
 
 /// Surface endpoint residue whenever a selection resolves (startup, `/provider`,
@@ -3693,6 +3724,79 @@ mod tests {
     }
 
     #[test]
+    fn catalog_output_ceiling_wins_only_when_present() {
+        use super::apply_catalog_output_ceiling_from;
+        use provider::{ProviderProfile, ProviderProtocol, ProviderSelection};
+
+        // §24 P3: a catalog `max_output_tokens` beats the config-layer
+        // budget; without it (or without any catalog entry) nothing changes.
+        let mut provider = provider::CatalogProvider {
+            protocol: Some(ProviderProtocol::OpenAi),
+            base_url: Some("https://api.acme.test/v1".to_string()),
+            api_key_env: None,
+            models: Vec::new(),
+        };
+        provider.models = vec![provider::CatalogModel {
+            id: "acme-large".to_string(),
+            context_window: None,
+            max_output_tokens: Some(32_768),
+            price_in: None,
+            price_cache_read: None,
+            price_cache_write: None,
+            price_out: None,
+            note: None,
+            source: provider::ModelSource::User,
+            last_seen: None,
+        }];
+        let mut catalog = provider::ProviderCatalog::default();
+        catalog.providers.insert("acme".to_string(), provider);
+
+        let mut selection = ProviderSelection::Profile(ProviderProfile {
+            protocol: ProviderProtocol::OpenAi,
+            base_url: "https://api.acme.test/v1".to_string(),
+            api_key: "sk-test".to_string(),
+            auth_token: None,
+            model: "acme-large".to_string(),
+            max_tokens: 4096,
+            reasoning_effort: None,
+            context_window: None,
+            sampling: api::SamplingParams::default(),
+            credential_source: provider::CredentialSource::Missing,
+        });
+        apply_catalog_output_ceiling_from(&mut selection, &catalog);
+        let ProviderSelection::Profile(profile) = &selection else {
+            panic!("profile selection");
+        };
+        assert_eq!(profile.max_tokens, 32_768, "catalog ceiling wins");
+
+        // A host with no catalog entry leaves the config budget alone.
+        let mut other = ProviderSelection::Profile(ProviderProfile {
+            protocol: ProviderProtocol::OpenAi,
+            base_url: "https://elsewhere.test/v1".to_string(),
+            api_key: "sk-test".to_string(),
+            auth_token: None,
+            model: "m".to_string(),
+            max_tokens: 4096,
+            reasoning_effort: None,
+            context_window: None,
+            sampling: api::SamplingParams::default(),
+            credential_source: provider::CredentialSource::Missing,
+        });
+        apply_catalog_output_ceiling_from(&mut other, &catalog);
+        let ProviderSelection::Profile(profile) = &other else {
+            panic!("profile selection");
+        };
+        assert_eq!(profile.max_tokens, 4096, "no entry means no override");
+
+        // Env selections have no profile to narrow.
+        let mut env = ProviderSelection::Env {
+            model: "m".to_string(),
+        };
+        apply_catalog_output_ceiling_from(&mut env, &catalog);
+        assert!(matches!(env, ProviderSelection::Env { .. }));
+    }
+
+    #[test]
     fn active_model_price_requires_both_sides_and_a_catalog_hit() {
         use super::active_model_price;
         use provider::{
@@ -3709,6 +3813,7 @@ mod tests {
         provider.models.push(CatalogModel {
             id: "deepseek-v4-flash".to_string(),
             context_window: Some(131_072),
+            max_output_tokens: None,
             price_in: Some(0.28),
             price_out: None, // half-priced: no cost segment
             price_cache_read: None,

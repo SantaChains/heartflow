@@ -865,6 +865,16 @@ const UNEXECUTED_STEP_BUDGET: &str =
 
 /// Tool calls advertised by an assistant message, in advertisement order, as
 /// `(tool_use_id, name, input)`.
+/// §24 P3: the serde EOF shapes are what a JSON string truncated mid-value
+/// produces. Any other invalid-JSON reason (missing field, bad type) is a
+/// model formatting mistake, not a budget cut, and gets no hint.
+fn budget_cut_hint(reason: &str) -> Option<&'static str> {
+    reason.contains("EOF while parsing").then_some(
+        "
+(the JSON ends mid-value, which usually means the output budget cut the tool call:          split the work into smaller tool calls, or the operator can raise [provider] max_tokens)",
+    )
+}
+
 fn advertised_tool_uses(blocks: &[ContentBlock]) -> Vec<(String, String, String)> {
     blocks
         .iter()
@@ -1928,7 +1938,14 @@ where
         for (tool_use_id, tool_name, input) in allowed {
             if let Some(schema) = schemas.get(&tool_name) {
                 if let Err(reason) = validate_tool_input(schema, &input) {
-                    let output = format!("invalid tool input: {reason}");
+                    let mut output = format!("invalid tool input: {reason}");
+                    // §24 P3: JSON that ends mid-value is the signature of an
+                    // output-budget cut (a real turn lost its whole bash call
+                    // this way at exactly 4096). Name the cause once so the
+                    // model's first retry takes the right shape.
+                    if let Some(hint) = budget_cut_hint(&reason) {
+                        output.push_str(hint);
+                    }
                     notify(&AgentEvent::ToolResult {
                         id: tool_use_id.clone(),
                         name: tool_name.clone(),
@@ -2542,6 +2559,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn budget_cut_hint_names_eof_shapes_only() {
+        let hint = super::budget_cut_hint("EOF while parsing a string at line 1 column 4096")
+            .expect("EOF shape names the budget");
+        assert!(hint.contains("output budget"));
+        // A model formatting mistake gets no hint.
+        assert!(super::budget_cut_hint("missing field `command` at line 1 column 10").is_none());
+        assert!(super::budget_cut_hint("expected value at line 1 column 1").is_none());
+    }
 
     #[test]
     fn rendered_system_prompt_strips_internal_boundary_marker() {
