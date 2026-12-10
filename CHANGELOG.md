@@ -1,4 +1,38 @@
 
+# heartflow 1.9.0 - 2026-12-10
+
+## 新功能
+
+- **runtime**: §45 P0——缓存安全压缩 fork、前缀不变式测试与 T3 选节命中账本 (`208e5ff`)
+
+- **acp**: 批次 C 前半——set_mode 反向通知与 mcpServers 会话接线（§43） (`cc73517`)
+
+- **acp**: 批次 B——configOptions 会话选择器与 set_config_option（§43，IDE 下拉切模型/effort/web） (`58b1935`)
+
+- **cli**: 工程日志骨架落地——日结 markdown 写入面与注入面（§41） (`848b912`)
+
+- **acp**: 批次 A——available_commands_update 命令宣布与 slash 分流（§43） (`c73ee0e`)
+
+- **provider,cli**: Usage 行缓存计价与 glyph 紧凑档（§40/§41 纪律：参数化默认关） (`3ff0c0b`)
+
+- **cli**: 回合 dock（§35 P0 + §39 v2）、TUI slash 分发、markdown 渲染完备、预算截停接线、ratatui-textarea 迁移 (`5e33a2b`)
+
+- **cli,runtime**: 会话回溯工具与 journal-only 恢复，修复回合末保存自锁（§18 S1、KI-014） (`ed036c1`)
+
+- **tools**: 联网链路严格化：站点策略表、逐跳重定向、正文体检、解码链、相关性护栏与分页（KI-009~013、KI-016，§38 P0+P1+P2） (`1662d78`)
+
+
+## 缺陷修复
+
+- **runtime**: §19 P3 压缩摘要与回放占位指向 session_read（§40 P2 前半） (`e8d9729`)
+
+- **runtime**: §40 P1 标题命中降级索引行注入，修标题行二次计分暗账 (`386533b`)
+
+- **runtime**: §40 P0 检索打分——长度下限、停用词、词边界、密度归一化 (`bf294e7`)
+
+- **runtime,provider**: 步数预算软着陆收尾、回合用量改回合增量、输出上限分类（KI-015、turn_usage、§24 P2） (`9512b16`)
+
+
 # heartflow 1.8.1 - 2026-12-01
 
 ## 缺陷修复
