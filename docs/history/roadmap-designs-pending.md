@@ -1764,3 +1764,72 @@ SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、
 - **P2 判据（观测后立项）**：③safety 的对抗重排检测与 URL 脱敏（redact.rs 升级，等真实泄漏案例）；④journal 写安全词汇（operation/source/severity 进审计表）随晋升管线批次。
 - **不做**：WebUI/常驻服务/云端编排/WASM 沙箱/自扩张工具（均违背本地优先轻量定位，ironclaw 是重服务形态，hf 是单二进制工作区 agent——**互为镜像，不必互抄**）。
 - **来源（2026-12-10 核实）**：`archive/ironclaw`（浅克隆 b0b999d，v1.2.0）；README（Philosophy/Features/Architecture 节）；crates/{domains/ironclaw_memory,loop/ironclaw_hooks,substrates/ironclaw_safety,domains/ironclaw_identity,extensions/packages/memory-native}/README.md 与 AGENTS.md；kernel/ironclaw_processes/README.md；docs/channels/overview.mdx。许可证 MIT OR Apache-2.0——**本批只取设计判据不取代码，不入 NOTICE**；未来若移植具体实现须按根 NOTICE 纪律补双许可声明。
+
+### 45. 架构升级调研：记忆 / 上下文 / 安全 / 思考智能与内存换性能（2026-12-10 批次，调研入档，未落地）
+
+> 四轴并行网络调研（学术 + 大厂工程 + 开源实现）+ 本仓代码现状勘察（crates/tools/src/memory.rs、crates/store/src/{search,model}.rs、crates/runtime/src/{context_budget,prompt,command_risk,compact,session}.rs、crates/cli/src/{permissions,tool_exec}.rs）。总判据：单二进制、不训练、FTS5 先行不引向量库、倾向用内存换性能与能力。全链路结论先立此存照：①注入防御的学界共识是「清洗/检测不可靠，落点在系统层策略」（共享表征模型内完美防御不可达，arXiv 2606.27567）——为既有「系统保证优先」路线背书；②KV 缓存命中是 harness 最大的隐性成本杠杆（cache read ≈ 0.1x 基价，DeepSeek 命中省 90%）；③无界循环占 agent 失败的 69%（arXiv 2607.01641），熔断是性价比最高的安全件。
+
+#### 45.1 记忆升级（现状：MEMORY.md 三区 block + FTS5 trigram 相似候选 + 四操作 + SQLite 审计表；缺口：全文注入、无衰减、无链接、无时间维度、晋升管线只有设计）
+
+| # | 方向 | 依据 | 机制与判据 | 复杂度 |
+|---|---|---|---|---|
+| A1 | 记忆条目化 top-K 注入 + CoALA 四类标注 | CoALA (arXiv 2309.02427) | 注入面从「三区全文」改为检索 top-K 条目；每条 bullet 带 working/episodic/semantic/procedural 标注分区检索，治理检索噪声 | ~100 行 |
+| A2 | 双时态字段 | Zep/Graphiti (arXiv 2501.13956) | 每条记忆带 t_valid/t_invalid（事实有效期）与 t_recorded（摄入时间）双时间戳；新事实与旧事实矛盾时置 invalid 保留演化史而非删除；落 SQLite 审计表同构 | ~100 行 |
+| A3 | 时间衰减 + 命中计数 | OBLIVION/FADEMEM (arXiv 2604.00131) | 检索得分乘 e^(-λt)，λ≈0.001（半衰期约 29 天）；命中一次计数+1 并刷新衰减基准——衰减作用于得分不物理删除 | ~80 行 |
+| A4 | 经验记忆复用（Reflexion/CLIN） | CLIN (arXiv 2310.10134) | 「任务→教训→可行做法」文本化情景记忆，成功后写入、关键词检索注入；CLIN 因果抽象文本胜 Reflexion 23 分；与 §41 journal 坑/偏好信号源、§40 晋升管线三线合流 | ~200 行 |
+| A5 | sleep-time compute（空闲期整理） | Letta (letta.com/blog/sleep-time-compute) | 空闲期后台批整理：去重、矛盾合并、抽象提炼、预计算关联；与 §44 ironclaw memory-curation hook 同构——走 hooks 通道实现 | ~150 行 |
+| A6 | A-MEM 链接演化 | A-MEM (arXiv 2502.12110) | 新记忆生成描述/关键词后自动链接历史相似条目（FTS5 召回 + LLM 判断），触发旧条目上下文改写；写后异步 | ~250 行 |
+| A7 | PPR 共现图重排 | HippoRAG 2 (arXiv 2502.14802) | FTS5 种子 → 内存邻接表 Personalized PageRank 扩散重排，多跳联想检索；PPR Rust 自写百行级 | ~400 行 |
+| A8 | HNSW 兜底 | usearch / hnsw_rs (crates.io) | 仅当记忆条目 >1 万或语义改述召回成为实测瓶颈才引入（768 维 1 万条约 30MB RSS）；纯 Rust 免 Python | ~150 行 |
+
+#### 45.2 上下文管理与清理（现状：T0-T3 分级注入 + hash 去重 + 块级选块 + 压缩滞回闸 + 静态前缀边界；缺口：tool result 不清除、压缩调用非缓存安全、打分无时间维度、FTS5 临时表每次重建）
+
+| # | 方向 | 依据 | 机制与判据 | 复杂度 |
+|---|---|---|---|---|
+| B1 | tool result microcompact 清除 | Claude Code context editing (platform.claude.com/docs/en/build-with-claude/context-editing) | 每轮将过期 tool_result 替换为占位符保留 tool_use 块（「调用发生过」），纯机械编辑零缓存破坏——上下文膨胀的第一刀 | 低 |
+| B2 | 缓存安全压缩 fork | Claude Code prompt caching (claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything) | 压缩请求与父对话完全同前缀、末尾追加压缩指令——只有新增 token 付费，压缩调用不再全价 | 低 |
+| B3 | 前缀稳定性审计 | StreamingLLM attention sink (arXiv 2309.17453) | 分层纪律：静态系统提示+工具 → 项目上下文 → 会话 → 消息；时间戳/易变内容绝不进前缀；会话内永不增删工具（deferred 桩代替移除）；状态更新走 system-reminder 消息 | 低 |
+| B4 | 选块打分加时间衰减 + 命中计数 | context rot (research.trychroma.com/context-rot) | context rot 实证：18 模型远未满窗召回即不可靠；打分函数加 e^(-λt) 与 read_ledger 命中计数（A3 同构） | 低 |
+| B5 | SQLite mmap 常驻替代临时表 | Tantivy mmap 实证 (braintrust.dev/blog/nitro) | memory_candidates 每次建内存 trigram 临时表改为 WAL + PRAGMA mmap_size 常驻——热数据 OS page cache 驻留，免每次建表 IO | 低-中 |
+| B6 | LLM-as-judge 压缩门禁 | K-Precision 度量 (ACM 3805696.3846019) | 压缩前后「可答性」抽检：压缩率单指标误导，三维评估（困惑度/忠实度/下游任务）中最经济的是同模型一句追问门禁 | 中 |
+| B7 | context folding | AgentFold (arXiv 2510.11967) | 最近笔记之前的历史替换为「任务+笔记」、其后工具输出原样保留——比全量压缩保真、比保留全部省 token；压缩算法的另一档位 | 中 |
+| B8 | 重排器 | ll-core 先例 (docs.rs/crate/ll-core) | bge-reranker ONNX 内嵌数百 MB 违背单二进制——观望；ll-core 内嵌 ms-marco-MiniLM 是可行先例，待 B4/B7 落地后实测召回不足再评 | 观望 |
+| B9 | GraphRAG | 成本账 (arXiv 2506.05690) | 索引 token 5.8 倍、构建 40 倍耗时、收益集中多跳与全局问题——单二进制 CLI 不做 | 不做 |
+
+#### 45.3 安全防护与错误避免（现状：权限模式 + 命令风险四级 + redact + git 快照 + 文件锁；缺口：无循环熔断、无自动快照触发、无污点传播、Windows 无进程级沙箱、错误响应不分型）
+
+| # | 方向 | 依据 | 机制与判据 | 复杂度 |
+|---|---|---|---|---|
+| C1 | doom loop 熔断 | 循环失败实证 (arXiv 2607.01641) | 工具调用指纹 = (tool, args 哈希)，窗口内同指纹超阈直接熔断并回报；与 64 步预算互补（指纹管重复、预算管总量） | 极低 |
+| C2 | 错误分级重试表 | agentguard 分类 (pypi.org/project/agentguard-llm) | 429→指数退避重试；503 过载→退避或切换；token 超限与逻辑错→不重试直接上报；对照既有 401/404 hint 纪律 | 低 |
+| C3 | 预工具自动 git 快照 | Codex hooks 模式 (codex.danielvaughan.com/2026/04/25/...) | 写工具执行前自动 git 快照（复用既有快照基建），失败可回滚；触发条件=风险分级 ≥Confirm | 极低 |
+| C4 | .git 与自身配置只读不变式 | Codex 跨平台不变式 | .git 恒只读、环境变量脱敏剥离 token 类、symlink 先解析防逃逸——写成架构测试钉死 | 低 |
+| C5 | 不可信内容统一包装 + 污点最小子集 | Spotlighting (arXiv 2403.14720) + CaMeL (arXiv 2503.18813) | 网页/文件外部内容统一 delimiting 包装并挂污点标记；污点值禁入命令参数与网络请求参数（CaMeL IFC 的最小可落子集）；注意 ADI 攻击证明纯文本标签可伪造——污点绑定必须在 harness 内部结构而非提示词文本 | 中 |
+| C6 | 工具调用结构化日志 + 回放 | 事故后分析地基 | 每次工具调用（tool/args/结果摘要/耗时）落结构化日志，与 §41 journal 埋点、§18 回溯共用——事故复盘从「猜」变「查」 | 低 |
+| C7 | Windows 受限令牌沙箱 | Codex Windows DACL (codex.danielvaughan.com/2026/05/03/...) | CreateRestrictedToken（deny-only SID、剥离特权）+ 工作区 DACL + Job Object 父亡清理；注意 Codex 实际用受限令牌而非 AppContainer——安装期需特权是落地门槛，P2 观测后立项 | 中 |
+| C8 | 威胁建模 checklist | MAESTRO × OWASP AST10 (owasp.org/www-project-agentic-skills-top-10/) | MAESTRO 七层威胁→控制矩阵作安全评审 checklist；hf 侧重 Layer 3 框架与记忆层 | 文档件 |
+| C9 | 检测器路线 | Gemini 防御经验 (arXiv 2505.14534) | 注入检测器 FPR 偏高只能作信号不作门禁；InjecGuard 类触发词偏置误杀近随机——不立项，C5 系统层路线为准 | 不做 |
+
+#### 45.4 思考智能与性能（现状：effort 三档 + 64 步预算 + plan/todo 账本 + steer 队列；缺口：无 verifier、无 best-of-N、无 plan 复审、无预读缓存）
+
+| # | 方向 | 依据 | 机制与判据 | 复杂度 |
+|---|---|---|---|---|
+| D1 | 终态机器 verifier + 失败才 best-of-N | MAV (arXiv 2502.20379) | 编译通过/测试/exit code 充当 verifier（不必是模型）；任务收尾机器校验不过才触发 2-3 分支局部回溯——终态 verifier 把误通过率 57%→21% | 低 |
+| D2 | plan 同模型二次审 | plan 验证实证 (arXiv 2509.02761) | plan 档产出后同模型一句「找出该计划三个最可能失败点」复审再进执行；固定计划信息对高复杂任务 +7.2pp | 低 |
+| D3 | 信息充分性追问 | SIM-RAG (arXiv 2505.02811) | 分析类任务交答案前自问「现有信息是否充分，缺什么」——一段提示词的契约升级（§35 P1 输出契约合流） | 低 |
+| D4 | 难度自评驱动 effort | ASRR (arXiv 2505.15400) | 任务开头自评难度分档映射 effort 三档——logprobs 熵类方案（DEER/EAT）国产 API 不开放，用提示词自评替代 | 低 |
+| D5 | 并行 subagent orchestrator-synthesizer | Anthropic 多代理系统 (anthropic.com/research/multi-agent-research-system) | 任务描述自包含、subagent 只回提炼结论、synthesizer 收敛；token 约 15 倍——仅高价值并行任务启用，与 §30 spawn 面合流 | 中 |
+| D6 | 目录树快照 + rg 结果 LRU | Claude Code 预取模式 | mtime 失效的目录树快照常驻 + 搜索结果 LRU——交互延迟大头；配合 B5 mmap 常驻同一批做 | 低 |
+| D7 | 预读/推测执行 | SpecBox (arXiv 2607.23933) | 回合开始预读 git status/manifest（无竞态窗口内并行）；MCP 工具列表预握手提前到会话建立时 | 低 |
+| D8 | simhash 工具输出去重 | Manku 2007 经典 | 工具输出缓存近重复检测（汉明距离 ≤3），重复读同一文件近似内容不再二次全量注入——与 read_ledger 语义互补 | 中 |
+| D9 | 启动纪律 | Codex Rust 冷启动 <200ms | 忌启动同步 spawn 子进程；MCP 连接已异步——保持并写进架构测试 | 纪律件 |
+
+#### 45.5 判决汇总与分相
+
+- **P0 首轮（全低成本高收益，内存换性能首批兑现）**：C1 doom loop 熔断 → B1 tool result 清除 → B3 前缀稳定性审计 + B2 缓存安全压缩 fork → C2 错误分级重试表 → C3 预工具 git 快照 → B4/A3 检索打分时间衰减 + 命中计数。六件合计预估 <800 行，互不依赖可小批拆落。
+- **P1 第二轮（记忆与验证成型）**：A1 条目化注入 + CoALA 标注（依赖 §40 P2 后半晋升管线骨架）→ A4 经验记忆库（与 §41 信号源合流）→ A2 双时态字段 → D1 终态 verifier → D2 plan 二次审 → B5 SQLite mmap + D6 快照/LRU → C4/C9 架构不变式测试 → C5 污点最小子集。
+- **P2 观测后立项**：A5 sleep-time 整理（走 §44 P1 hooks 通道）→ B6 压缩门禁 → B7 folding → C6 结构化日志 → D5 并行 subagent → D8 simhash → C7 Windows 沙箱。
+- **不做**：B9 GraphRAG、C9 注入检测器、训练类压缩方案（SAC/LongAttnComp）、AppContainer 优先路线。
+- **三线合流注记**：A4 经验库 = §40 晋升管线 = §41 journal 信号源 = §44 ironclaw memory-curation hook——四份路线指向同一接缝，落地时一次设计四个消费面；B4 与 A3 是同一衰减函数的两个调用点；C6 与 §18 回溯、§41 埋点共用。
+
+**来源（2026-12-10 网络核实，未克隆仓库）**：记忆轴 arXiv 2310.08560 (MemGPT) / 2504.19413 (mem0) / 2501.13956 (Zep) / 2405.14831 与 2502.14802 (HippoRAG 1/2) / 2502.12110 (A-MEM) / 2505.22101 (MemOS) / 2309.02427 (CoALA) / 2310.10134 (CLIN)；上下文轴 anthropic.com/engineering/effective-context-engineering-for-ai-agents / platform.claude.com/docs/en/build-with-claude/context-editing / claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything / arXiv 2309.17453 (StreamingLLM) / 2510.11967 (AgentFold) / research.trychroma.com/context-rot / arXiv 2403.12968 (LLMLingua-2)；安全轴 arXiv 2503.18813 (CaMeL) / 2505.22852 / 2403.14720 (Spotlighting) / 2406.13352 (AgentDojo) / 2606.27567 (防御不可达) / 2607.01641 (循环失败) / 2505.14534 (Gemini 检测经验) / codex.danielvaughan.com 沙箱与回滚系列 / owasp.org AST10；思考轴 arXiv 2504.13828 (TTS 综述) / 2502.20379 (MAV) / 2509.02761 (plan 验证) / 2505.15400 (ASRR) / 2505.02811 (SIM-RAG) / anthropic.com/research/multi-agent-research-system / arXiv 2607.23933 (SpecBox) / 2607.03333 (SPORK)。许可证核实：本文档仅采设计判据与论文思想，未移植代码，不入 NOTICE。
