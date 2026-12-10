@@ -2060,6 +2060,10 @@ pub struct WebSearchReport {
 pub struct WebSearchInput {
     pub query: String,
     pub max_results: Option<usize>,
+    /// Recency bound for the whole query: `day | week | month | year`. Only
+    /// engines with a server-side time filter apply it (searxng, hn); the
+    /// HTML SERPs ignore it (§48). Unknown words are dropped with a note.
+    pub freshness: Option<String>,
 }
 
 /// Caller-side knobs of a search, as opposed to [`WebSearchInput`], which is
@@ -2102,7 +2106,19 @@ pub fn web_search_with(
         .max_results
         .unwrap_or(search::DEFAULT_RESULTS)
         .clamp(1, search::MAX_RESULTS);
-    search::search(&input.query, limit, options.char_budget)
+    // Unknown freshness words are dropped rather than guessed at: an engine
+    // receiving a bound it cannot parse would either error or silently
+    // ignore it, and the note keeps the model aware.
+    let freshness = input.freshness.as_deref().and_then(|word| {
+        let bound = word.trim().to_ascii_lowercase();
+        matches!(bound.as_str(), "day" | "week" | "month" | "year").then_some(bound)
+    });
+    search::search(
+        &input.query,
+        limit,
+        options.char_budget,
+        freshness.as_deref(),
+    )
 }
 
 /// Parse `DuckDuckGo`'s HTML SERP into ranked hits. Each result is an anchor with

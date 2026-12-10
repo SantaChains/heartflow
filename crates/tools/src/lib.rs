@@ -416,12 +416,17 @@ pub fn web_fetch_tool_spec() -> ToolSpec {
 pub fn web_search_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "web_search",
-        description: "Search the web with a text query and return ranked results as (title, URL, snippet) references, not page bodies. Use it to discover which page answers a question, then web_fetch the URL you want. Asks several keyless engines at once and merges them: each hit lists its engines and rank in each, so a URL several engines agree on is the safer pick. Engines that fail are named in `failed`, never silently replaced; an engine that answered off-topic (at most half of the query's terms in its results) stands aside into `failed` too when another engine is on-topic, and every engine off-topic keeps the results with a note. Links on the blocked-site list (anti-bot walls, JS-only shells — web_fetch cannot read them) are removed before ranking and counted in `excluded`; do not try to fetch those. Default engines are ddg and bing; HEARTFLOW_SEARCH_ENGINES may add structured site adapters (arxiv, github, crossref, wayback, wikipedia[:lang], searxng:<instance>) that query official keyless endpoints instead of scraping HTML. max_results defaults to 8, capped at 25.",
+        description: "Search the web with a text query and return ranked results as (title, URL, snippet) references, not page bodies. Use it to discover which page answers a question, then web_fetch the URL you want. Asks several keyless engines at once and merges them: each hit lists its engines and rank in each, so a URL several engines agree on is the safer pick. Engines that fail are named in `failed`, never silently replaced; an engine that answered off-topic (at most half of the query's terms in its results) stands aside into `failed` too when another engine is on-topic, and every engine off-topic keeps the results with a note. Links on the blocked-site list (anti-bot walls, JS-only shells — web_fetch cannot read them) are removed before ranking and counted in `excluded`; do not try to fetch those. Default engines are ddg and bing; HEARTFLOW_SEARCH_ENGINES may add structured endpoints that skip HTML scraping entirely: hn (Hacker News via its official API — dated and scored, the right first stop for tech-current events and community discussions), arxiv, github, crossref, wayback, wikipedia[:lang], searxng:<instance>. The default pair scrapes HTML SERPs: Bing routes by mkt (a CN exit no longer pins the query to the Chinese index) but still answers with whatever its market index ranks, and DuckDuckGo is frequently bot-gated from datacenter IPs. For facts and recency, prefer a structured engine over scraping: `hn` for discussions/news, the site adapters for papers/code/citations, and web_fetch on the official source you already know. max_results defaults to 8, capped at 25.",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "query": { "type": "string" },
-                "max_results": { "type": "integer", "minimum": 1, "maximum": 25 }
+                "max_results": { "type": "integer", "minimum": 1, "maximum": 25 },
+                "freshness": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "year"],
+                    "description": "Restrict to recently published/updated pages when the engine supports a server-side time filter (searxng, hn); HTML SERPs ignore it."
+                }
             },
             "required": ["query"],
             "additionalProperties": false

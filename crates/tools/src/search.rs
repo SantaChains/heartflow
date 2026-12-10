@@ -68,12 +68,16 @@ pub(crate) trait SearchEngine: Send + Sync {
     /// Marker written into `engines` arrays and failure notes.
     fn id(&self) -> String;
 
-    /// Ask for about `count` results.
+    /// Ask for about `count` results. `freshness` is the caller's recency
+    /// bound (`"day" | "week" | "month" | "year"`, §48): engines with a
+    /// server-side time filter apply it (searxng `time_range`, hn numeric
+    /// window), the rest ignore it — an HTML-only engine must not pretend.
     fn search(
         &self,
         client: &reqwest::blocking::Client,
         query: &str,
         count: usize,
+        freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure>;
 }
 
@@ -82,9 +86,10 @@ pub(crate) fn search(
     query: &str,
     limit: usize,
     char_budget: usize,
+    freshness: Option<&str>,
 ) -> Result<WebSearchReport, WebError> {
     let (engines, problems) = engines::configured();
-    search_with(&engines, problems, query, limit, char_budget)
+    search_with(&engines, problems, query, limit, char_budget, freshness)
 }
 
 fn search_with(
@@ -93,9 +98,10 @@ fn search_with(
     query: &str,
     limit: usize,
     char_budget: usize,
+    freshness: Option<&str>,
 ) -> Result<WebSearchReport, WebError> {
     let client = crate::web::search_client()?;
-    let outcomes = fan_out(engines, &client, query, limit);
+    let outcomes = fan_out(engines, &client, query, limit, freshness);
 
     let mut answered: Vec<(String, Vec<WebSearchHit>)> = Vec::new();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
@@ -306,13 +312,16 @@ fn fan_out(
     client: &reqwest::blocking::Client,
     query: &str,
     count: usize,
+    freshness: Option<&str>,
 ) -> Vec<Result<Vec<WebSearchHit>, Gated>> {
     thread::scope(|scope| {
         let pending: Vec<_> = engines
             .iter()
             .map(|engine| {
                 scope.spawn(move || {
-                    health::run_gated(&engine.id(), || engine.search(client, query, count))
+                    health::run_gated(&engine.id(), || {
+                        engine.search(client, query, count, freshness)
+                    })
                 })
             })
             .collect();
@@ -402,6 +411,7 @@ mod tests {
             _client: &reqwest::blocking::Client,
             _query: &str,
             _count: usize,
+            _freshness: Option<&str>,
         ) -> Result<Vec<WebSearchHit>, EngineFailure> {
             self.answer.clone().map(|hits| {
                 hits.iter()
@@ -438,7 +448,7 @@ mod tests {
     fn run(engines: &[Box<dyn SearchEngine>], budget: usize) -> Result<WebSearchReport, WebError> {
         // "example" matches the scripted URLs, so the KI-011 relevance guard
         // reads the fixtures as on-topic and stays out of the way here.
-        search_with(engines, Vec::new(), "example", 25, budget)
+        search_with(engines, Vec::new(), "example", 25, budget, None)
     }
 
     #[test]
@@ -698,6 +708,42 @@ mod tests {
     }
 
     #[test]
+    fn freshness_reaches_every_engine() {
+        // §48: the bound rides the trait signature so each engine decides
+        // what to do with it; the aggregate never rewrites the query.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct Probe(std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>);
+        impl SearchEngine for Probe {
+            fn id(&self) -> String {
+                "probe".to_string()
+            }
+            fn search(
+                &self,
+                _client: &reqwest::blocking::Client,
+                _query: &str,
+                _count: usize,
+                freshness: Option<&str>,
+            ) -> Result<Vec<WebSearchHit>, EngineFailure> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(freshness.map(str::to_string));
+                Ok(Vec::new())
+            }
+        }
+        let engines: Vec<Box<dyn SearchEngine>> =
+            vec![Box::new(Probe(std::clone::Clone::clone(&seen)))];
+        let _ = search_with(&engines, Vec::new(), "q", 5, 12000, Some("week"));
+        let _ = search_with(&engines, Vec::new(), "q", 5, 12000, None);
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            &[Some("week".to_string()), None]
+        );
+    }
+
+    #[test]
     fn config_problems_reach_the_note() {
         let report = search_with(
             &[listing("ok", &["https://one.example/"])],
@@ -705,6 +751,7 @@ mod tests {
             "example",
             25,
             ROOMY,
+            None,
         )
         .expect("answers");
         assert_eq!(
@@ -762,8 +809,12 @@ mod tests {
         let max_results = std::env::var("HF_LIVE_MAX")
             .ok()
             .and_then(|max| max.parse().ok());
-        let report = crate::web::web_search(&crate::web::WebSearchInput { query, max_results })
-            .expect("at least one engine answers");
+        let report = crate::web::web_search(&crate::web::WebSearchInput {
+            query,
+            max_results,
+            freshness: None,
+        })
+        .expect("at least one engine answers");
         eprintln!("{report:#?}");
         assert!(!report.hits.is_empty());
     }

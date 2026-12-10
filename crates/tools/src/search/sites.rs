@@ -28,6 +28,7 @@ impl SearchEngine for Arxiv {
         client: &Client,
         query: &str,
         count: usize,
+        _freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         // Multi-word queries need quoting; a bare phrase would be an invalid
         // arXiv field expression.
@@ -61,6 +62,7 @@ impl SearchEngine for Github {
         client: &Client,
         query: &str,
         count: usize,
+        _freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         let mut endpoint = builtin_endpoint("https://api.github.com/search/repositories")?;
         endpoint
@@ -110,6 +112,7 @@ impl SearchEngine for Wikipedia {
         client: &Client,
         query: &str,
         count: usize,
+        _freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         let mut endpoint =
             builtin_endpoint(&format!("https://{}.wikipedia.org/w/api.php", self.lang))?;
@@ -139,6 +142,7 @@ impl SearchEngine for Crossref {
         client: &Client,
         query: &str,
         count: usize,
+        _freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         let mut endpoint = builtin_endpoint("https://api.crossref.org/works")?;
         endpoint
@@ -165,6 +169,7 @@ impl SearchEngine for Wayback {
         client: &Client,
         query: &str,
         count: usize,
+        _freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         // A scheme-less host is allowed: users type "example.com/page", the
         // CDX API accepts that. Anything with spaces is not a URL.

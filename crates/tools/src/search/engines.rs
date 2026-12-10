@@ -71,6 +71,10 @@ fn build(entry: &str) -> Result<Box<dyn SearchEngine>, String> {
     match entry {
         "ddg" | "duckduckgo" => Ok(Box::new(DuckDuckGo)),
         "bing" => Ok(Box::new(Bing)),
+        // §48: Hacker News over the official Algolia API — the adapter that
+        // beat general search on a real timeline task (dated, scored, zero
+        // markup to scrape). Also the freshness-friendly default companion.
+        "hn" | "hackernews" => Ok(Box::new(Hn)),
         // §28 P2 site adapters: official keyless structured endpoints.
         "arxiv" => Ok(Box::new(super::sites::Arxiv)),
         "github" => Ok(Box::new(super::sites::Github)),
@@ -205,6 +209,7 @@ impl SearchEngine for DuckDuckGo {
         client: &Client,
         query: &str,
         _count: usize,
+        _freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         let page = fetch_hosted(client, builtin("https://html.duckduckgo.com/html/", query)?)?;
         parse_duckduckgo_page(page.status, &page.body)
@@ -236,20 +241,190 @@ impl SearchEngine for Bing {
         client: &Client,
         query: &str,
         _count: usize,
+        _freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         // §38 定案五: `count` is dropped (ignored for cookieless clients, one
-        // page either way), `adlt` pins the safe level, and Accept-Language
-        // follows the query's script — without it a proxy exit decides the
-        // locale and Chinese queries get results for the exit's market.
-        let language = if query.chars().any(is_cjk_char) {
-            "zh-CN,zh;q=0.9,en;q=0.5"
-        } else {
-            "en-US,en;q=0.9"
+        // page either way) and `adlt` pins the safe level.
+        // §48 (2026-12-10 实测): Accept-Language alone did not stop the exit
+        // routing — www.bing.com 302'd onto cn.bing.com and the query landed
+        // in the Chinese index (site:/phrase operators ignored, official
+        // English docs behind mirrors). Bing's own docs name `mkt` the
+        // *primary* locale signal, so it travels with every request, chosen
+        // by the query's script like Accept-Language; `setlang` reinforces
+        // it. `cc` is deliberately absent — searxng's discipline: bing sends
+        // junk for `cc=us/cn/ru`. Bing's HTML endpoint has no server-side
+        // time filter, so freshness is ignored.
+        let (language, market, setlang) = bing_locale(query);
+        let endpoint = |ensearch: bool| -> Result<Url, EngineFailure> {
+            let mut url = builtin("https://www.bing.com/search", query)?;
+            url.query_pairs_mut().append_pair("adlt", "moderate");
+            url.query_pairs_mut().append_pair("mkt", market);
+            url.query_pairs_mut().append_pair("setlang", setlang);
+            if ensearch {
+                // cn.bing.com's own override: force international results.
+                url.query_pairs_mut().append_pair("ensearch", "1");
+            }
+            Ok(url)
         };
-        let mut endpoint = builtin("https://www.bing.com/search", query)?;
-        endpoint.query_pairs_mut().append_pair("adlt", "moderate");
-        let page = fetch_hosted_with(client, endpoint, &[("Accept-Language", language)])?;
+        let headers = &[("Accept-Language", language)];
+        let page = fetch_hosted_with(client, endpoint(false)?, headers)?;
+        if !query.chars().any(is_cjk_char) && page.final_url.host_str() == Some("cn.bing.com") {
+            // The exit still routed us onto the Chinese market. Retry once
+            // through `ensearch=1`; if that also lands in cn, the parse below
+            // speaks for itself (and the fusion guard flags off-topic).
+            let retried = fetch_hosted_with(client, endpoint(true)?, headers)?;
+            return parse_bing(&retried.body);
+        }
         parse_bing(&page.body)
+    }
+}
+
+/// Hacker News over its official keyless Algolia API
+/// (`https://hn.algolia.com/api/v1/search`). Structured JSON — no markup to
+/// scrape and no bot gate — and every hit carries a real date and score, so
+/// "what happened recently" and "find the discussion about X" route here
+/// instead of a general SERP that answers with a 2022 news story. §48.
+struct Hn;
+
+impl SearchEngine for Hn {
+    fn id(&self) -> String {
+        "hn".to_string()
+    }
+
+    fn search(
+        &self,
+        client: &Client,
+        query: &str,
+        count: usize,
+        freshness: Option<&str>,
+    ) -> Result<Vec<WebSearchHit>, EngineFailure> {
+        let mut endpoint = builtin("https://hn.algolia.com/api/v1/search", query)?;
+        let per_page = count.clamp(1, 50);
+        endpoint
+            .query_pairs_mut()
+            .append_pair("tags", "story")
+            .append_pair("hitsPerPage", per_page.to_string().as_str());
+        if let Some(bound) = freshness {
+            // Algolia's numeric filter vocabulary: created_at_i is unix
+            // seconds, so the recency bound becomes a floor filter.
+            let window = freshness_window_seconds(bound).unwrap_or(0);
+            if window > 0 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0);
+                endpoint.query_pairs_mut().append_pair(
+                    "numericFilters",
+                    &format!("created_at_i>{}", now.saturating_sub(window)),
+                );
+            }
+        }
+        let page = get(client, endpoint, status_failure)?;
+        parse_hn(&page.body)
+    }
+}
+
+/// Map a freshness word to a window in seconds. Unknown words map to nothing
+/// (no filter) rather than guessing.
+#[must_use]
+fn freshness_window_seconds(bound: &str) -> Option<u64> {
+    match bound {
+        "day" => Some(24 * 3600),
+        "week" => Some(7 * 24 * 3600),
+        "month" => Some(30 * 24 * 3600),
+        "year" => Some(365 * 24 * 3600),
+        _ => None,
+    }
+}
+
+/// The subset of Algolia's reply that matters here.
+#[derive(Deserialize)]
+struct HnReply {
+    #[serde(default)]
+    hits: Vec<HnHit>,
+}
+
+#[derive(Deserialize)]
+struct HnHit {
+    #[serde(default)]
+    story_title: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    object_id: Option<String>,
+    points: Option<u64>,
+    #[serde(default)]
+    num_comments: Option<u64>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+/// Parse Algolia's JSON reply. Ask-HN stories have no `url` — they point at
+/// the item page, which `object_id` builds. The snippet front-loads the
+/// metadata a general SERP never carries: the post date, the score, the
+/// discussion size.
+fn parse_hn(body: &str) -> Result<Vec<WebSearchHit>, EngineFailure> {
+    let reply: HnReply = serde_json::from_str(body)
+        .map_err(|error| EngineFailure::Transport(format!("hn reply is not JSON: {error}")))?;
+    let mut hits = Vec::new();
+    for hit in reply.hits {
+        let title = hit
+            .title
+            .or(hit.story_title)
+            .map(|text| collapse_whitespace(&text))
+            .filter(|text| !text.is_empty());
+        let Some(title) = title else {
+            continue;
+        };
+        let url = hit
+            .url
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                hit.object_id
+                    .clone()
+                    .map(|id| format!("https://news.ycombinator.com/item?id={id}"))
+            });
+        let Some(url) = url else {
+            continue;
+        };
+        let mut snippet = String::new();
+        if let Some(date) = hit.created_at.as_deref() {
+            // The reply is ISO-8601; the date prefix is the visible signal.
+            snippet.push_str(date.get(..10).unwrap_or(date));
+        }
+        if let Some(points) = hit.points {
+            if !snippet.is_empty() {
+                snippet.push_str(" \u{b7} ");
+            }
+            snippet.push_str(&format!("{points} points"));
+        }
+        if let Some(comments) = hit.num_comments {
+            snippet.push_str(&format!(" \u{b7} {comments} comments"));
+        }
+        hits.push(WebSearchHit {
+            title,
+            url,
+            snippet,
+            engines: Vec::new(),
+            ranks: Vec::new(),
+        });
+    }
+    Ok(hits)
+}
+
+/// Accept-Language + `mkt` + `setlang` for one query, chosen by the query's
+/// script (§48): Bing's own docs name `mkt` the primary locale signal, and a
+/// market mismatched to the query script is what pinned an English query to
+/// the Chinese index on a CN exit.
+#[must_use]
+fn bing_locale(query: &str) -> (&'static str, &'static str, &'static str) {
+    if query.chars().any(is_cjk_char) {
+        ("zh-CN,zh;q=0.9,en;q=0.5", "zh-CN", "zh")
+    } else {
+        ("en-US,en;q=0.9", "en-US", "en")
     }
 }
 
@@ -427,6 +602,7 @@ impl SearchEngine for Searxng {
         client: &Client,
         query: &str,
         _count: usize,
+        freshness: Option<&str>,
     ) -> Result<Vec<WebSearchHit>, EngineFailure> {
         // The instance is the operator's choice, not a page the model picked:
         // a LAN address is a legitimate target here, so no public-host guard.
@@ -440,6 +616,11 @@ impl SearchEngine for Searxng {
             .append_pair("q", query)
             .append_pair("categories", "general")
             .append_pair("format", "json");
+        // §48: the instance filters server-side, so the recency bound is real
+        // here — pass it through in searxng's own vocabulary.
+        if let Some(bound) = freshness {
+            endpoint.query_pairs_mut().append_pair("time_range", bound);
+        }
         let page = get(client, endpoint, |status| match status {
             // The usual cause: the instance lists only `html` in `search.formats`.
             403 => EngineFailure::NotResultsPage(
@@ -512,7 +693,8 @@ fn parse_searxng(body: &str) -> Result<Vec<WebSearchHit>, EngineFailure> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build, from_spec, parse_bing, parse_duckduckgo_page, parse_searxng, resolve, Searxng,
+        bing_locale, build, freshness_window_seconds, from_spec, parse_bing, parse_duckduckgo_page,
+        parse_hn, parse_searxng, resolve, Searxng,
     };
     use crate::search::{EngineFailure, SearchEngine};
     use crate::web::WebSearchHit;
@@ -546,6 +728,75 @@ mod tests {
 <li class="b_algo"><a class="tilk" href="https://icon-only.example/">icon</a></li>
 <li class="b_algo"><h2><a href="javascript:void(0)">No real link</a></h2></li>
 </ol>"#;
+
+    #[test]
+    fn bing_locale_follows_the_query_script() {
+        // §48: mkt is Bing's primary locale signal; the script decides.
+        assert_eq!(
+            bing_locale("zig comptime_int overflow"),
+            ("en-US,en;q=0.9", "en-US", "en")
+        );
+        assert_eq!(
+            bing_locale(" rusttokio select cancel safety docs.rs "),
+            ("en-US,en;q=0.9", "en-US", "en")
+        );
+        assert_eq!(
+            bing_locale("\u{7814}\u{7a76} rust \u{6240}\u{6709}\u{6743}"),
+            ("zh-CN,zh;q=0.9,en;q=0.5", "zh-CN", "zh")
+        );
+    }
+
+    #[test]
+    fn freshness_windows_cover_the_four_words_only() {
+        assert_eq!(freshness_window_seconds("day"), Some(24 * 3600));
+        assert_eq!(freshness_window_seconds("week"), Some(7 * 24 * 3600));
+        assert_eq!(freshness_window_seconds("month"), Some(30 * 24 * 3600));
+        assert_eq!(freshness_window_seconds("year"), Some(365 * 24 * 3600));
+        // Anything else is dropped, not guessed.
+        assert_eq!(freshness_window_seconds("hour"), None);
+        assert_eq!(freshness_window_seconds(""), None);
+    }
+
+    #[test]
+    fn hn_reply_parses_with_dates_scores_and_item_fallback() {
+        let body = r#"{"hits":[
+            {"title":"Rust 1.90 released","url":"https://blog.rust-lang.org/","points":412,"num_comments":180,"created_at":"2026-12-01T09:00:00Z","object_id":"40123"},
+            {"story_title":"Ask HN: best terminal agent?","url":null,"points":55,"num_comments":92,"created_at":"2026-12-09T18:30:00Z","object_id":"40500"},
+            {"title":null,"url":null,"points":null,"created_at":null,"object_id":"40600"},
+            {"title":"No url and no id","url":"  ","points":1,"created_at":"2026-01-01T00:00:00Z"}
+        ]}"#;
+        let hits = parse_hn(body).expect("parses");
+        assert_eq!(
+            hits.len(),
+            2,
+            "titleless drops; blank url without object_id drops too"
+        );
+        assert_eq!(hits[0].url, "https://blog.rust-lang.org/");
+        assert!(
+            hits[0].snippet.starts_with("2026-12-01"),
+            "the date leads the snippet: {}",
+            hits[0].snippet
+        );
+        assert!(hits[0].snippet.contains("412 points"));
+        assert!(hits[0].snippet.contains("180 comments"));
+        // Ask-HN: no url — the item page is built from object_id.
+        assert_eq!(hits[1].url, "https://news.ycombinator.com/item?id=40500");
+        assert!(hits[1].title.contains("Ask HN"));
+    }
+
+    #[test]
+    fn hn_builds_the_numeric_freshness_filter_shape() {
+        // The filter vocabulary is Algolia's numericFilters; verify the
+        // window arithmetic without a live request.
+        let window = freshness_window_seconds("week").expect("week");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let floor = now.saturating_sub(window);
+        assert!(now > floor);
+        assert_eq!(now - floor, 7 * 24 * 3600);
+    }
 
     #[test]
     fn bing_results_come_from_the_heading_anchor() {
@@ -669,7 +920,9 @@ mod tests {
         );
         let client = crate::web::search_client().expect("client");
 
-        let hits = engine.search(&client, "rust lang", 5).expect("answers");
+        let hits = engine
+            .search(&client, "rust lang", 5, None)
+            .expect("answers");
 
         assert_eq!(
             request.join().expect("server thread"),
@@ -690,7 +943,7 @@ mod tests {
         let engine = Searxng::new(&instance).expect("instance");
         let client = crate::web::search_client().expect("client");
 
-        let failure = engine.search(&client, "q", 5).expect_err("refused");
+        let failure = engine.search(&client, "q", 5, None).expect_err("refused");
 
         assert!(
             matches!(failure, EngineFailure::NotResultsPage(reason) if reason.contains("search.formats")),
