@@ -1953,3 +1953,24 @@ luban 是**构建期的静态配置管线**：定义（XML `Defines`，程序维
 ### 47.3 来源（2026-12-10 核实）
 
 `archive/luban`（浅克隆 @ HEAD，MIT © Code Philosophy Technology Ltd.，v5.x）；README（核心特性/AI Native 节）、src/Luban.Core 结构（Datas 十六种运行时值/Defs 定义族/Diagnostics 三件套/Validator 插件化）、ai/skills 六个 SKILL.md、src/Luban.Validator.Builtin 校验器集、golden 测试说明。许可证 MIT——只取元模式判据不取代码，不入 NOTICE。
+
+## 48. 搜索工具实测复判与引擎面增强（2026-12-10 用户九次实测 + 四家调研，批次落地）
+
+**用户实测结论**（9 次 web_search，fixture=Jai 时间线 / zig comptime / tokio cancel safety）：①ddg 每次都是 bot challenge（html.duckduckgo.com 直接拿 202 挑战页）——「并发多引擎」实际退化为 bing 单引擎；②出口 302 落 cn.bing.com，`setlang/cc/mkt` 未发、Accept-Language 独木难支，英文查询整个落进中文索引（ziglang.org/zh-CN、菜鸟、知乎、百度百科在前，官方英文文档在后）；③site:/引号短语被中文市场 bing 改写无视；④区分词失效（tokio cancel safety 查出日本男团百科）；⑤时效性为零（Jai 只捞到 2022 infoq.cn）。同时确认工具工程面扎实：engines/ranks、failed 透明、excluded 报告、KI-011 离题检测真触发且自陈、char_budget/truncated/nextOffset 分页、robots 与黑名单执行到位。**用户定位**：「粗筛线索可用，事实核验不行；事实用 web_fetch 打官方源或结构化 API——hn.algolia 一次请求拿到带日期分数的列表，质量远超搜索」。
+
+**四家调研**：
+
+- **searxng**（浅拉 bing.py/duckduckgo.py 引擎源）：bing 的 `mkt` 是官方文档点名的**主 locale 信号**（"Specifying the market helps Bing route the request"），`setlang`+`cc` 辅助，`cc=us/cn/ru` 不发（"bing just sends junk for these"）；**bing 的 HTML 端点没有服务端时间过滤**（"time-range results are not supported since they depend on JavaScript"）——freshness 在 bing 上无解是结构性的。ddg 的 2025 Q3/Q4 收紧后，过 bot 挑战的唯一现实路径是 curl_cffi 的 `impersonate=firefox` **TLS 指纹伪装**——reqwest（rustls）不可能通过；ddg 在 hf 的技术栈下是死引擎，留在清单里只为有代理出口的机器。
+- **opencode**（archive 本地）：websearch 是**五家 API 型引擎插件**（Exa/Tavily/Firecrawl/Parallel/TinyFish，全部 API key）——现代 agent 的主流路线是「搜索即 API」，HTML 硬闯是下策。印证 hf 的结构化适配器方向（§28 P2）。
+- **spider**（spider-rs，Rust 最快爬虫库）：并发抓取 + chrome 渲染 feature，loopback 10 万页 3.9s——未来若做 batch crawl 功能是现成依赖候选；对 web_search 无直接增益（agent 要的是「查询→结果」不是自建索引）。
+- **stract**（StractOrg，Rust 全栈搜索引擎）：tinkerer 向完整搜索（爬虫+索引+排名）——思想对照，无移植增量。
+
+**批次落地（2026-12-10）**：
+
+1. **bing 国际化（G1 根治）**：`bing_locale(query)` 随查询脚本发三件套——Accept-Language + `mkt`（CJK→zh-CN，非 CJK→en-US）+ `setlang`；`cc` 按纪律不发。重定向落到 cn.bing.com 且查询非 CJK 时，**ensearch=1 重试一次**（cn.bing 自己的国际结果开关）。
+2. **hn 引擎（G5 落点）**：`hn.algolia.com/api/v1/search`（tags=story），JSON 无标记无挑战；snippet 前置日期+分数+评论数（`2026-12-01 · 412 points · 180 comments`），Ask-HN 无 url 时回退 item 页（object_id 拼接）；无 title 或无 url 且无 object_id 的条目丢弃。别名 hackernews。
+3. **freshness 参数（G5 补强）**：web_search 工具新增 `freshness`（day/week/month/year，enum）；SearchEngine trait 加 `freshness: Option<&str>` 形参，**支持服务端过滤的引擎才消费**——searxng 透传 `time_range`，hn 换算 numericFilters `created_at_i>` 下限，ddg/bing/arxiv/github/crossref/wayback/wikipedia 显式忽略（`_freshness`）；未知词在 web 层丢弃。聚合层（search/search_with/fan_out）全程透传不 rewriting 查询。
+4. **工具描述路由教诲**：description 写明 hn/适配器是事实与时效的首选、HTML SERP 是粗筛、CN 出口的 bing 行为——模型第一次选工具就走对路。
+5. 测试 ×5：bing_locale 脚本分流、freshness_window 四档+未知、hn 解析（日期/分数/评论/item 回退/两类丢弃）、hn 窗口算术、freshness 全链透传（Probe 引擎捕获两次调用）。tools 167 全绿。
+
+**余项**：公共 SearXNG 实例多关 JSON（记忆：无 JSON）——searxng 引擎依赖自建/局域网实例；Brave API 引擎（免费 2000 q/月，opencode/goose 同款路线）待用户要 key 再立项；ddg 正式移除清单待用户裁决（冷却机制已兜底，留着无害）。
