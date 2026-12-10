@@ -1,7 +1,8 @@
 use super::{
-    draw_synced, render_items, view, visible_window, wrapped_height, App, Chrome, GuideContext,
-    Item, Msg, PermissionChoice, Shell, TuiPermissionPrompter,
+    draw_synced, editor_with_text, render_items, view, visible_window, wrapped_height, App, Chrome,
+    GuideContext, Item, Msg, PermissionChoice, Shell, TuiPermissionPrompter,
 };
+use crate::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use runtime::{
     AgentEvent, PermissionPromptDecision, PermissionPrompter, PermissionRequest, TokenUsage,
@@ -48,6 +49,38 @@ fn request(tool: &str) -> Msg {
         input: r#"{"command":"rm -rf /"}"#.to_string(),
         reason: Some("the command looks destructive".to_string()),
     })
+}
+
+#[test]
+fn tool_summary_picks_the_semantic_field_per_tool() {
+    use super::tool_summary;
+    let obj = |json: &str| json.to_string();
+    assert_eq!(
+        tool_summary("bash", &obj(r#"{"command":"cargo test -p heartflow"}"#)),
+        "cargo test -p heartflow"
+    );
+    assert_eq!(
+        tool_summary("read_file", &obj(r#"{"path":"src/main.rs"}"#)),
+        "src/main.rs"
+    );
+    assert_eq!(
+        tool_summary(
+            "grep_search",
+            &obj(r#"{"pattern":"merge_order","path":"src"}"#)
+        ),
+        "merge_order"
+    );
+    assert_eq!(
+        tool_summary("web_fetch", &obj(r#"{"url":"https://example.test/page"}"#)),
+        "https://example.test/page"
+    );
+    // Long commands cut at 60 cells with an ellipsis.
+    let long = "x".repeat(90);
+    let gist = tool_summary("bash", &format!(r#"{{"command":"{long}"}}"#));
+    assert!(gist.ends_with('\u{2026}'));
+    // Unknown tool or junk input: empty gist, bare name still shows.
+    assert_eq!(tool_summary("mystery_tool", &obj("{}")), "");
+    assert_eq!(tool_summary("bash", "not json"), "");
 }
 
 #[test]
@@ -293,22 +326,68 @@ fn queued_follow_ups_merge_into_one_injection_at_the_boundary() {
 }
 
 #[test]
-fn queued_submit_echoes_a_pending_marker() {
+fn queued_submit_lands_as_a_user_block() {
     let mut app = App::new();
     app.model.begin_turn();
     for c in "hold".chars() {
         app.update(Msg::Key(char_key(c)));
     }
     app.update(Msg::Key(key(KeyCode::Enter)));
-    let Item::Line(line) = app.transcript.last().expect("echoed") else {
-        panic!("a queued submit echoes a transcript line");
+    // §46 批次 1: the submission is a User block verbatim; the queue outcome
+    // lives on the status line instead of mangling the echoed words.
+    let Some(Item::User { text }) = app.transcript.last() else {
+        panic!("a queued submit lands as a user block");
     };
+    assert_eq!(text, "hold");
+    assert!(app.status_note.contains("queued"), "{}", app.status_note);
+}
+
+#[test]
+fn user_submission_renders_as_a_tinted_block() {
+    let mut app = App::new();
+    // A two-line draft: the block must keep both lines (the old single-line
+    // echo collapsed them into one).
+    app.input = editor_with_text(&app.keymap, "first line\nsecond line");
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let Some(Item::User { .. }) = app.transcript.last() else {
+        panic!("a submission lands as a user block");
+    };
+    let theme = Theme::current();
+    let rows = render_items(&app.transcript);
+    let rendered: Vec<String> = rows
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect::<String>()
+        })
+        .collect();
+    let start = rendered
+        .iter()
+        .position(|row| row.contains("first line"))
+        .expect("block body present");
+    assert_eq!(rendered[start - 1], "", "a blank spacer opens the block");
     assert!(
-        line.spans
-            .iter()
-            .any(|span| span.content.contains("(queued)")),
-        "the echo is marked pending, not sent"
+        rendered[start].starts_with("❯ "),
+        "gutter marks the first row"
     );
+    assert!(
+        rendered[start + 1].contains("second line"),
+        "multi-line drafts keep their structure"
+    );
+    // Every text span of the block carries the user background.
+    for row in &rows[start..=start + 1] {
+        for span in &row.spans[1..] {
+            assert_eq!(
+                span.style.bg,
+                Some(theme.user_bg().ratatui()),
+                "block spans are tinted"
+            );
+        }
+    }
+    // And the block never folds: it is content, not process.
+    assert!(!app.transcript.last().expect("present").is_process());
 }
 
 #[test]
@@ -900,7 +979,10 @@ fn tool_use_flushes_text_then_result_clears_the_marker() {
         name: "bash".into(),
         input: "{}".into(),
     }));
-    assert_eq!(app.running_tool.as_deref(), Some("bash"));
+    assert_eq!(
+        app.running_tool.as_ref().map(|(name, _)| name.as_str()),
+        Some("bash")
+    );
     assert_eq!(
         app.transcript.len(),
         1,
@@ -1006,14 +1088,31 @@ fn long_tool_output_collapses_and_tab_expands_it() {
         is_error: false,
         duration_ms: None,
     }));
-    // Collapsed by default: only the marker row shows.
-    assert_eq!(render_items(&app.transcript).len(), 1);
+    // Collapsed by default: the marker plus a keep:end preview of the last
+    // three rows (§46 批次 3) — the tail is where failures say why.
+    let rows = render_items(&app.transcript);
+    assert_eq!(rows.len(), 4, "marker + 3 preview rows");
+    let text_of = |line: &ratatui::text::Line| {
+        line.spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect::<String>()
+    };
+    assert!(text_of(&rows[1]).contains("line 17"));
+    assert!(text_of(&rows[3]).contains("line 19"));
+    assert!(
+        rows[0]
+            .spans
+            .iter()
+            .any(|span| span.content.contains("17 more lines")),
+        "the hint counts the hidden rows"
+    );
     // Tab toggles the most recent tool result open (marker + 20 body rows).
     assert!(app.update(Msg::Key(key(KeyCode::Tab))));
     assert_eq!(render_items(&app.transcript).len(), 21);
-    // Tab again collapses it back.
+    // Tab again collapses it back to marker + preview.
     assert!(app.update(Msg::Key(key(KeyCode::Tab))));
-    assert_eq!(render_items(&app.transcript).len(), 1);
+    assert_eq!(render_items(&app.transcript).len(), 4);
 }
 
 #[test]
@@ -1104,8 +1203,9 @@ fn zero_tool_inline_lines_folds_even_short_output() {
         is_error: false,
         duration_ms: None,
     }));
-    // Threshold 0 folds even a 2-line result: marker row only.
-    assert_eq!(render_items(&app.transcript).len(), 1);
+    // Threshold 0 folds even a 2-line result: marker plus its full tail as
+    // the keep:end preview (2 rows, under the 3-row cap).
+    assert_eq!(render_items(&app.transcript).len(), 3);
 }
 
 #[test]
@@ -1398,7 +1498,13 @@ fn render_cache_invalidates_on_transcript_push() {
 fn render_cache_invalidates_on_fold_toggle() {
     let mut app = App::new();
     // 50 lines exceeds the default inline threshold, so it starts folded.
-    app.push_tool("bash".to_string(), false, &"line\n".repeat(50), Some(1_250));
+    app.push_tool(
+        "bash".to_string(),
+        false,
+        &"line\n".repeat(50),
+        Some(1_250),
+        String::new(),
+    );
     // A tall backend keeps the marker row visible even once expanded (the
     // marker + all 50 body rows fit), so the assertion reads the marker.
     let folded = render_app_rows(&app, 60, 60);

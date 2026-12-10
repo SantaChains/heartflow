@@ -12,27 +12,41 @@ use crate::theme::Theme;
 /// process bodies structured (rather than pre-flattened into `Line`s) is what
 /// makes folding a pure view toggle that never loses text.
 pub(super) enum Item {
-    /// A finished output line: submission echo, notice, or flushed assistant text.
+    /// A finished output line: notice, or flushed assistant text.
     Line(Line<'static>),
+    /// The user's own submission (§46 批次 1): rendered as a tinted block via
+    /// the markdown pipeline so "what I said" is separable from the answer.
+    /// Never folds — the user's words are content, not process.
+    User { text: String },
     /// Folded reasoning that preceded an answer. Process, not output, so it
     /// starts collapsed; `text` retains the full body so `expanded` can flip
-    /// without re-fetching.
-    Thinking { text: String, expanded: bool },
+    /// without re-fetching. `duration_ms` is the stream wall time of the
+    /// reasoning run (§46 批次 2); `None` for runs whose start predates the
+    /// field or that were cancelled before any delta arrived.
+    Thinking {
+        text: String,
+        expanded: bool,
+        duration_ms: Option<u64>,
+    },
     /// A tool result. `output` retains the full body so `expanded` can flip
     /// without re-fetching; `expanded` seeds from the length heuristic.
     /// `duration_ms` is the tool's own executor time (§15 A2 命令计时呈现);
-    /// `None` for results interrupted before completion.
+    /// `None` for results interrupted before completion. `summary` is the
+    /// call's semantic gist (§46 批次 3: the bash command, the touched path,
+    /// the grep pattern) so the marker row says WHAT ran, not just which tool.
     Tool {
         name: String,
         is_error: bool,
         output: Vec<String>,
         expanded: bool,
         duration_ms: Option<u64>,
+        summary: String,
     },
 }
 
 impl Item {
-    /// Process entries (reasoning, tool results) fold; output lines do not.
+    /// Process entries (reasoning, tool results) fold; user submissions and
+    /// output lines do not.
     pub(super) fn is_process(&self) -> bool {
         matches!(self, Item::Thinking { .. } | Item::Tool { .. })
     }
@@ -45,9 +59,35 @@ impl Item {
                 *expanded = !*expanded;
                 true
             }
-            Item::Line(_) => false,
+            Item::Line(_) | Item::User { .. } => false,
         }
     }
+}
+
+/// The first non-empty line of `text`, truncated at `cells` display columns
+/// (unicode-width, CJK-safe) with an ellipsis. Empty text yields an empty
+/// gist, so the marker stays bare.
+#[must_use]
+fn first_gist(text: &str, cells: usize) -> String {
+    use unicode_width::UnicodeWidthStr as _;
+    let Some(first) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    if first.width() <= cells {
+        return first.to_string();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in first.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + w > cells.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        width += w;
+    }
+    out.push('…');
+    out
 }
 
 /// Re-borrow a stored `'static` transcript line for one frame without cloning
@@ -83,18 +123,63 @@ pub(super) fn render_items(items: &[Item]) -> Vec<Line<'static>> {
     for item in items {
         match item {
             Item::Line(line) => out.push(line.clone()),
-            Item::Thinking { text, expanded } => {
+            Item::User { text } => {
+                // A blank spacer opens the block (pi's user-message spacing),
+                // then the submission rides the shared markdown pipeline and
+                // every span gains the tinted background. Only the text spans
+                // are tinted — the block ends where the words end, which is
+                // what a width-independent (memoized) projection can do.
+                out.push(Line::from(String::new()));
+                let bg = theme.user_bg().ratatui();
+                let gutter = Style::default().fg(theme.accent().ratatui());
+                let nodes = crate::markdown::parse(text);
+                let mut first = true;
+                for mut line in crate::markdown::project_ratatui(&nodes, &theme) {
+                    let prefix = if first {
+                        first = false;
+                        Span::styled("❯ ".to_string(), gutter)
+                    } else {
+                        Span::raw("  ".to_string())
+                    };
+                    for span in line.spans.iter_mut() {
+                        span.style = span.style.bg(bg);
+                    }
+                    let mut styled = Vec::with_capacity(line.spans.len() + 1);
+                    styled.push(prefix);
+                    styled.extend(line.spans);
+                    line.spans = styled;
+                    out.push(line);
+                }
+            }
+            Item::Thinking {
+                text,
+                expanded,
+                duration_ms,
+            } => {
                 let process = Style::default()
                     .fg(theme.muted().ratatui())
                     .add_modifier(Modifier::DIM | Modifier::ITALIC);
+                // §46 批次 2: the folded marker carries a first-sentence gist
+                // and the run's wall time — "thinking" alone has zero
+                // information; the gist tells which question it was chewing
+                // on. 40 cells keeps long first sentences from eating a row.
+                let gist = first_gist(text, 40);
+                let took = duration_ms
+                    .map(|ms| format!(" · {}", crate::turn::fmt_duration(ms)))
+                    .unwrap_or_default();
                 let n = text.lines().count();
                 let hint = match (*expanded, n) {
                     (_, 0) => String::new(),
                     (true, n) => format!("  ▾ {n} lines (Tab collapse)"),
                     (false, n) => format!("  ▸ {n} lines (Tab expand)"),
                 };
+                let title = if gist.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {gist}")
+                };
                 out.push(Line::from(Span::styled(
-                    format!("· thinking{hint}"),
+                    format!("· thinking{title}{took}{hint}"),
                     process,
                 )));
                 if *expanded {
@@ -109,34 +194,52 @@ pub(super) fn render_items(items: &[Item]) -> Vec<Line<'static>> {
                 output,
                 expanded,
                 duration_ms,
+                summary,
             } => {
                 let took = duration_ms
                     .map(|ms| format!(" ({})", crate::turn::fmt_duration(ms)))
                     .unwrap_or_default();
-                let head = if *is_error {
-                    format!("✘ `{name}` failed{took}")
+                let gist = first_gist(summary, 60);
+                let what = if gist.is_empty() {
+                    String::new()
                 } else {
-                    format!("· `{name}` done{took}")
+                    format!(" · {gist}")
                 };
-                let hint = match (*expanded, output.len()) {
-                    (_, 0) => String::new(),
-                    (true, n) => format!("  ▾ {n} lines (Tab collapse)"),
-                    (false, n) => format!("  ▸ {n} lines (Tab expand)"),
+                let head = if *is_error {
+                    format!("✘ `{name}`{what} failed{took}")
+                } else {
+                    format!("· `{name}`{what} done{took}")
                 };
                 let style = if *is_error {
                     Style::default().fg(theme.error().ratatui())
                 } else {
                     Style::default().fg(theme.muted().ratatui())
                 };
+                let dim = Style::default()
+                    .fg(theme.muted().ratatui())
+                    .add_modifier(Modifier::DIM);
+                // §46 批次 3 (keep:end): a collapsed marker previews the last
+                // rows — failures put their reason at the end, and the end is
+                // exactly what a bare `▸ N lines` hint used to hide.
+                let preview = if *expanded { 0 } else { output.len().min(3) };
+                let hint = match (*expanded, output.len()) {
+                    (_, 0) => String::new(),
+                    (true, n) => format!("  ▾ {n} lines (Tab collapse)"),
+                    (false, n) if n > preview => {
+                        format!("  ▸ {} more lines (Tab expand)", n - preview)
+                    }
+                    (false, _) => String::new(),
+                };
                 out.push(Line::from(Span::styled(format!("{head}{hint}"), style)));
+                let body_style = dim;
                 if *expanded {
                     for line in output {
-                        out.push(Line::from(Span::styled(
-                            format!("    {line}"),
-                            Style::default()
-                                .fg(theme.muted().ratatui())
-                                .add_modifier(Modifier::DIM),
-                        )));
+                        out.push(Line::from(Span::styled(format!("    {line}"), body_style)));
+                    }
+                } else {
+                    let skipped = output.len() - preview;
+                    for line in &output[skipped..] {
+                        out.push(Line::from(Span::styled(format!("    {line}"), body_style)));
                     }
                 }
             }
@@ -237,6 +340,7 @@ mod tests {
         let mut item = Item::Thinking {
             text: String::from("reasoning"),
             expanded: false,
+            duration_ms: Some(3_100),
         };
         assert!(item.is_process());
         assert!(item.toggle(), "a process entry folds");
@@ -259,6 +363,7 @@ mod tests {
             output: vec![String::from("out")],
             expanded: false,
             duration_ms: Some(2_340),
+            summary: String::from("cargo test"),
         };
         assert!(item.is_process());
         assert!(item.toggle());
@@ -276,6 +381,7 @@ mod tests {
             output: vec![],
             expanded: false,
             duration_ms: Some(2_340),
+            summary: String::new(),
         };
         let lines = render_items(std::slice::from_ref(&item));
         assert!(
@@ -290,6 +396,7 @@ mod tests {
             output: vec![],
             expanded: false,
             duration_ms: None,
+            summary: String::new(),
         };
         let lines = render_items(std::slice::from_ref(&interrupted));
         assert!(
@@ -297,6 +404,45 @@ mod tests {
             "interrupted results carry no fabricated timing: {:?}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn first_gist_takes_the_first_line_and_stays_cjk_safe() {
+        use unicode_width::UnicodeWidthStr as _;
+        // First non-empty line wins; leading blanks are skipped.
+        assert_eq!(first_gist("\n\n  real point", 40), "real point");
+        // Short lines pass through whole.
+        assert_eq!(first_gist("tight answer", 40), "tight answer");
+        // Long text is cut at the cell budget with an ellipsis.
+        let long = "x".repeat(80);
+        let gist = first_gist(&long, 40);
+        assert_eq!(gist.chars().last(), Some('\u{2026}'));
+        assert!(gist.width() <= 40);
+        // CJK: two-cell runes cut cleanly inside the same budget.
+        let cjk = "研".repeat(30);
+        let gist = first_gist(&cjk, 10);
+        assert!(gist.width() <= 10);
+        assert!(gist.starts_with("研"));
+        // Empty text keeps the marker bare.
+        assert_eq!(first_gist("", 40), "");
+    }
+
+    #[test]
+    fn thinking_marker_carries_gist_and_duration() {
+        let item = Item::Thinking {
+            text: String::from("scanning the config parser for the merge order"),
+            expanded: false,
+            duration_ms: Some(3_100),
+        };
+        let lines = render_items(std::slice::from_ref(&item));
+        let row: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect();
+        assert!(row.contains("scanning the config parser"), "{row}");
+        assert!(row.contains("3.1s"), "{row}");
+        assert!(row.contains("thinking"), "{row}");
     }
 
     #[test]

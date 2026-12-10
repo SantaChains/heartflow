@@ -144,6 +144,58 @@ pub(crate) enum Msg {
 
 /// Which section a message belongs to (§11.4). Turn traffic carries its own
 /// tag; everything else (`None`) belongs to whichever section is active.
+/// §46 批次 3: the semantic gist of a tool call — what the marker row shows
+/// after the tool name. bash keeps its command (first line), file tools keep
+/// the touched path, search tools keep the pattern, web tools the target.
+/// Best-effort field picking from the call's JSON input; an unparseable or
+/// unknown shape yields an empty gist (the bare tool name still shows).
+#[must_use]
+fn tool_summary(name: &str, input: &str) -> String {
+    use unicode_width::UnicodeWidthStr as _;
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
+        return String::new();
+    };
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let candidate = match name {
+        "bash" => field("command"),
+        "read_file" | "write_file" | "edit_file" | "apply_patch" | "search_files" => {
+            field("path").or_else(|| field("file_path"))
+        }
+        "grep_search" => field("pattern").or_else(|| field("path")),
+        "glob_search" => field("pattern").or_else(|| field("directory")),
+        "web_fetch" => field("url"),
+        "web_search" | "session_search" => field("query"),
+        _ => None,
+    };
+    let Some(text) = candidate else {
+        return String::new();
+    };
+    // One line, at most 60 display cells (CJK-safe), ellipsis on the cut.
+    let first = text.lines().next().unwrap_or_default().trim();
+    let cells = 60;
+    if first.width() <= cells {
+        return first.to_string();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in first.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + w > cells.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        width += w;
+    }
+    out.push('\u{2026}');
+    out
+}
+
 fn msg_section(msg: &Msg) -> Option<usize> {
     match msg {
         Msg::Event { section, .. } | Msg::TurnStarted { section } => Some(*section),
@@ -343,8 +395,11 @@ pub(crate) struct App {
     assistant_buf: String,
     /// Reasoning deltas streamed so far, rendered dimmed+italic.
     thinking_buf: String,
+    /// When the current reasoning run's first delta arrived (§46 批次 2):
+    /// the wall time the folded marker reports. `None` until a delta lands.
+    thinking_started: Option<std::time::Instant>,
     /// Name of the tool currently executing, if any.
-    running_tool: Option<String>,
+    running_tool: Option<(String, String)>,
     /// Number of tools started in the current turn. Resets to 0 when a new
     /// turn begins; used by the status-bar step indicator so users can see
     /// at a glance how far along a multi-tool turn is.
@@ -458,6 +513,7 @@ impl App {
             turn_active: false,
             assistant_buf: String::new(),
             thinking_buf: String::new(),
+            thinking_started: None,
             running_tool: None,
             tool_step: 0,
             last_usage: None,
@@ -502,6 +558,7 @@ impl App {
                 self.turn_active = true;
                 self.assistant_buf.clear();
                 self.thinking_buf.clear();
+                self.thinking_started = None;
                 self.running_tool = None;
                 self.tool_step = 0;
                 self.hit_output_ceiling = false;
@@ -853,10 +910,7 @@ impl App {
             return;
         }
         self.scroll_up = 0;
-        self.push_line(Line::from(Span::styled(
-            format!("❯ {trimmed} (steering)"),
-            Style::default().fg(Theme::current().muted().ratatui()),
-        )));
+        self.push_user(trimmed);
         if self
             .model
             .queue_mut()
@@ -918,10 +972,9 @@ impl App {
     fn route_submission(&mut self, label: &str, body: String) {
         self.scroll_up = 0;
         if self.model.is_running() {
-            self.push_line(Line::from(Span::styled(
-                format!("❯ {label} (queued)"),
-                Style::default().fg(Theme::current().muted().ratatui()),
-            )));
+            // The block shows the submission verbatim; the queue outcome is a
+            // status-line concern, not a reason to mangle the user's words.
+            self.push_user(label);
             self.status_note = if self.model.enqueue(&body) {
                 format!(
                     "{} follow-up(s) queued · merged after this turn",
@@ -932,10 +985,7 @@ impl App {
             };
             return;
         }
-        self.push_line(Line::from(Span::styled(
-            format!("❯ {label}"),
-            Style::default().fg(Theme::current().accent().ratatui()),
-        )));
+        self.push_user(label);
         self.pending_submit = Some(body);
     }
 
@@ -1155,15 +1205,19 @@ impl App {
                 true
             }
             AgentEvent::ThinkingDelta(delta) => {
+                if self.thinking_started.is_none() {
+                    self.thinking_started = Some(std::time::Instant::now());
+                }
                 self.thinking_buf.push_str(delta);
                 true
             }
-            AgentEvent::ToolUse { name, .. } => {
+            AgentEvent::ToolUse { name, input, .. } => {
                 // A tool call ends the current assistant segment; flush what
                 // streamed so far so ordering in the transcript stays honest.
                 self.flush_assistant();
                 self.tool_step += 1;
-                self.running_tool = Some(name.clone());
+                let summary = tool_summary(name, input);
+                self.running_tool = Some((name.clone(), summary));
                 self.status_note = format!("tool {}: `{name}`", self.tool_step);
                 true
             }
@@ -1174,8 +1228,14 @@ impl App {
                 duration_ms,
                 ..
             } => {
+                // §46 批次 3: the call's semantic gist rides the marker row.
+                let summary = self
+                    .running_tool
+                    .take_if(|(running, _)| running == name)
+                    .map(|(_, summary)| summary)
+                    .unwrap_or_default();
                 self.running_tool = None;
-                self.push_tool(name.clone(), *is_error, output, *duration_ms);
+                self.push_tool(name.clone(), *is_error, output, *duration_ms, summary);
                 if let Some(ms) = duration_ms {
                     self.status_note = format!(
                         "`{name}` {} in {}",
@@ -1253,11 +1313,16 @@ impl App {
     fn flush_assistant(&mut self) {
         let thinking = std::mem::take(&mut self.thinking_buf);
         if !thinking.trim().is_empty() {
+            let duration_ms = self
+                .thinking_started
+                .map(|started| started.elapsed().as_millis() as u64);
+            self.thinking_started = None;
             self.transcript.push(Item::Thinking {
                 text: thinking,
                 // Reasoning is process, so it defaults to folded; a
                 // `fold_thinking = false` setting opens it inline instead.
                 expanded: !self.settings.fold_thinking,
+                duration_ms,
             });
             self.transcript_version += 1;
         }
@@ -1280,8 +1345,16 @@ impl App {
     }
 
     /// Record a tool result as a foldable transcript item. Short outputs start
-    /// expanded; longer ones collapse to a one-line marker (Tab toggles).
-    fn push_tool(&mut self, name: String, is_error: bool, output: &str, duration_ms: Option<u64>) {
+    /// expanded; longer ones collapse to a marker with a keep:end preview
+    /// (Tab toggles). `summary` is the call's gist from the ToolUse event.
+    fn push_tool(
+        &mut self,
+        name: String,
+        is_error: bool,
+        output: &str,
+        duration_ms: Option<u64>,
+        summary: String,
+    ) {
         let lines: Vec<String> = output
             .trim_end_matches('\n')
             .lines()
@@ -1294,6 +1367,18 @@ impl App {
             output: lines,
             expanded,
             duration_ms,
+            summary,
+        });
+        self.transcript_version += 1;
+    }
+
+    /// Record the user's own submission as a transcript block (§46 批次 1):
+    /// the markdown pipeline renders it with a tinted background, so "what I
+    /// said" is a separable block rather than a `❯` line mixed into output.
+    /// Multi-line drafts keep their line structure verbatim.
+    fn push_user(&mut self, text: &str) {
+        self.transcript.push(Item::User {
+            text: text.to_string(),
         });
         self.transcript_version += 1;
     }

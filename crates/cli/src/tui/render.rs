@@ -399,9 +399,16 @@ pub(super) fn view(
         if !app.assistant_buf.is_empty() {
             tail.push(Line::from(Span::raw(app.assistant_buf.clone())));
         }
-        if let Some(tool) = &app.running_tool {
+        if let Some((tool, summary)) = &app.running_tool {
+            // The gist rides the running banner too (§46 批次 3), so the
+            // live line says what the tool is doing, not just its name.
+            let what = if summary.is_empty() {
+                String::new()
+            } else {
+                format!(" · {summary}")
+            };
             tail.push(Line::from(Span::styled(
-                format!("· running `{tool}`"),
+                format!("· running `{tool}`{what}"),
                 Style::default().fg(theme.accent().ratatui()),
             )));
         }

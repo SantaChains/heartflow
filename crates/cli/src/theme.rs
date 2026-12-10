@@ -111,6 +111,10 @@ pub struct Theme {
     syntax_num: Rgb,
     /// Fenced-code type-name token (`String`, `Result`, capitalized ids...).
     syntax_type: Rgb,
+    /// User-message block background (§46): the transcript's own submissions
+    /// render as a tinted block so "what I said" is separable from the
+    /// answer at a glance. Text keeps its own colors on top of it.
+    user_bg: Rgb,
 }
 
 impl Default for Theme {
@@ -138,6 +142,9 @@ impl Default for Theme {
             syntax_comment: Rgb::new(138, 147, 163), // 雾 fog (dim: asides)
             syntax_num: Rgb::new(111, 191, 168), // 青磁 celadon (cool: literal)
             syntax_type: Rgb::new(85, 136, 238), // 蓝旗 ultramarine (cool: structure)
+            // 夜・靛 night indigo: a dark wash under the user's own words —
+            // cool like the structural blues, dark enough to read as a block.
+            user_bg: Rgb::new(28, 38, 62),
         }
     }
 }
@@ -199,6 +206,7 @@ impl Theme {
             syntax_comment: Rgb::new(0x62, 0x72, 0xa4), // comment
             syntax_num: Rgb::new(0xbd, 0x93, 0xf9),     // purple
             syntax_type: Rgb::new(0x8b, 0xe9, 0xfd),    // cyan
+            user_bg: Rgb::new(0x44, 0x48, 0x5a),        // selection gray
         }
     }
 
@@ -231,6 +239,11 @@ impl Theme {
     #[must_use]
     pub const fn quote(&self) -> Rgb {
         self.quote
+    }
+    /// User-message block background (§46).
+    #[must_use]
+    pub const fn user_bg(&self) -> Rgb {
+        self.user_bg
     }
     /// Primary accent: prompt gutter, active spinner, completion highlight.
     #[must_use]
@@ -285,6 +298,7 @@ impl Theme {
 const LIGHT_MUTED: Rgb = Rgb::new(0x8a, 0x6a, 0x1c); // 深金 deep gold (~5:1 on white)
 const LIGHT_SUCCESS: Rgb = Rgb::new(0x3e, 0x7a, 0x1e); // 深苔 deep moss (~4.6:1)
 const LIGHT_QUOTE: Rgb = Rgb::new(0x5a, 0x64, 0x74); // 深雾 deep fog (~5.5:1)
+const LIGHT_USER_BG: Rgb = Rgb::new(0xd8, 0xdc, 0xe4); // 浅雾 light fog wash
 
 /// Whether the terminal declares a light background, via the de-facto
 /// `COLORFGBG` convention (`"fg;bg"` or `"default;bg;default"`, 0-15 indexes).
@@ -403,6 +417,7 @@ impl Theme {
         self.strong = LIGHT_MUTED;
         self.success = LIGHT_SUCCESS;
         self.quote = LIGHT_QUOTE;
+        self.user_bg = LIGHT_USER_BG;
     }
 
     /// The active palette for this process: [`Theme::load`] of the on-disk
@@ -463,6 +478,7 @@ impl Theme {
             ("syntax_comment", self.syntax_comment),
             ("syntax_num", self.syntax_num),
             ("syntax_type", self.syntax_type),
+            ("user_bg", self.user_bg),
         ] {
             out.push_str(&format!("{key} = \"{}\"\n", rgb.to_hex()));
         }
@@ -492,6 +508,7 @@ struct ThemeSettings {
     syntax_comment: Option<Rgb>,
     syntax_num: Option<Rgb>,
     syntax_type: Option<Rgb>,
+    user_bg: Option<Rgb>,
 }
 
 impl ThemeSettings {
@@ -518,6 +535,7 @@ impl ThemeSettings {
                     | "syntax_comment"
                     | "syntax_num"
                     | "syntax_type"
+                    | "user_bg"
             ) {
                 tracing::debug!(file = %source, field = %key, "unknown theme token; ignored");
             }
@@ -539,6 +557,7 @@ impl ThemeSettings {
             syntax_comment: rgb_field(theme, "syntax_comment", source),
             syntax_num: rgb_field(theme, "syntax_num", source),
             syntax_type: rgb_field(theme, "syntax_type", source),
+            user_bg: rgb_field(theme, "user_bg", source),
         }
     }
 
@@ -560,6 +579,7 @@ impl ThemeSettings {
             syntax_comment,
             syntax_num,
             syntax_type,
+            user_bg,
             ..
         } = self;
         for (slot, value) in [
@@ -578,6 +598,7 @@ impl ThemeSettings {
             (&mut theme.syntax_comment, syntax_comment),
             (&mut theme.syntax_num, syntax_num),
             (&mut theme.syntax_type, syntax_type),
+            (&mut theme.user_bg, user_bg),
         ] {
             if let Some(rgb) = value {
                 *slot = rgb;
