@@ -1658,6 +1658,15 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 
 P0 = `git_status_scope` + 可观测性（小批：一个 flag、一个呈现面，纯函数可测）。P1 = `instruction_scope` 两档。P2 = `read_scope`（动权限策略，须 invariant 测试钉「AGENTS.md 内容不进权限判定」不变量仍成立）。验收探针沿用本节三例（git 边界正例 ×2、全域脏文件反例 ×1）。
 
+**P0 落地（2026-12-10，`git_status_scope` + `instruction_scope` 两档一并）**：
+
+- runtime（prompt.rs）：`InstructionScope`（GitRoot 默认 / Cwd）与 `WorkspaceScopeParams{instruction, git_status_subtree}` 传参结构；`ProjectContext::discover_in` / `discover_with_git_in` / `discover_with_git_scoped` 三级委托；`discover_instruction_files_in(cwd, scope)` Cwd 档把祖先链截断为本层；`read_git_status(cwd, subtree_only)` subtree 时给 `git status --short` 追加 `-- .` pathspec。**漂移检测（workspace_context_inventory 的 git 哈希）刻意保持全域口径**——漂移检测要看见全仓变化，不是提示词投影。
+- 加载链：`load_system_prompt` / `load_system_prompt_with_manifest` 加 `workspace` 尾参，cli 三调用点（`hf system-prompt` 两分支、`build_runtime_with_mcp`）经 `resolve_workspace_scope` 读合并后的 `[workspace]` 表映射传入。
+- provider：`[workspace]` 表两字符串字段 `git_status_scope`（repo 默认 / cwd_subtree）与 `instruction_scope`（git_root 默认 / cwd），非法值 warn+skip，逐层合并，导出面回写；`depth:N` 与 `read_scope` 未做（原 P1 的一半与 P2）。
+- 测试：runtime 两单测——`cwd_instruction_scope_reads_only_the_working_directory`（嵌套树外层 AGENTS.md 不进、默认口径仍进）、`cwd_subtree_git_status_hides_root_junk`（真仓 `-- .` pathspec 排除仓库根脏文件）。**夹具教训 ×2**：①无 `.git` 边界时祖先链刻意不逃逸 cwd，默认口径对照要在夹具里放 `.git`；②git 会把全 untracked 目录折叠成 `?? ./`，subtree 反差夹具要在子目录里放一个已提交文件防折叠，否则断言看不见单文件名。
+- 门禁：全仓 1222 passed / 0 failed，fmt/clippy/panic（debt=0 justified=7）全绿。
+- 余项：可观测性呈现（ContextManifest 已有数据，缺 `/status` 与启动行呈现，原 P0 后半）；`instruction_scope=depth:N`；`read_scope=workspace`（P2，动权限策略）；`[workspace]` 热重载（config 重建 runtime 已覆盖，无需专行）。
+
 ### 42.4 来源
 
 用户反馈（2026-12-08）；`crates/runtime/src/prompt.rs:398` ancestor_chain 与 `:417` discover_instruction_files 实读；探针三条（临时目录真机 `hf system-prompt --cwd`，跑后已删）。

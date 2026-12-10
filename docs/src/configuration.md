@@ -206,6 +206,18 @@ inject_today_head = false   # true 时把当日尾部（≤8 条/1.5KB）注入�
 
 写入是 best-effort：journal 失败绝不影响回合；时间戳去重防止同一回合重复成条。日期为 UTC（与 `hf system-prompt --date` 同约定）；只覆盖 REPL/TUI 宿主，ACP/prompt 宿主待后续批次。
 
+## 工作路径隔离（config.toml `[workspace]`）
+
+站在仓库深层目录启动时，提示词默认带两样「与本任务无关」的东西：祖先链上的 AGENTS.md（直到 git 根）和整个仓库的脏文件快照。`[workspace]` 表把这两条收集路径参数化——**两字段全部可选，缺省即今天的行为（零变化）**，只有工作区显式配置才收紧：
+
+```toml
+[workspace]
+git_status_scope = "repo"       # 默认 repo（全仓快照）；cwd_subtree 只看本目录子树（-- . pathspec）
+instruction_scope = "git_root"  # 默认 git_root（祖先链到 git 根）；cwd 只读本目录约束
+```
+
+`cwd_subtree` 治 monorepo 专注：站在 `pkg/` 里只见本子树脏文件，仓库根无关角落的脏文件名不再进上下文。`cwd` 是最强专注档：只注入启动目录的 AGENTS.md，上层链（含 git 根）全部不进。漂移检测（回合边界的 AGENTS/rules/skills/memory/git 变化提醒）刻意**保持全仓口径**——漂移检测要看见全仓变化，不随本表收紧。字段非法值跳过并告警（warn），两层（用户/项目）逐字段覆盖，导出面（`hf config export config`）回写本表。
+
 ## ACP 客户端的会话选择器（model / effort / web）
 
 通过 ACP 客户端（Zed / JetBrains 等）驱动时，`session/new` 与 `session/load` 响应声明三组 configOptions 选择器：模型（catalog 当前 provider 列表）、reasoning effort 五档、web 三态——客户端原生 UI 直接切换，等价于终端的 `/model` `/effort` `/web`。切换是**会话级**的：改在会话的 selection 上并重建会话 runtime，**永不写 provider.toml / config.toml**（持久化仍走终端命令）；`session/set_mode` 保留并存（权限模式）。
