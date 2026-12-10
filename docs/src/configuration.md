@@ -13,7 +13,7 @@ base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"   # 只写环境变量名；也可用 api_key 直接内联明文（导出时永不写出）
 auth_token_env = "DEEPSEEK_AUTH_TOKEN"  # 可选：Bearer token 来源变量
 model = "deepseek-flash"
-max_tokens = 4096              # 缺省 4096
+max_tokens = 8192              # 缺省 8192（输出天花板，按量计费不影响实际成本）
 reasoning_effort = "high"      # 思考等级：openai 协议直传，anthropic 协议映射为 extended thinking 预算
 context_window = 65536         # 模型上下文窗口 tokens，驱动回合内 >50% 预压缩（等价于 HEARTFLOW_AUTO_COMPACT_TOKENS，后者优先）
 
@@ -112,7 +112,9 @@ last_seen = 1730000000              # 可选；最近记录/发现的 Unix 秒
 
 模型配置了成对的 `price_in`/`price_out` 时，回合末 usage 行追加成本估算：`ctx ▮▮▯▯ 38% 52K/138K · in/out/cache · $0.013 req / $0.21 session`。上下文占用取最后一次请求的实际计费输入（含缓存三项）对窗口的比例；`req` 是最近一次 API 请求的成本（工具循环一回合发多个请求，所以标签不是 turn），`session` 是累计口径；成本默认按全价口径估算（缓存折扣因厂商而异，不做臆测）：未配缓存价时三项输入全按 `price_in` 计。catalog 里可选配 `price_cache_read`（缓存读/命中价）与 `price_cache_write`（缓存写/创建价）后按三项拆分计价——未缓存输入按 `price_in`、缓存读按 `price_cache_read`、缓存写按 `price_cache_write`；只配一边时另一边回落 `price_in`。缺 `context_window` 无进度条只显绝对值，缺价格则整段省略。
 
-回合因输出上限被截断时（`[provider] max_tokens`），usage 行的 out 段变为 `out 4013/4096`，差多少一眼可见；未命中上限的回合保持 `out N`。TUI 状态栏同规则。
+回合因输出上限被截断时（`[provider] max_tokens`），usage 行的 out 段变为 `out 4013/8192`，差多少一眼可见；未命中上限的回合保持 `out N`。TUI 状态栏同规则。
+
+输出预算的优先级（§24 P3）：provider.toml 目录里该模型的 `max_output_tokens`（模型真实上限）> `[provider] max_tokens`（账户默认）> 内置 8192。目录字段命中后 usage 行的上限同口径。tool_use 参数在预算处被截断时（JSON 半截），工具结果会附加「输出预算截断」提示，引导模型拆分调用而非盲重发。
 
 ## 终端配色（theme.toml）
 

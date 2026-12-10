@@ -573,6 +573,13 @@ heartflow-1.7.0-aarch64-apple-darwin.tar.gz
 
 批次划分：批次一 = 缺陷 1+2（provider/config.rs 预算链 + adapter.rs 空流回落 + runtime tool_result 文案，夹具四组：半截 tool_use+length、空流 SSE、非流重试、预算三态）；批次二 = 缺陷 3（单点文案 + 断言）。两批均不动流式事件线型与 cassette 兼容性。
 
+**两批落地（2026-12-10）**：
+
+1. **预算链（缺陷 1）**：`DEFAULT_MAX_TOKENS` 4096→8192（config.rs 与 adapter.rs 两处 const 同提；按量计费下天花板不影响实际计费）；CatalogModel 加 `max_output_tokens` 字段（provider.toml `[[providers.X.models]]` 可配，u32 越界/类型错 warn+skip，导出面回写，seed 刻意不带——与价格同纪律）；覆盖点 `apply_catalog_output_ceiling` 在 cli `resolve_selection` 内（catalog 命中该模型才覆盖，env selection 无 profile 不动），全宿主共用一处、usage 行 out N/上限随之同口径。tool_result 文案：runtime 校验失败 reason 含 `EOF while parsing`（budget_cut_hint 纯函数）时附加「输出预算截断，拆分调用或调高 max_tokens」；不自动续写（判例保持）。
+2. **空流回落（缺陷 2）**：根因坐实——OpenAI 方言循环尾自然落回落**本已覆盖**；缺口仅在 Anthropic 方言 `if saw_stop { return }` 抢在 saw_content 检查之前，优雅完成的空流（message_stop 零块，DeepSeek 过载形态）直接穿透。修复 = `saw_stop && saw_content` 才提前返回，零内容优雅完成落到底部回落非流一次。**测试**：新集成测试 `crates/provider/tests/empty_stream_fallback.rs` 用本地 TCP 假端点端到端钉住（mock 按 `"stream":true` 字面量分流——非流请求 serde 可能整个省略 stream 键，判据用「不含 stream:true」；流式请求回空 SSE，回落非流请求回完整 JSON，断言 TextDelta+MessageStop 到达且零 Error）。
+3. **续传头双前缀（缺陷 3，§26 归属）**：`strip_summary_label`（compact.rs）输出侧剥一次复读层——模型摘要路（`Summary (model-generated…):` 之后）与确定性摘要路（`<summary>` 块替换处）两路共用；summarize_messages 的模板行保留（那是给模型的提示，非内容）。断言 `summary_label_echo_never_stacks_twice` 钉住复读形态剥净。
+4. 门禁：全仓 1230 passed / 0 failed，fmt/clippy/panic（debt=0 justified=7）全绿。
+
 ### 46. 会话链显示重构：用户消息块 / 思考标题 / 工具智能折叠（2026-12-10 用户实证 + pi/omp 调研，未落地）
 
 **问题实证**（用户原话：对话链上没有用户消息，没有思考标题，全是运行时的工具调用）：

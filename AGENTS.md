@@ -217,7 +217,7 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 
 配置文件 version 当前为 1，定义在 crates/provider/src/config.rs:13。
 
-[provider] 字段：name、protocol（anthropic、openai/openai-compatible/openai_compat、openai-responses/responses/openai_responses）、base_url、api_key_env、api_key（内联明文，导出时永不写出）、auth_token_env、model、max_tokens、reasoning_effort、context_window。定义在 crates/provider/src/config.rs:123-140 与 :165-181。字段全可选，未识别字段仅 debug 记录，坏字段跳过不阻断。缺省模型 mimo-v2.5-pro，缺省 max_tokens 4096，见 crates/provider/src/config.rs:7-8。
+[provider] 字段：name、protocol（anthropic、openai/openai-compatible/openai_compat、openai-responses/responses/openai_responses）、base_url、api_key_env、api_key（内联明文，导出时永不写出）、auth_token_env、model、max_tokens、reasoning_effort、context_window。定义在 crates/provider/src/config.rs:123-140 与 :165-181。字段全可选，未识别字段仅 debug 记录，坏字段跳过不阻断。缺省模型 mimo-v2.5-pro，缺省 max_tokens 8192（§24 P3 自 4096 提起——真机会话在 4096 恰好截断 tool_use 参数报废整回合；按量计费下天花板不影响实际计费）。provider.toml 目录的 [[providers.X.models]] 可配 max_output_tokens（CatalogModel 字段，§24 P3）：某模型的真实输出上限，命中时胜过 config 层 max_tokens（catalog 描述模型，config 描述账户默认）；覆盖点在 crates/cli/src/main.rs 的 apply_catalog_output_ceiling（resolve_selection 内，全宿主共用），usage 行的 out N/上限随之同口径。
 
 [provider] 采样参数：temperature、top_p、top_k、frequency_penalty、presence_penalty、seed。全部默认省略，即不改服务端默认，请求 JSON 不含这些键。逐项经 SamplingParams（crates/api/src/types.rs）落到请求。按方言过滤透传：Anthropic 只透传 temperature、top_p、top_k；OpenAI chat 只透传 temperature、top_p、frequency_penalty、presence_penalty、seed，无 top_k；Responses 只透传 temperature、top_p。
 
