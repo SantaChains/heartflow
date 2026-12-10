@@ -1903,3 +1903,24 @@ SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、
 ### 45.3 来源（2026-12-10 核实）
 
 `archive/FreeHand`（浅克隆 @ HEAD，MIT © Microsoft；src/freehand/prompt.md 全文实测 1159 字节；runtime/agent.py transcript 机制；README 基准声明与 AgentOpt 系列）；`archive/REDox`（浅克隆 @ HEAD，Apache-2.0 © CAPCOM CO., LTD.；README 架构与基准声明；src/REDox/DToken.cs/DTokenType.cs/DDocument.Enumerator.cs token/jump 结构实读）。检索为源码直读，无行号漂移风险；两仓均只取思想判据。
+
+## 47. Luban（focus-creative-games）深读：配置管线与 AI Native 打包对 hf 的借鉴评估（2026-12-10 批次，浅克隆源码实证，只记录不执行）
+
+**缘起**：用户接续 §45 的提问方向，点名研究 focus-creative-games/luban（国内主流游戏配置管线，MIT © Code Philosophy Technology Ltd.，v5.x）。浅克隆入 `archive/luban`（931 文件，README/AGENTS/skills/源码直读）。
+
+### 47.1 项目画像
+
+luban 是**构建期的静态配置管线**：定义（XML `Defines`，程序维护 Schema）与数据（Excel/CSV/JSON/YAML/Lua，策划填写）分离 → `DefAssembly`（bean/enum/table，支持 OOP 继承与多态）→ 校验（ref 引用完整性 `int#ref=table`、range/path/size/set/regex/non-default，`--strict` 发布建议，Validator 插件化 `ValidatorAttribute`+`ValidatorManager`）→ 数据+代码双生成（binary/json/bson/lua/yaml 数据；c#/java/go/cpp/lua/python/ts/rust/php/erlang/godot 代码，生成物零反射抗混淆）。5.0 起转向 **AI Native**：六个官方 Agent Skills（luban-schema-design/add-table/excel-fill/generate-debug/runtime-load/validator——教 agent 安全地设计 schema/填表/调试生成/校验）、`-c schema-json` 机器可读 schema、`--errorFormat json` 结构化报错（Diagnostics：MessageCatalog+AgentResult）、`Luban.Agent` CLI、`Luban.Mcp` MCP server。测试用 golden 套件（tests/golden + `LUBAN_UPDATE_GOLDEN=1` 就地刷新）。
+
+### 47.2 对 hf 的借鉴评估（数据存储 / 组合大于继承 / 面向数据编程）
+
+- **定位对照（先说清不可移植的根因）**：luban 处理的是**构建期静态配置**——定义不变、数据人填、产物在构建时生成后只读；hf 的主体是**运行时动态状态**——会话快照/journal 每回合原子演进。luban 的「schema→校验→生成→只读分发」管线对运行时状态**没有移植面**（hf 无策划填表场景，会话状态不可能构建期生成）。真正可借鉴的是它的三个元模式，而非管线本体。
+- **元模式一：AI Native 打包四件套（最值得抄的形状）**。luban 5.0 的 agent 友好化 = ①机器可读 schema（`-c schema-json`）②结构化报错（`--errorFormat json`，Diagnostics 三件套：MessageCatalog 统一错误码/AgentResult 机器可解析/LubanException 分层）③官方 Agent Skills 教 agent 安全操作（六个 SKILL.md 覆盖 schema 设计/加表/填表/调试生成/运行加载/校验器书写）④MCP server 把操作暴露给 IDE。对 hf 的映射：**hf 的配置面可以配齐同一套四件套**——`hf config schema`（config.toml/provider.toml 的机器可读 JSON Schema，声明字段/类型/默认/校验）+ 配置解析错误的 JSON 格式化（ConfigError 已有类型，缺结构化输出）+ 官方 skills 教 agent 安全编辑 config.toml/provider.toml/MEMORY.md（哪些键热重载、哪些永不持久化、provider.toml 的缓存价字段——正是 §41 journal 信号源与 §40 晋升管线需要的「安全编辑知识」）+ hf 已有 MCP client 与 ACP（缺的是把配置操作暴露为 MCP server 的选项，P2）。**判据：P1/P2**——skills 部分成本极低（纯 markdown，hf 已有 .agent/skills 注入机制，写三五个 SKILL.md 即可随仓库分发），schema 部分中批。
+- **元模式二：golden 套件 + 就地刷新环境变量**。luban 的 `LUBAN_UPDATE_GOLDEN=1` 模式（改导出行为后一键刷新 golden，CI 对照）比 hf 现状（usage_line/markdown 测试逐字符串断言，改动后手工更新）更省事。hf 可给 usage_line/render_markdown/config export 这类「输出即契约」的测试加 `HF_UPDATE_GOLDEN=1` 就地刷新开关（P2 小判据，测试基建成本约几十行）。
+- **元模式三：ref 完整性校验思想**。luban 的 `int#ref=table` 在生成期校验引用完整性。hf 的对应面是 provider.toml 的 model id 与 catalog、`#ref` 式的配置引用（如 provider.toml 的 model 必须在 models 列表）——hf 已在 resolve_spec 里做（catalog 未命中仍宽容应用）。判定：已有等价，无需改。
+- **「定义与数据分离」的再验证**：hf 已把「目录（provider.toml，宇宙注册表）」与「活动配置（config.toml）」分离——与 luban 的「Schema（程序维护）与 Data（策划填写）」分离同构。判定：方向验证，无需改。
+- **明确不借**：Excel/CSV 源格式、13 语言代码生成、本地化 L10N、游戏引擎适配、hybridclr 热更兼容——全部是游戏域特性。
+
+### 47.3 来源（2026-12-10 核实）
+
+`archive/luban`（浅克隆 @ HEAD，MIT © Code Philosophy Technology Ltd.，v5.x）；README（核心特性/AI Native 节）、src/Luban.Core 结构（Datas 十六种运行时值/Defs 定义族/Diagnostics 三件套/Validator 插件化）、ai/skills 六个 SKILL.md、src/Luban.Validator.Builtin 校验器集、golden 测试说明。许可证 MIT——只取元模式判据不取代码，不入 NOTICE。
