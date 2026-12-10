@@ -590,13 +590,25 @@ pub fn is_context_overflow_error(message: &str) -> bool {
     .any(|needle| lowered.contains(needle))
 }
 
+/// §26 边角（2026-12-10 实证）：`summarize_messages` 的模板行
+/// `Conversation summary:` 是给模型的输出形状提示，不是内容。模型照抄复读时，
+/// 续传头就叠成 `Summary:\nConversation summary:` 双前缀——浪费 token 且可能
+/// 诱发模型复读摘要。输出侧剥一次，两路（模型摘要与确定性摘要）共用。
+#[must_use]
+fn strip_summary_label(text: &str) -> String {
+    let trimmed = text.trim();
+    trimmed
+        .strip_prefix("Conversation summary:")
+        .map_or_else(|| trimmed.to_string(), |rest| rest.trim_start().to_string())
+}
+
 #[must_use]
 pub fn format_compact_summary(summary: &str) -> String {
     let without_analysis = strip_tag_block(summary, "analysis");
     let formatted = if let Some(content) = extract_tag_block(&without_analysis, "summary") {
         without_analysis.replace(
             &format!("<summary>{content}</summary>"),
-            &format!("Summary:\n{}", content.trim()),
+            &format!("Summary:\n{}", strip_summary_label(&content)),
         )
     } else {
         without_analysis
@@ -621,7 +633,7 @@ pub fn get_compact_continuation_message(
         Some(text) if !text.trim().is_empty() => {
             format!(
                 "Summary (model-generated from the dropped region):\n{}",
-                text.trim()
+                strip_summary_label(text)
             )
         }
         _ => format_compact_summary(summary),
@@ -1125,8 +1137,8 @@ mod tests {
         compaction_stats, estimate_session_tokens, estimate_text_tokens, format_compact_summary,
         get_compact_continuation_message, is_context_overflow_error, plan_compaction_cut,
         read_stats_file, record_compact_event, record_repair_drops, set_compact_stats_path,
-        should_compact, should_compact_with_estimate, CompactEvent, CompactionConfig, SoftTrigger,
-        ThresholdKind, TokenCalibration, CONTINUATION_PREFIX,
+        should_compact, should_compact_with_estimate, strip_summary_label, CompactEvent,
+        CompactionConfig, SoftTrigger, ThresholdKind, TokenCalibration, CONTINUATION_PREFIX,
     };
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
@@ -1252,6 +1264,22 @@ mod tests {
     fn formats_compact_summary_like_upstream() {
         let summary = "<analysis>scratch</analysis>\n<summary>Kept work</summary>";
         assert_eq!(format_compact_summary(summary), "Summary:\nKept work");
+    }
+
+    #[test]
+    fn summary_label_echo_never_stacks_twice() {
+        // §26 边角（会话 1796892796422-28896）：模型复读模板行时续传头曾叠成
+        // `Summary:\nConversation summary:` 双前缀。两路都必须剥掉复读层。
+        let echoed =
+            "<analysis>scratch</analysis>\n<summary>Conversation summary:\nKept work</summary>";
+        assert_eq!(format_compact_summary(echoed), "Summary:\nKept work");
+        // 模型摘要路：同一剥法。
+        assert_eq!(
+            strip_summary_label("Conversation summary:\nKept work"),
+            "Kept work"
+        );
+        // 无标签内容原样保留。
+        assert_eq!(strip_summary_label("Kept work"), "Kept work");
     }
 
     #[test]
