@@ -1673,6 +1673,12 @@ P0 = `git_status_scope` + 可观测性（小批：一个 flag、一个呈现面�
 
 ## 43. ACP 更新计划、常用能力覆盖与 agent 特色化调研（2026-12-08 批次，计划定案；承接 §20 附录缺口矩阵）
 
+### 43.0 权限补强小批（2026-12-10 用户真机反馈：「命令要确认多次」「完全允许的开关没有了」）
+
+根因两处叠加：①`session/request_permission` 只发 AllowOnce/RejectOnce 两个选项——SDK 的 PermissionOptionKind 早有 AllowAlways/RejectAlways，「完全允许」按钮从未提供；②hf 侧零记忆，选了 Allow once 也不记，同类工具每回合重问。
+
+落地：forward_outbound 发四选项（allow / allow_always / reject / reject_always）；PermissionMemory 按**工具 kind**（permission_kind_key 手写 snake_case 映射，防 SDK serde 改名悄悄遗忘所有已记忆选择）逐会话记 allow/reject 集合，命中直接裁决不再打扰客户端，对侧 remember 覆盖不累积；记忆活在本连接进程，重启清零无持久化（会话本就 per-connection）。会话模式选择器的 Full access（session/set_mode → set_runtime_mode_policy）与此互补：一个是弹窗级 always，一个是会话级全放。三单测钉住选项清单/按 kind 记忆与冲突覆盖/键与 wire 形状一致。Zed 真机抽验待用户：弹窗应出现「Allow always for this session」，选择后同类工具不再弹。
+
 ### 43.1 更新计划（四个批次，全部沿用 acp 内存线路 harness 验收 + Zed 真机抽验）
 
 **批次 A（P0 小批）：available_commands_update（G-ACP3）——已落地（2026-12-09）**

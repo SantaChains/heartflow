@@ -482,6 +482,85 @@ async fn run_acp_over(
     outcome.map(|_| false).map_err(Into::into)
 }
 
+/// The options every `session/request_permission` carries: the two
+/// once-choices plus the remember-choices. The client renders this list
+/// verbatim — without `AllowAlways` in it there is simply no "fully allow"
+/// affordance, which is exactly what users noticed when every gated tool
+/// asked again.
+fn permission_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
+        PermissionOption::new(
+            "allow_always",
+            "Allow always for this session",
+            PermissionOptionKind::AllowAlways,
+        ),
+        PermissionOption::new("reject", "Reject once", PermissionOptionKind::RejectOnce),
+        PermissionOption::new(
+            "reject_always",
+            "Reject always for this session",
+            PermissionOptionKind::RejectAlways,
+        ),
+    ]
+}
+
+/// Stable memory key for a tool kind. The ACP `ToolKind` is `snake_case` on
+/// the wire; a hand-written mapping keeps the keys immune to SDK
+/// serialization changes — a renamed wire value must not silently forget
+/// every remembered choice.
+fn permission_kind_key(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "read",
+        ToolKind::Edit => "edit",
+        ToolKind::Delete => "delete",
+        ToolKind::Move => "move",
+        ToolKind::Search => "search",
+        ToolKind::Execute => "execute",
+        ToolKind::Fetch => "fetch",
+        ToolKind::Think => "think",
+        ToolKind::SwitchMode => "switch_mode",
+        ToolKind::Other => "other",
+        // The enum is non-exhaustive by design; unknown kinds join `other`.
+        _ => "other",
+    }
+}
+
+/// One session's remembered remember-choices, keyed by tool kind.
+/// `Allow always` means this kind of tool stops asking for the rest of the
+/// session; `reject always` denies it outright. Re-choosing the opposite
+/// side clears the stale entry, though the prompt flow makes that
+/// unreachable — a remembered reject never reaches the client again.
+#[derive(Default)]
+struct PermissionMemory {
+    allowed: std::collections::HashSet<&'static str>,
+    rejected: std::collections::HashSet<&'static str>,
+}
+
+impl PermissionMemory {
+    /// `None` means the client should be asked — nothing was remembered.
+    fn decide(&self, kind: &str) -> Option<PermissionPromptDecision> {
+        if self.allowed.contains(kind) {
+            Some(PermissionPromptDecision::Allow)
+        } else if self.rejected.contains(kind) {
+            Some(PermissionPromptDecision::Deny {
+                reason: "this tool kind was rejected for the session".to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn remember(&mut self, kind: &'static str, allow: bool) {
+        let (own, other) = if allow {
+            (&mut self.allowed, &mut self.rejected)
+        } else {
+            (&mut self.rejected, &mut self.allowed)
+        };
+        own.insert(kind);
+        other.remove(kind);
+    }
+}
+
 /// Forward hf-side events to the client: streaming updates go out as
 /// notifications; a permission ask goes out as a request whose response is
 /// routed back to the waiting turn.
@@ -489,6 +568,11 @@ async fn forward_outbound(
     connection: ConnectionTo<Client>,
     mut rx: mpsc::UnboundedReceiver<Outbound>,
 ) -> Result<(), agent_client_protocol::Error> {
+    // Session-scoped remember-choices: live for this connection's lifetime
+    // only — a restarted `hf acp` starts from a clean slate by design, and
+    // sessions are per-connection so there is nothing to evict.
+    let mut remembered: std::collections::HashMap<String, PermissionMemory> =
+        std::collections::HashMap::new();
     while let Some(outbound) = rx.recv().await {
         match outbound {
             Outbound::Update { session, update } => {
@@ -502,6 +586,17 @@ async fn forward_outbound(
                 reason,
                 reply,
             } => {
+                let kind_key = permission_kind_key(category);
+                let session_key = session.0.to_string();
+                // A remembered verdict answers without disturbing the client —
+                // this is what stops the same kind of tool asking every turn.
+                if let Some(decision) = remembered
+                    .get(&session_key)
+                    .and_then(|memory| memory.decide(kind_key))
+                {
+                    let _ = reply.send(decision);
+                    continue;
+                }
                 // The card's raw input shows the tool's actual arguments with
                 // the gate reason prepended, so the client sees WHY it is
                 // being asked, then WHAT would run. (The event title rides
@@ -518,30 +613,35 @@ async fn forward_outbound(
                     .send_request(RequestPermissionRequest::new(
                         session,
                         ToolCallUpdate::new(tool_call_id, fields),
-                        vec![
-                            PermissionOption::new(
-                                "allow",
-                                "Allow once",
-                                PermissionOptionKind::AllowOnce,
-                            ),
-                            PermissionOption::new(
-                                "reject",
-                                "Reject once",
-                                PermissionOptionKind::RejectOnce,
-                            ),
-                        ],
+                        permission_options(),
                     ))
                     .block_task()
                     .await;
                 let decision = match response {
                     Ok(outcome) => match outcome.outcome {
                         RequestPermissionOutcome::Selected(selected) => {
-                            if selected.option_id.0.as_ref() == "allow" {
-                                PermissionPromptDecision::Allow
-                            } else {
-                                PermissionPromptDecision::Deny {
-                                    reason: "denied by the ACP client".to_string(),
+                            match selected.option_id.0.as_ref() {
+                                "allow" => PermissionPromptDecision::Allow,
+                                "allow_always" => {
+                                    remembered
+                                        .entry(session_key)
+                                        .or_default()
+                                        .remember(kind_key, true);
+                                    PermissionPromptDecision::Allow
                                 }
+                                "reject_always" => {
+                                    remembered
+                                        .entry(session_key)
+                                        .or_default()
+                                        .remember(kind_key, false);
+                                    PermissionPromptDecision::Deny {
+                                        reason: "rejected for the session by the ACP client"
+                                            .to_string(),
+                                    }
+                                }
+                                _ => PermissionPromptDecision::Deny {
+                                    reason: "denied by the ACP client".to_string(),
+                                },
                             }
                         }
                         RequestPermissionOutcome::Cancelled => PermissionPromptDecision::Deny {
@@ -1636,12 +1736,69 @@ fn writeln_or_err(
 mod tests {
     use std::io;
 
+    use agent_client_protocol::v1::schema::{PermissionOptionKind, ToolKind};
     use agent_client_protocol::Lines;
     use futures::{channel::mpsc, SinkExt as _, StreamExt as _};
     use serde_json::{json, Value};
 
-    use super::{run_acp_over, ProviderSelection};
+    use super::{
+        permission_kind_key, permission_options, run_acp_over, PermissionMemory, ProviderSelection,
+    };
     use crate::resolve_selection;
+    use runtime::PermissionPromptDecision;
+
+    #[test]
+    fn permission_options_offer_the_remember_choices() {
+        let options = permission_options();
+        let ids: Vec<&str> = options.iter().map(|o| o.option_id.0.as_ref()).collect();
+        assert_eq!(
+            ids,
+            vec!["allow", "allow_always", "reject", "reject_always"],
+            "all four choices must be offered: {ids:?}"
+        );
+        assert!(options
+            .iter()
+            .any(|o| matches!(o.kind, PermissionOptionKind::AllowAlways)));
+        assert!(options
+            .iter()
+            .any(|o| matches!(o.kind, PermissionOptionKind::RejectAlways)));
+    }
+
+    #[test]
+    fn permission_memory_decides_by_kind_and_clears_conflicts() {
+        let mut memory = PermissionMemory::default();
+        // Nothing remembered: the client gets asked.
+        assert!(memory.decide("execute").is_none());
+        memory.remember("execute", true);
+        assert!(matches!(
+            memory.decide("execute"),
+            Some(PermissionPromptDecision::Allow)
+        ));
+        // A different kind is unaffected — remembering is per kind.
+        assert!(memory.decide("edit").is_none());
+        // The opposite remember-choice overrides, not accumulates.
+        memory.remember("execute", false);
+        assert!(matches!(
+            memory.decide("execute"),
+            Some(PermissionPromptDecision::Deny { .. })
+        ));
+    }
+
+    #[test]
+    fn permission_kind_keys_match_the_wire_shape() {
+        // The wire is snake_case (serde rename_all); the memory keys must stay
+        // aligned with it or a client choice made under one spelling would be
+        // forgotten under another.
+        assert_eq!(permission_kind_key(ToolKind::Execute), "execute");
+        assert_eq!(permission_kind_key(ToolKind::Edit), "edit");
+        assert_eq!(permission_kind_key(ToolKind::Other), "other");
+        assert_eq!(
+            serde_json::to_string(&ToolKind::Execute)
+                .as_deref()
+                .unwrap_or("?"),
+            "\"execute\""
+        );
+    }
 
     // Generous per-line bound: the workspace suite runs many test binaries in
     // parallel and CPU starvation once pushed a read past 10s (flake observed
