@@ -13,7 +13,7 @@ Rust 实现的终端 AI agent，二进制命令 hf。在 REPL 中通过流式输
 
 ## 从这里开始
 
-五条安装通道。Windows amd64 便携包与 crates.io 包随每次发布产出。
+五条安装通道。Windows amd64 便携包、Linux x86_64 便携包与 crates.io 包随每次发布产出。
 
     scoop bucket add heartflow https://github.com/SantaChains/heartflow
     scoop install heartflow
@@ -22,7 +22,20 @@ Rust 实现的终端 AI agent，二进制命令 hf。在 REPL 中通过流式输
     cargo install heartflow
     cargo install --git https://github.com/SantaChains/heartflow --locked heartflow
 
-scoop 在 Windows 上带自动更新。mise 走 GitHub Release 后端并按校验和验证，锁版本用 @1.6.1。便携 zip 从 Releases 下载 heartflow-<版本>-win-amd64.zip，解压后把目录加入 PATH。其他平台暂无预编译包。
+scoop 在 Windows 上带自动更新。便携包资产名采用 Rust target triple（如 heartflow-<版本>-x86_64-pc-windows-msvc.zip），旧名 win-amd64 双写保留一至两个版本供既有链接使用。
+
+mise 使用方法：
+
+    mise use -g github:SantaChains/heartflow          # 装最新版并写入全局配置
+    mise use -g github:SantaChains/heartflow@1.7.0    # 锁定具体版本
+    mise exec -- hf                                    # 单次执行，不落全局
+    mise x github:SantaChains/heartflow -- hf --version
+    mise upgrade github:SantaChains/heartflow          # 升级到最新 Release
+    mise uninstall github:SantaChains/heartflow        # 移除
+
+mise 走 GitHub Release 后端，按 OS/arch 从 target-triple 资产名自动选包并按校验和验证，Windows 与 Linux x86_64 均零配置可用；项目级锁定用 mise use（不带 -g）写入 .mise.toml 随仓库走。
+
+cargo install 从 crates.io 源码安装；便携 zip 从 Releases 下载对应平台压缩包（hf 在压缩包根目录），解压后把目录加入 PATH。其他平台从源码构建。
 
 从源码构建需要 Rust 1.95+。克隆后在仓库根目录运行 cargo build --release，产物为 target/release/hf.exe，Linux/macOS 为 target/release/hf。
 
