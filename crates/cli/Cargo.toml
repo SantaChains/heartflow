@@ -13,6 +13,20 @@ publish.workspace = true
 name = "hf"
 path = "src/main.rs"
 
+# cargo-binstall 零配置直装(§21 V3 提前):资产名即 V1 双写后的 target-triple 形态,
+# { repo } 解析自 package.repository(workspace 继承),{ version } 为 crate 版本。
+# windows zip / linux tar.gz 与 mise 的 github 后端是同一对资产,置根的单文件名
+# 直接写死,不依赖 binstall 模板变量的精确取值。
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/heartflow-{ version }-{ target }.tar.gz"
+pkg-fmt = "ta"
+bin-dir = "hf"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/heartflow-{ version }-{ target }.zip"
+pkg-fmt = "zip"
+bin-dir = "hf.exe"
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 

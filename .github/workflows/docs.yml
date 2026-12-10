@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # 回写 llms.txt / llms-full.txt 到 main(单一事实源,见 build 内说明)
   pages: write
   id-token: write
 
@@ -50,6 +50,25 @@ jobs:
         env:
           SITE_URL: ${{ steps.pages.outputs.base_url }}
         run: bash scripts/gen-llms.sh docs/book docs/src
+      - name: 回写 llms.txt 到仓库(消除双事实源)
+        # 仓库根的 llms.txt / llms-full.txt 入库并被 README 以 raw.githubusercontent
+        # 引用,AI 消费面读的是这里;而唯一生成者是本链,只产 Pages 不回写时
+        # 入库文件退化为 stale 快照(2026-12-10 审计 D2:第 59 行残留旧资产名)。
+        # 构建后回写 main 保持 raw 与站点一致。回写提交只动 llms*.txt,不命中
+        # 本链的 paths(docs/**),无循环触发。竞态加固与 release.yml 同款:
+        # fetch + rebase 后再推,作者并行 push 时不被非 fast-forward 拒。
+        run: |
+          if git diff --quiet -- llms.txt llms-full.txt; then
+            echo "llms.txt unchanged, nothing to write back"
+            exit 0
+          fi
+          git config user.name "heartflow-release-bot"
+          git config user.email "release-bot@heartflow.local"
+          git add llms.txt llms-full.txt
+          git commit -m "chore(docs): regenerate llms.txt / llms-full.txt [skip ci]"
+          git fetch origin main
+          git rebase origin/main
+          git push origin HEAD:main
       - name: build rustdoc (API)
         run: cargo doc --workspace --no-deps
       - name: mount API docs under /api

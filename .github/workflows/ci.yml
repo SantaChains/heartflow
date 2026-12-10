@@ -39,4 +39,10 @@ jobs:
       - name: Clippy (correctness gate; pedantic advisory only)
         run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::pedantic
       - name: Test
+        env:
+          # ACP 线面测试(§43 批次 A/B/C)的 session/new 会构建 provider 客户端,
+          # 无密钥时在"未设 ANTHROPIC_AUTH_TOKEN/ANTHROPIC_API_KEY"上失败
+          # (CI 2026-12-10 事故:本地有 config profile 全绿,CI 无密钥 3 测试红)。
+          # 测试全是离线 wire 交互,不触模型,占位密钥只让客户端构造通过。
+          ANTHROPIC_API_KEY: sk-heartflow-ci-placeholder
         run: cargo test --workspace
