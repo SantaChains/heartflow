@@ -1712,3 +1712,55 @@ P0 = `git_status_scope` + 可观测性（小批：一个 flag、一个呈现面�
 ### 43.4 来源
 
 SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、elicitation 通知类型）；agentclientprotocol.com（Session Config Options、Session Modes 废弃说明、model_config 稳定公告 2026-06-24、v2 草案）；Zed external agents 文档；JetBrains ACP 文档（Add Custom Agent 入口）；hf acp/mod.rs 实证（七变体、loadSession、ask_user 无 questioner）。检索为摘要级，行号级核实随批次落地。
+
+## 44. IronClaw（nearai/ironclaw）深读：个人 AI 助手全景对标与 hf 借鉴判据（2026-12-10 批次，浅克隆源码实证，只记录不执行）
+
+**缘起**：用户点名借鉴 Claude work / workbuddy / Qoder work / OpenClaw 一类的「个人助理/长任务」工作体设计，指定浅克隆 `nearai/ironclaw` 思考对 hf 的收益。IronClaw 与 OpenClaw 同属「IM 驱动的本地个人助理」赛道的 Rust 实现（NEAR AI 出品），且**恰好是 hf 的正面镜像**：它是「常驻服务 + 多通道 + 记忆中心」的个人助理，hf 是「项目工作区 + 编码工具纪律」的编码 agent——同栈同语言（Rust），同许可族（MIT OR Apache-2.0，hf 可自由借鉴设计；本批只取设计不取代码，不入 NOTICE）。
+
+**克隆**：`archive/ironclaw`（浅克隆，b0b999d，v1.2.0，5011 文件，MIT OR Apache-2.0 © NEAR AI）。研究方法：README/Architecture + 按 crate 读 AGENTS.md/README（ironclaw_memory、ironclaw_hooks、ironclaw_safety、ironclaw_identity、memory-native 扩展包、channels 文档）。
+
+### 44.1 项目画像：ironclaw 是什么
+
+**定位**：「your secure personal AI assistant」——本地常驻服务 + WebUI + 多通道（REPL/HTTP webhook/WASM 通道 Telegram+Slack/Web 网关 SSE+WS）的个人助理。核心诉求四条：数据本地加密、无遥测、**自扩张能力**（agent 现场造 WASM 工具）、防注入纵深。架构：Channels → Agent Loop（意图路由）→ Scheduler（并行作业）+ Routines Engine（cron/事件/webhook）→ Orchestrator（Docker 沙箱容器，orchestrator/worker 分离 + per-job token）→ Tool Registry（内置/MCP/WASM）。
+
+**工程规模与治理**：十个 crate 家族（app/contracts/domains/events/extensions/kernel/lanes/loop/product/substrates），35 个 CI job、11 个 workflow；治理密度是本仓所读项目里最高的——每 crate 一份 `AGENTS.md`（crate 本地规则，2026-08 从 CLAUDE.md 收编）+ README（family/layer、use-when/don't-use-when、依赖五件内五件外、invariants、测试命令）+ 复杂域另有 `CONTRACT.md`；`crates/AGENTS.md` 是家族路由图；`.claude/rules/*.md` 按主题路径作用域化（架构层矩阵/cargo features/数据库奇偶/错误处理/事件/生命周期/评审纪律/safety/测试分层/工具证据/类型落位）；**架构测试 crate**（`ironclaw_architecture_tests`）把 crate 依赖白名单写成必过测试（如 memory crate 只许依赖 host_api 与 prompt_envelope），违规即编译期测试失败；「cargo features 是最后手段」写进根规则并列四种准入形态。
+
+### 44.2 四个最值得 hf 消化的设计
+
+**1. 信任分层的 hooks 框架（ironclaw_hooks）——hf hooks 面（§41 A 级）的正确形状**
+四类信任等级（builtin/trusted/installed/self-authored）由 hook 的**来源固定、hook 自己不可声明**；错误等级的实现「类型层面不可铸造」（sealed sinks：Privileged/Restricted 门与变更 sink、Observer 只观察 sink）；全部 loop 端口以装饰器中间件链包装（HookedLoop*Port），每次端口调用先过策略再达 runner；hook 代码本体跑 WASM 沙箱；谓词语言 + libsql/postgres 持久谓词后端。对照 §41 的「hooks 八事件」：**hf 应采信「信任等级按来源固定」这一核心判据**——内置钩（编译期）=trusted，用户安装=installed，会话内临时=self-authored，等级决定可用 sink（观察/变更/拦截）；事件名八枚不变。附带发现：**ironclaw 的记忆整理就是一条 after_turn hook**（assistant 装配 memory-curation hook）——与 hf「晋升管线走 hook 通道」的直觉同构，双向验证。
+- hf 现状缺口：§41 列了「hooks 八事件」但未设计信任模型——ironclaw 证明「按来源固定等级 + 类型层封印」是这个领域的成熟解。
+
+**2. provider 中立的记忆接缝（ironclaw_memory）——hf 记忆晋升的终局形态参考**
+整个 crate 刻意是「家族最薄」：只有 `MemoryService` trait + `/memory` 路径语法（MemoryDocumentScope/Path/Context，**边界校验 fail-closed，无未检构造器**）+ **prompt 写安全词汇**（operation/source/severity/reason codes/policy trait/event sink——形状由契约定义、执行由 provider 负责）+ **共享一致性套件**（test_support：native 与 mem0 两个 provider 跑同一套 conformance 测试证明可互换）。依赖白名单由架构测试强制（「memory provider 只许 provider 包和 binary 点名」还有 shrink-only 残迹台账）。
+- 对 hf：§40 晋升管线的 journal/晋升目标不需要换——但「prompt 写安全词汇」的形状（每次记忆写操作带 source/severity/reason code 并落审计）值得直接并入 hf 的 memory_append/replace 审计表语义；「一致性套件」思想适用于 hf 未来若做 journal 检索 provider 可互换。
+
+**3. ironclaw_safety 的「模型视图脱敏」——hf redact.rs 的升级判据**
+检测与**执行分离**（safety crate 只检测和脱敏，containment 是 kernel 职责）；`SafetyLayer` 组合 sanitizer+validator+policy+leak_detector 一次调用；两个 hf 没有的深招：①`redact_model_input_text` 能识别**偏移前缀字符转储**——shell 输出把凭据逐字符加空格重排以绕过模型边界的对抗手法，直接在模型视图打回 `[REDACTED_HOST_PATH]`；②`redact_model_input_url` 对 userinfo 与凭据查询参数做 URL 感知脱敏而 `data:` 图片载荷逐字节不动。
+- 对 hf：hf 的 redact.rs 已有全量清洗（4 处 panic-ok），但「对抗性重排检测」与「URL 感知脱敏」是未覆盖面——列入 §44 P2 判据（先观测真实泄漏案例再立项，不预做）。
+
+**4. governance 三件：路径作用域规则 + 架构测试 crate + shrink-only 残迹台账**
+①`.claude/rules/*.md` 按主题作用域化且声明「canonical for its topic」——比 hf 单一大 AGENTS.md 更可维护，但 hf 的分级注入（§27）已达成同等效果（索引+按需全文），**方向验证而非追赶**；②**架构测试 crate** 把依赖边界写成编译期测试（违规即红）——hf 的「runtime 不引用协议类型」目前靠人守，可以加一个 architecture test 钉死（低成本高收益，列入 P1 判据）；③「残迹台账」（shrink-only ledger）——退役词汇的名字占用被测试钉死防复用，过于重型，hf 不需要。
+
+### 44.3 对照表：ironclaw 能力 × hf 现状 × 判决
+
+| 能力 | ironclaw | hf 现状 | 判决 |
+|---|---|---|---|
+| IM 通道 | WASM 通道 Telegram/Slack + webhook | 无（§43.3 IM 桥已论证 OpenACP 先行） | 验证既有路径；不自研 WASM 通道 |
+| 常驻服务/WebUI | 后台服务 + SSE/WS 网关 | 终端优先，刻意不做 | 不做（违背定位） |
+| 记忆 | MemoryService 接缝 + native/mem0 双 provider + 一致性套件 | MEMORY.md 注入 + FTS5 + 晋升管线（§40） | 借「写安全词汇」形状；接缝模式备而不用 |
+| hooks | 信任分层（来源固定）+ 密封 sink + WASM hook 引擎 | 无 | **P1 借鉴**：信任等级按来源固定 |
+| 工具沙箱 | WASM 容器 + capability 权限 + Docker orchestrator | 工具进程内执行 + 权限 Prompt | 观望（WASM 运行时重依赖；§37 沙箱判据另查） |
+| 自扩张工具 | agent 现场造 WASM 工具入 registry | 无 | 观望（依赖 WASM 沙箱先行） |
+| 凭据保护 | 加密凭据库 + host 边界注入 + 泄漏检测 | redact_for_save + 凭据来源只报不印 | P2 判据：对抗重排检测与 URL 脱敏 |
+| 防注入 | 模式检测+消毒+策略执行 | §27 信任边界纪律（AGENTS 不进权限判定） | 部分对标；safety 深招 P2 |
+| 后台自动化 | Routines（cron/事件/webhook）+ Heartbeat + 自修复 | /schedule + /jobs（内存） | 验证既有；持久 claim/lease 观望 |
+| 意图路由 | Router 分类 command/query/task | 无显式路由（用户显式指令） | 不做（hf 哲学：不做隐式意图猜测） |
+| 治理 | 路径规则+架构测试 crate+残迹台账 | 单 AGENTS.md + 分级注入 | **P1 借鉴架构测试**；残迹台账不做 |
+
+### 44.4 判决汇总与分相
+
+- **P1 判据（小批可落）**：①hooks 设计采纳「信任等级按来源固定+类型层封印 sink」为核心判据（§41 hooks 面动工时执行）；②architecture boundary test——把「runtime 不得引用协议类型」「memory provider 只许指定 crate 点名」这类既有纪律写成编译期测试（新 crate `ironclaw` 无关，hf 侧 tests/architecture.rs 即可）。
+- **P2 判据（观测后立项）**：③safety 的对抗重排检测与 URL 脱敏（redact.rs 升级，等真实泄漏案例）；④journal 写安全词汇（operation/source/severity 进审计表）随晋升管线批次。
+- **不做**：WebUI/常驻服务/云端编排/WASM 沙箱/自扩张工具（均违背本地优先轻量定位，ironclaw 是重服务形态，hf 是单二进制工作区 agent——**互为镜像，不必互抄**）。
+- **来源（2026-12-10 核实）**：`archive/ironclaw`（浅克隆 b0b999d，v1.2.0）；README（Philosophy/Features/Architecture 节）；crates/{domains/ironclaw_memory,loop/ironclaw_hooks,substrates/ironclaw_safety,domains/ironclaw_identity,extensions/packages/memory-native}/README.md 与 AGENTS.md；kernel/ironclaw_processes/README.md；docs/channels/overview.mdx。许可证 MIT OR Apache-2.0——**本批只取设计判据不取代码，不入 NOTICE**；未来若移植具体实现须按根 NOTICE 纪律补双许可声明。
