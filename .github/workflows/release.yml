@@ -257,7 +257,6 @@ jobs:
       - name: cargo build (hf)
         run: cargo build --release -p heartflow --target x86_64-unknown-linux-gnu
       - name: pack tar.gz + sha256
-        id: pack
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
@@ -267,7 +266,6 @@ jobs:
           # hf 置于压缩包根;mise 的 github 后端会自动剥单层目录,置根对两类消费面都成立
           tar -czf "$name" -C "target/x86_64-unknown-linux-gnu/release" hf
           sha256sum "$name" > "$name.sha256"
-          "sha=$(cut -d' ' -f1 "$name.sha256")" >> "$GITHUB_OUTPUT"
       - name: upload tar.gz + sha256 to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
