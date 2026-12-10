@@ -533,6 +533,75 @@ impl JournalConfig {
     }
 }
 
+/// `[workspace]` table (§42 P0): how far the prompt builder reaches when it
+/// collects instructions and a git status snapshot. Both knobs exist because
+/// launching `hf` inside a nested folder of a huge monorepo otherwise drags
+/// the whole repo's AGENTS.md chain and dirty-file listing into context —
+/// work the turn never asked about. Every field optional with the same layer
+/// discipline as `[journal]`; absent means today's behaviour (`repo` /
+/// `git_root`), so nothing changes until a workspace opts in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceConfig {
+    /// Git status snapshot reach: `repo` (whole repository, the default) or
+    /// `cwd_subtree` (only paths under the launch directory, via a `-- .`
+    /// pathspec). Unknown values are skipped with a warning.
+    pub git_status_scope: Option<String>,
+    /// Instruction-file reach: `git_root` (ancestor chain up to the git root,
+    /// the default) or `cwd` (only the launch directory). Unknown values are
+    /// skipped with a warning.
+    pub instruction_scope: Option<String>,
+}
+
+impl WorkspaceConfig {
+    #[must_use]
+    pub fn from_table(table: &toml::Table, source: &str) -> Self {
+        let Some(workspace) = table.get("workspace").and_then(toml::Value::as_table) else {
+            return Self::default();
+        };
+        for key in workspace.keys() {
+            if !matches!(key.as_str(), "git_status_scope" | "instruction_scope") {
+                debug!(file = %source, field = %key, "unknown [workspace] field; ignored");
+            }
+        }
+        let scope = |key: &str, allowed: &[&str]| -> Option<String> {
+            string_field(workspace, key, source).filter(|value| {
+                let ok = allowed.contains(&value.as_str());
+                if !ok {
+                    warn!(file = %source, field = key, value = %value, "unknown scope value; skipped");
+                }
+                ok
+            })
+        };
+        Self {
+            git_status_scope: scope("git_status_scope", &["repo", "cwd_subtree"]),
+            instruction_scope: scope("instruction_scope", &["git_root", "cwd"]),
+        }
+    }
+
+    pub fn merge(&mut self, source: Self) {
+        if source.git_status_scope.is_some() {
+            self.git_status_scope = source.git_status_scope;
+        }
+        if source.instruction_scope.is_some() {
+            self.instruction_scope = source.instruction_scope;
+        }
+    }
+
+    /// Absent means `repo` — the whole-repository snapshot is today's
+    /// behaviour and stays the default.
+    #[must_use]
+    pub fn git_status_scope(&self) -> &str {
+        self.git_status_scope.as_deref().unwrap_or("repo")
+    }
+
+    /// Absent means `git_root` — the ancestor chain up to the git root is
+    /// today's behaviour and stays the default.
+    #[must_use]
+    pub fn instruction_scope(&self) -> &str {
+        self.instruction_scope.as_deref().unwrap_or("git_root")
+    }
+}
+
 /// `[turn]` table: the per-turn step budget, i.e. how many model requests one
 /// turn may spend before it soft-lands (KI-015). Same `Option` discipline as
 /// the other tables, so a layer that does not mention it never erases a value
@@ -604,6 +673,9 @@ pub struct ProviderSettings {
     /// `[journal]` table: per-project engineering journal (§41). See
     /// [`JournalConfig`].
     pub journal: JournalConfig,
+    /// `[workspace]` table: prompt reach scopes (§42 P0). See
+    /// [`WorkspaceConfig`].
+    pub workspace: WorkspaceConfig,
 }
 
 impl ProviderSettings {
@@ -635,6 +707,7 @@ impl ProviderSettings {
         let summary = SummaryConfig::from_table(table, source);
         let journal = JournalConfig::from_table(table, source);
         let turn = TurnConfig::from_table(table, source);
+        let workspace = WorkspaceConfig::from_table(table, source);
 
         let Some(provider) = table.get("provider").and_then(toml::Value::as_table) else {
             return Self {
@@ -644,6 +717,7 @@ impl ProviderSettings {
                 summary,
                 turn,
                 journal,
+                workspace,
                 ..Self::default()
             };
         };
@@ -707,6 +781,7 @@ impl ProviderSettings {
             summary,
             turn,
             journal,
+            workspace,
         }
     }
 
@@ -774,6 +849,7 @@ impl ProviderSettings {
         self.summary.merge(source.summary);
         self.turn.merge(source.turn);
         self.journal.merge(source.journal);
+        self.workspace.merge(source.workspace);
     }
 
     /// Render as canonical config.toml text (version header plus `[provider]`).
@@ -886,6 +962,19 @@ impl ProviderSettings {
             }
             if let Some(inject) = self.journal.inject_today_head {
                 let _ = writeln!(out, "inject_today_head = {inject}");
+            }
+        }
+        if self.workspace.git_status_scope.is_some() || self.workspace.instruction_scope.is_some() {
+            out.push_str(
+                "
+[workspace]
+",
+            );
+            if let Some(scope) = &self.workspace.git_status_scope {
+                let _ = writeln!(out, "git_status_scope = {}", quote_toml_string(scope));
+            }
+            if let Some(scope) = &self.workspace.instruction_scope {
+                let _ = writeln!(out, "instruction_scope = {}", quote_toml_string(scope));
             }
         }
         out
@@ -2120,9 +2209,84 @@ mod tests {
             turn: super::TurnConfig {
                 max_iterations: Some(96),
             },
+            workspace: super::WorkspaceConfig {
+                git_status_scope: Some("cwd_subtree".to_string()),
+                instruction_scope: Some("cwd".to_string()),
+            },
         };
         let parsed = settings(&original.to_toml_string());
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn workspace_scopes_parse_merge_and_reject_unknown_values() {
+        let parsed = settings(
+            "[workspace]
+git_status_scope = \"cwd_subtree\"
+instruction_scope = \"cwd\"
+",
+        );
+        assert_eq!(parsed.workspace.git_status_scope(), "cwd_subtree");
+        assert_eq!(parsed.workspace.instruction_scope(), "cwd");
+        let exported = parsed.to_toml_string();
+        assert!(
+            exported.contains(
+                "[workspace]
+git_status_scope = \"cwd_subtree\""
+            ),
+            "export must carry the git scope: {exported}"
+        );
+        assert!(
+            exported.contains("instruction_scope = \"cwd\""),
+            "export must carry the instruction scope: {exported}"
+        );
+
+        // A later layer wins; an absent layer keeps the explicit value.
+        let mut merged = settings(
+            "[workspace]
+instruction_scope = \"cwd\"
+",
+        );
+        merged.merge(settings(
+            "[workspace]
+instruction_scope = \"git_root\"
+",
+        ));
+        assert_eq!(merged.workspace.instruction_scope(), "git_root");
+        merged.merge(settings(
+            "[summary]
+mode = \"off\"
+",
+        ));
+        assert_eq!(merged.workspace.instruction_scope(), "git_root");
+
+        // Absent table and unknown values land on today's behaviour defaults.
+        assert_eq!(settings("").workspace.git_status_scope(), "repo");
+        assert_eq!(settings("").workspace.instruction_scope(), "git_root");
+        assert_eq!(
+            settings(
+                "[workspace]
+git_status_scope = \"bogus\"
+instruction_scope = \"repo\"
+"
+            )
+            .workspace
+            .git_status_scope(),
+            "repo",
+            "unknown git scope must be skipped"
+        );
+        assert_eq!(
+            settings(
+                "[workspace]
+git_status_scope = \"bogus\"
+instruction_scope = \"repo\"
+"
+            )
+            .workspace
+            .instruction_scope(),
+            "git_root",
+            "unknown instruction scope must be skipped"
+        );
     }
 
     #[test]

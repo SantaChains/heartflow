@@ -47,7 +47,8 @@ use inquire::Confirm;
 use runtime::{
     execute_bash, is_dangerous_command, load_system_prompt, load_system_prompt_with_manifest,
     truncate_chars, AgentEvent, BashCommandInput, CompactionConfig, ContentBlock,
-    ConversationRuntime, MessageRole, Session, TokenUsage, ToolSpec,
+    ConversationRuntime, InstructionScope, MessageRole, Session, TokenUsage, ToolSpec,
+    WorkspaceScopeParams,
 };
 use store::{role_str, SearchHit, SearchMethod, Store};
 use tokio_util::sync::CancellationToken;
@@ -568,8 +569,16 @@ fn os_platform() -> (String, String) {
 
 fn print_system_prompt(cwd: PathBuf, date: String, explain: bool) {
     let (os_name, os_version) = os_platform();
+    let workspace = resolve_workspace_scope(&cwd);
     if explain {
-        match load_system_prompt_with_manifest(cwd, home_dir(), date, os_name, os_version) {
+        match load_system_prompt_with_manifest(
+            cwd,
+            home_dir(),
+            date,
+            os_name,
+            os_version,
+            workspace,
+        ) {
             Ok((sections, manifest)) => {
                 println!("id | layer | trust | bytes | hash");
                 for section in &manifest.sections {
@@ -598,7 +607,7 @@ fn print_system_prompt(cwd: PathBuf, date: String, explain: bool) {
         }
         return;
     }
-    match load_system_prompt(cwd, home_dir(), date, os_name, os_version) {
+    match load_system_prompt(cwd, home_dir(), date, os_name, os_version, workspace) {
         Ok(sections) => println!("{}", sections.join("\n\n")),
         Err(error) => {
             eprintln!("failed to build system prompt: {error}");
@@ -2109,6 +2118,26 @@ fn resolve_max_iterations(settings: &ProviderSettings) -> Option<usize> {
     })
 }
 
+/// Prompt reach scopes (§42 P0): map the `[workspace]` table's string values
+/// onto the runtime enums. Absent or default values keep today's behaviour
+/// (whole-repo git snapshot, ancestor instruction chain) — the feature ships
+/// inert until a workspace opts in.
+fn workspace_scope_params(settings: &ProviderSettings) -> WorkspaceScopeParams {
+    let instruction = match settings.workspace.instruction_scope() {
+        "cwd" => InstructionScope::Cwd,
+        _ => InstructionScope::GitRoot,
+    };
+    WorkspaceScopeParams {
+        instruction,
+        git_status_subtree: settings.workspace.git_status_scope() == "cwd_subtree",
+    }
+}
+
+/// Read the merged `[workspace]` table (user + project layers) for `cwd`.
+fn resolve_workspace_scope(cwd: &Path) -> WorkspaceScopeParams {
+    workspace_scope_params(&load_merged_settings(cwd, &home_dir()))
+}
+
 /// Provider-keyed compaction tuning: how many recent messages stay verbatim
 /// and how deep the verbatim tool-result replay tail reaches. Anthropic keeps
 /// a longer verbatim prefix because its prompt cache is billed on an exact
@@ -2575,8 +2604,15 @@ pub(crate) fn build_runtime_with_mcp(
 ) -> Result<AgentRuntime, Box<dyn std::error::Error>> {
     let cwd = env::current_dir()?;
     let (os_name, os_version) = os_platform();
-    let system_prompt =
-        load_system_prompt(cwd.clone(), home_dir(), current_date(), os_name, os_version)?;
+    let workspace = resolve_workspace_scope(&cwd);
+    let system_prompt = load_system_prompt(
+        cwd.clone(),
+        home_dir(),
+        current_date(),
+        os_name,
+        os_version,
+        workspace,
+    )?;
     // §27 P2/P3: arm the deferred-tool predicate on the shared state so the
     // reminder controller knows discovery is active. Computed from the same
     // threshold `specs()` uses, so the reminder can never contradict the

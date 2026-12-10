@@ -32,6 +32,26 @@ pub struct ProjectContext {
     pub instruction_files: Vec<ContextFile>,
 }
 
+/// §42 P0 工作路径隔离：指令发现的爬升范围。`GitRoot`（默认）在最近的
+/// `.git` 停止；`Cwd` 只读工作目录自身——误初始化巨型仓与上层无关约束
+/// 污染的最强隔离档。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InstructionScope {
+    #[default]
+    GitRoot,
+    Cwd,
+}
+
+/// §42 P0 工作路径隔离：两个 scope 打包成一个参数在 prompt 构建链上
+/// 传递。cli 从 config.toml 的 `[workspace]` 表映射而来（runtime 不依赖
+/// provider 类型）；`git_status_subtree` 对应 `git_status_scope =
+/// "cwd_subtree"`，`instruction = Cwd` 对应 `instruction_scope = "cwd"`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceScopeParams {
+    pub instruction: InstructionScope,
+    pub git_status_subtree: bool,
+}
+
 impl ProjectContext {
     /// Walk the cwd's ancestors up to the repo root collecting AGENTS.md /
     /// AGENTS.local.md (falling back to legacy CLAUDE.md only where the
@@ -44,8 +64,21 @@ impl ProjectContext {
         cwd: impl Into<PathBuf>,
         current_date: impl Into<String>,
     ) -> std::io::Result<Self> {
+        Self::discover_in(cwd, current_date, InstructionScope::default())
+    }
+
+    /// [`Self::discover`] with an explicit [`InstructionScope`] (§42 P0):
+    /// `Cwd` reads the working directory alone.
+    ///
+    /// # Errors
+    /// Same as [`Self::discover`].
+    pub fn discover_in(
+        cwd: impl Into<PathBuf>,
+        current_date: impl Into<String>,
+        instruction: InstructionScope,
+    ) -> std::io::Result<Self> {
         let cwd = cwd.into();
-        let instruction_files = discover_instruction_files(&cwd)?;
+        let instruction_files = discover_instruction_files_in(&cwd, instruction)?;
         Ok(Self {
             cwd,
             current_date: current_date.into(),
@@ -64,9 +97,45 @@ impl ProjectContext {
         cwd: impl Into<PathBuf>,
         current_date: impl Into<String>,
     ) -> std::io::Result<Self> {
-        let mut context = Self::discover(cwd, current_date)?;
-        context.git_status = read_git_status(&context.cwd);
+        Self::discover_with_git_in(cwd, current_date, InstructionScope::default(), false)
+    }
+
+    /// [`Self::discover`] with git status attached, honoring both §42 P0
+    /// scope knobs: `instruction` caps the ancestor walk, `git_subtree`
+    /// limits the snapshot to the working directory's subtree.
+    ///
+    /// # Errors
+    /// Same as [`Self::discover`].
+    pub fn discover_with_git_in(
+        cwd: impl Into<PathBuf>,
+        current_date: impl Into<String>,
+        instruction: InstructionScope,
+        git_status_subtree: bool,
+    ) -> std::io::Result<Self> {
+        let mut context = Self::discover_in(cwd, current_date, instruction)?;
+        context.git_status = read_git_status(&context.cwd, git_status_subtree);
         Ok(context)
+    }
+}
+
+impl ProjectContext {
+    /// Same as [`Self::discover_with_git_in`], taking a packed
+    /// [`WorkspaceScopeParams`] (§42 P0) — the shape the cli layer maps the
+    /// `[workspace]` config table into.
+    ///
+    /// # Errors
+    /// Same as [`Self::discover_with_git_in`].
+    pub fn discover_with_git_scoped(
+        cwd: impl Into<PathBuf>,
+        current_date: impl Into<String>,
+        workspace: WorkspaceScopeParams,
+    ) -> std::io::Result<Self> {
+        Self::discover_with_git_in(
+            cwd,
+            current_date,
+            workspace.instruction,
+            workspace.git_status_subtree,
+        )
     }
 }
 
@@ -415,7 +484,20 @@ fn ancestor_chain(cwd: &Path, is_boundary: impl Fn(&Path) -> bool) -> Vec<PathBu
 }
 
 fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
-    let chain = ancestor_chain(cwd, |dir| dir.join(".git").exists());
+    discover_instruction_files_in(cwd, InstructionScope::default())
+}
+
+/// [`discover_instruction_files`] with an explicit [`InstructionScope`]
+/// (§42 P0): `Cwd` truncates the ancestor chain to the working directory
+/// alone — upper directories are never read even when a repo root exists.
+fn discover_instruction_files_in(
+    cwd: &Path,
+    scope: InstructionScope,
+) -> std::io::Result<Vec<ContextFile>> {
+    let chain = match scope {
+        InstructionScope::GitRoot => ancestor_chain(cwd, |dir| dir.join(".git").exists()),
+        InstructionScope::Cwd => vec![cwd.to_path_buf()],
+    };
     let mut files = Vec::new();
     for dir in chain {
         let before = files.len();
@@ -450,12 +532,20 @@ fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Re
     }
 }
 
-fn read_git_status(cwd: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["--no-optional-locks", "status", "--short", "--branch"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
+fn read_git_status(cwd: &Path, subtree_only: bool) -> Option<String> {
+    let mut command = Command::new("git");
+    command
+        .arg("--no-optional-locks")
+        .arg("status")
+        .arg("--short")
+        .arg("--branch");
+    // §42 P0 `cwd_subtree`: the pathspec limits the snapshot to the working
+    // directory's subtree, so unrelated dirty files elsewhere in the repo no
+    // longer reach the prompt (G1, §42.1).
+    if subtree_only {
+        command.arg("--").arg(".");
+    }
+    let output = command.current_dir(cwd).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -555,8 +645,9 @@ pub fn load_system_prompt(
     current_date: impl Into<String>,
     os_name: impl Into<String>,
     os_version: impl Into<String>,
+    workspace: WorkspaceScopeParams,
 ) -> Result<Vec<String>, PromptBuildError> {
-    load_system_prompt_with_manifest(cwd, home, current_date, os_name, os_version)
+    load_system_prompt_with_manifest(cwd, home, current_date, os_name, os_version, workspace)
         .map(|(sections, _)| sections)
 }
 
@@ -571,10 +662,12 @@ pub fn load_system_prompt_with_manifest(
     current_date: impl Into<String>,
     os_name: impl Into<String>,
     os_version: impl Into<String>,
+    workspace: WorkspaceScopeParams,
 ) -> Result<(Vec<String>, ContextManifest), PromptBuildError> {
     let cwd = cwd.into();
     let home = home.into();
-    let project_context = ProjectContext::discover_with_git(&cwd, current_date.into())?;
+    let project_context =
+        ProjectContext::discover_with_git_scoped(&cwd, current_date.into(), workspace)?;
     let config = ConfigLoader::default_for(&cwd).load()?;
     // User layer first so project entries can override by identity.
     let roots = [home.as_path(), cwd.as_path()];
@@ -759,7 +852,11 @@ pub fn workspace_context_inventory(
     }
     entries.push(ContextInventoryEntry {
         label: "git".to_string(),
-        hash: hash_inventory_input(&read_git_status(cwd).unwrap_or_default()),
+        // Repo-wide breadth is deliberate here: this hash never reaches the
+        // prompt — it only feeds the turn-over-turn drift comparison, where
+        // noticing a change anywhere in the repo is the point (§42 P0 keeps
+        // the *injected* snapshot scoped instead).
+        hash: hash_inventory_input(&read_git_status(cwd, false).unwrap_or_default()),
     });
     Ok(entries)
 }
@@ -1007,8 +1104,8 @@ fn get_actions_section() -> String {
 mod tests {
     use super::{
         inventory_changes, render_external_tools, workspace_context_inventory,
-        ContextInventoryEntry, ProjectContext, SystemPromptBuilder, EXTERNAL_TOOL_HINTS,
-        SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+        ContextInventoryEntry, InstructionScope, ProjectContext, SystemPromptBuilder,
+        WorkspaceScopeParams, EXTERNAL_TOOL_HINTS, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
     };
     use crate::agent_assets::{RuleFile, SkillSummary};
     use crate::config::ConfigLoader;
@@ -1146,6 +1243,98 @@ mod tests {
     }
 
     #[test]
+    fn cwd_instruction_scope_reads_only_the_working_directory() {
+        // Nested tree: an outer AGENTS.md above the launch dir must stay out
+        // when `instruction_scope = cwd` (§42 P0 — launching inside a nested
+        // folder of a repo does not drag the repo's instruction chain in).
+        let root = temp_dir();
+        let nested = root.join("sub").join("deep");
+        fs::create_dir_all(&nested).expect("nested dirs");
+        // The `.git` marker gives the default ancestor chain a boundary to
+        // stop at (without one, discovery refuses to escape the cwd).
+        fs::create_dir_all(root.join(".git")).expect("git boundary dir");
+        fs::write(root.join("AGENTS.md"), "outer repo rules").expect("outer instructions");
+        fs::write(nested.join("AGENTS.md"), "local rules only").expect("inner instructions");
+
+        let context = ProjectContext::discover_in(&nested, "2026-03-31", InstructionScope::Cwd)
+            .expect("context should load");
+        let contents = context
+            .instruction_files
+            .iter()
+            .map(|file| file.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(contents, vec!["local rules only"]);
+
+        // Default scope on the same tree keeps the ancestor chain.
+        let context = ProjectContext::discover(&nested, "2026-03-31").expect("context should load");
+        assert!(context.instruction_files.len() >= 2);
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn cwd_subtree_git_status_hides_root_junk() {
+        // A dirty file at the repo root must vanish from the snapshot when
+        // `git_status_scope = cwd_subtree` (§42 P0) — the `-- .` pathspec
+        // limits `git status` to the launch directory's subtree.
+        let root = temp_dir();
+        let nested = root.join("pkg");
+        fs::create_dir_all(&nested).expect("nested dir");
+        let init = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("git should run");
+        };
+        init(&["init", "--quiet"]);
+        fs::write(root.join("tracked.txt"), "hello").expect("tracked file");
+        // A committed file inside `pkg` keeps git from collapsing the whole
+        // directory into `?? ./` once the dirty file lands there.
+        fs::write(nested.join("placeholder.txt"), "anchor").expect("pkg anchor");
+        init(&["add", "."]);
+        init(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "init",
+        ]);
+        // One dirty file at the repo root, one inside the subtree.
+        fs::write(root.join("root_junk.txt"), "noise").expect("root dirty file");
+        fs::write(nested.join("pkg_note.txt"), "work").expect("subtree dirty file");
+
+        let full = ProjectContext::discover_with_git(&nested, "2026-03-31")
+            .expect("context should load")
+            .git_status
+            .expect("git status should be present");
+        assert!(full.contains("root_junk.txt"));
+        assert!(full.contains("pkg_note.txt"));
+
+        let scoped = ProjectContext::discover_with_git_scoped(
+            &nested,
+            "2026-03-31",
+            super::WorkspaceScopeParams {
+                instruction: InstructionScope::GitRoot,
+                git_status_subtree: true,
+            },
+        )
+        .expect("context should load")
+        .git_status
+        .expect("git status should be present");
+        assert!(
+            !scoped.contains("root_junk.txt"),
+            "root junk must be excluded"
+        );
+        assert!(scoped.contains("pkg_note.txt"), "subtree file must survive");
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
     fn load_system_prompt_reads_agents_files_and_config() {
         let root = temp_dir();
         fs::create_dir_all(root.join(".heartflow")).expect("heartflow dir");
@@ -1156,13 +1345,20 @@ mod tests {
         )
         .expect("write settings");
 
-        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
-            .expect("system prompt should load")
-            .join(
-                "
+        let prompt = super::load_system_prompt(
+            &root,
+            &root,
+            "2026-03-31",
+            "linux",
+            "6.8",
+            WorkspaceScopeParams::default(),
+        )
+        .expect("system prompt should load")
+        .join(
+            "
 
 ",
-            );
+        );
 
         assert!(prompt.contains("Project rules"));
         assert!(prompt.contains("permissionMode"));
@@ -1187,9 +1383,15 @@ mod tests {
         fs::write(root.join("AGENTS.md"), &body).expect("write large instructions");
         assert!(body.len() > super::MAX_INLINE_INSTRUCTION_BYTES * 2);
 
-        let (sections, manifest) =
-            super::load_system_prompt_with_manifest(&root, &root, "2026-03-31", "linux", "6.8")
-                .expect("system prompt should load");
+        let (sections, manifest) = super::load_system_prompt_with_manifest(
+            &root,
+            &root,
+            "2026-03-31",
+            "linux",
+            "6.8",
+            WorkspaceScopeParams::default(),
+        )
+        .expect("system prompt should load");
         let prompt = sections.join("\n\n");
 
         // The section index is present with its explicit read contract.
@@ -1276,9 +1478,16 @@ mod tests {
         let root = temp_dir();
         fs::create_dir_all(root.join(".git")).expect("git boundary dir");
         fs::write(root.join("AGENTS.md"), "## 小文件\n一句话规则。").expect("write");
-        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
-            .expect("load")
-            .join("\n\n");
+        let prompt = super::load_system_prompt(
+            &root,
+            &root,
+            "2026-03-31",
+            "linux",
+            "6.8",
+            WorkspaceScopeParams::default(),
+        )
+        .expect("load")
+        .join("\n\n");
         assert!(prompt.contains("一句话规则。"));
         assert!(!prompt.contains("Workspace constraint index"));
         fs::remove_dir_all(root).expect("cleanup temp dir");
@@ -1290,9 +1499,16 @@ mod tests {
         fs::create_dir_all(root.join(".git")).expect("git boundary dir");
         let body = "a".repeat(super::MAX_INLINE_INSTRUCTION_BYTES * 2);
         fs::write(root.join("AGENTS.md"), &body).expect("write");
-        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
-            .expect("load")
-            .join("\n\n");
+        let prompt = super::load_system_prompt(
+            &root,
+            &root,
+            "2026-03-31",
+            "linux",
+            "6.8",
+            WorkspaceScopeParams::default(),
+        )
+        .expect("load")
+        .join("\n\n");
         assert!(prompt.contains(&body));
         assert!(!prompt.contains("Workspace constraint index"));
         fs::remove_dir_all(root).expect("cleanup temp dir");
@@ -1314,9 +1530,16 @@ mod tests {
         )
         .expect("write skill file");
 
-        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
-            .expect("system prompt should load")
-            .join("\n\n");
+        let prompt = super::load_system_prompt(
+            &root,
+            &root,
+            "2026-03-31",
+            "linux",
+            "6.8",
+            WorkspaceScopeParams::default(),
+        )
+        .expect("system prompt should load")
+        .join("\n\n");
 
         assert!(prompt.contains("Rules."));
         assert!(prompt.contains("Keep answers short."));
@@ -1339,9 +1562,16 @@ mod tests {
         )
         .expect("write memory file");
 
-        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
-            .expect("system prompt should load")
-            .join("\n\n");
+        let prompt = super::load_system_prompt(
+            &root,
+            &root,
+            "2026-03-31",
+            "linux",
+            "6.8",
+            WorkspaceScopeParams::default(),
+        )
+        .expect("system prompt should load")
+        .join("\n\n");
 
         assert!(prompt.contains("Memory."));
         assert!(prompt.contains("Select-String"));
@@ -1353,9 +1583,16 @@ mod tests {
         // No MEMORY.md anywhere under the temp roots -> no `# Memory` section.
         let root = temp_dir();
         fs::create_dir_all(root.join(".git")).expect("git boundary dir");
-        let prompt = super::load_system_prompt(&root, &root, "2026-03-31", "linux", "6.8")
-            .expect("system prompt should load")
-            .join("\n\n");
+        let prompt = super::load_system_prompt(
+            &root,
+            &root,
+            "2026-03-31",
+            "linux",
+            "6.8",
+            WorkspaceScopeParams::default(),
+        )
+        .expect("system prompt should load")
+        .join("\n\n");
         assert!(!prompt.contains("Memory."));
         fs::remove_dir_all(root).expect("cleanup temp dir");
 

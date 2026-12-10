@@ -227,6 +227,8 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 
 [journal] 字段（§41，工程日志，全部默认关）：enabled（默认 false——整个特性 opt-in，关时零写入零注入）、dir（默认 .heartflow/journal）、max_bytes_per_day（默认 65536，单 UTC 日字节上限，超限跳过不截断）、inject_today_head（默认 false，开启才把当日尾部 ≤8 条/1.5KB 注入回合上下文）。日结文件 = # UTC 日期 标题 + - HH:MM:SS bullet（回合摘要 goal/changed/next，next 自带 KI-015 截停标记；时间戳去重防重放）；best-effort——journal 写失败绝不影响回合。骨架只覆盖 REPL/TUI 宿主（DiskSaver 拒点）与 REPL start/exit 事件；ACP/prompt 宿主与晋升信号源待后续批次。实现面 crates/cli/src/journal.rs。
 
+[workspace] 字段（§42 P0）：git_status_scope（repo 默认 / cwd_subtree，后者给 git status 加 `-- .` pathspec 只看启动目录子树）、instruction_scope（git_root 默认 / cwd，后者祖先链截断为本层）。全可选缺省零变化，非法值 warn+skip，两层逐字段覆盖，随 config 热重载生效。漂移检测刻意保持全仓口径，不随本表收紧。解析在 crates/provider/src/config.rs 的 WorkspaceConfig，映射点在 crates/cli/src/main.rs 的 workspace_scope_params。
+
 [proxy] 字段：mode（direct、global、auto，默认 auto）、address（如 http://127.0.0.1:7890、socks5://…）、rules（Clash 风格 TYPE,VALUE,ACTION 行数组）、no_proxy（绕过列表）。解析归 crates/proxy 的 ProxyConfig::from_table，空表折叠为无意见。
 
 代理生效链：[proxy] config.toml（项目层盖用户层，字段级）> HEARTFLOW_PROXY* env > HTTPS_PROXY→ALL_PROXY→HTTP_PROXY 加 NO_PROXY > Windows WinINET 注册表（crates/proxy/src/system.rs，仅 Windows）> direct。回环、RFC1918、link-local、IPv6 ULA 永不走代理。启动时做 1s TCP 探测，死代理降级 direct 并 tracing::warn。所有 reqwest 客户端构造点（api/retry.rs、tools/web.rs、tools/image.rs、mcp/http.rs）一律用 .no_proxy() 加 hfproxy::resolution() 闭包，禁止裸 Client::new()。
