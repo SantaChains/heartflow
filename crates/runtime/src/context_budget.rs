@@ -305,6 +305,80 @@ pub struct ContextHit {
 /// not.
 const DENSITY_SCALE: usize = 4_096;
 
+/// §45 P0 (B4): session-scoped hit ledger for T3 selection, keyed by
+/// `{path}#{title}`. A section that matched an earlier request in this
+/// session is evidence of active relevance — the counter-signal to context
+/// rot (Chroma: recall degrades long before the window fills). The ledger
+/// never *creates* relevance: it only strengthens sections that already
+/// scored positive, breaking ties toward repeatedly-on-topic material.
+pub type SectionHits = std::collections::BTreeMap<String, u32>;
+
+/// Stable key for one section in the hit ledger.
+#[must_use]
+pub fn section_hit_key(path: &str, title: &str) -> String {
+    format!("{path}#{title}")
+}
+
+/// Each recorded prior hit contributes a quarter of a "raw hit per 4 KB"
+/// unit, capped at four hits: a mild prior, never dominant over a direct
+/// on-topic hit in the current request.
+const HIT_BONUS_UNIT: usize = DENSITY_SCALE / 4;
+const HIT_BONUS_CAP: u32 = 4;
+
+/// [`match_sections`] with the session hit ledger applied (§45 P0, B4).
+#[must_use]
+pub fn match_sections_with_hits(
+    index: &ContextIndex,
+    request: &str,
+    limit: usize,
+    hits: &SectionHits,
+) -> Vec<ContextHit> {
+    if hits.is_empty() {
+        return match_sections(index, request, limit);
+    }
+    if limit == 0 {
+        return Vec::new();
+    }
+    let tokens = request_tokens(request);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize, bool, ContextSection)> = index
+        .sections
+        .iter()
+        .enumerate()
+        .filter_map(|(position, section)| {
+            let title_score: usize = tokens
+                .iter()
+                .map(|token| occurrences(&section.title, token))
+                .sum();
+            let content = section.body.split_once('\n').map_or("", |(_, rest)| rest);
+            let body_score: usize = tokens.iter().map(|token| occurrences(content, token)).sum();
+            let raw = title_score.saturating_mul(3).saturating_add(body_score);
+            let density = raw.saturating_mul(DENSITY_SCALE) / section.body.len().max(1);
+            (density > 0).then_some((position, density, body_score == 0, section.clone()))
+        })
+        .collect();
+    for (_, density, _, section) in &mut scored {
+        let bonus = hits
+            .get(&section_hit_key(&section.path, &section.title))
+            .copied()
+            .unwrap_or(0)
+            .min(HIT_BONUS_CAP) as usize;
+        *density += bonus * HIT_BONUS_UNIT;
+    }
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, score, title_only, section)| ContextHit {
+            section,
+            score,
+            title_only,
+        })
+        .collect()
+}
+
 /// Pick the `limit` most relevant sections for a request. Title matches are
 /// weighted triple (a heading is a strong relevance signal), body matches
 /// once. Only positive scores are returned: a request with no overlap loads

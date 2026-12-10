@@ -603,6 +603,20 @@ pub fn load_system_prompt_with_manifest(
 /// `None` when the request matches nothing (silent default).
 #[must_use]
 pub fn load_on_demand_constraints(cwd: impl Into<PathBuf>, request: &str) -> Option<String> {
+    load_on_demand_constraints_with_hits(cwd, request, &std::collections::BTreeMap::new())
+        .map(|(rendered, _)| rendered)
+}
+
+/// [`load_on_demand_constraints`] with the §45 P0 (B4) session hit ledger:
+/// sections matched on earlier requests get a mild selection prior, and the
+/// returned keys (`{path}#{title}`) let the caller record this request's
+/// matches into the ledger.
+#[must_use]
+pub fn load_on_demand_constraints_with_hits(
+    cwd: impl Into<PathBuf>,
+    request: &str,
+    hit_ledger: &crate::context_budget::SectionHits,
+) -> Option<(String, Vec<String>)> {
     let cwd = cwd.into();
     let files = discover_instruction_files(&cwd).ok()?;
     let documents: Vec<(String, String)> = files
@@ -614,12 +628,18 @@ pub fn load_on_demand_constraints(cwd: impl Into<PathBuf>, request: &str) -> Opt
     if index.sections.is_empty() {
         return None;
     }
-    let hits = crate::context_budget::match_sections(
+    let hits = crate::context_budget::match_sections_with_hits(
         &index,
         request,
         crate::context_budget::MAX_ON_DEMAND_SECTIONS,
+        hit_ledger,
     );
+    let keys = hits
+        .iter()
+        .map(|hit| crate::context_budget::section_hit_key(&hit.section.path, &hit.section.title))
+        .collect();
     crate::context_budget::render_hits(&hits, crate::context_budget::MAX_ON_DEMAND_BYTES)
+        .map(|rendered| (rendered, keys))
 }
 
 /// Per-file budget for one `MEMORY.md`. Each layer (user, then project) gets

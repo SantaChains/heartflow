@@ -601,6 +601,8 @@ fn step_budget_notice(used: usize, max: usize, specs: &[ToolSpec]) -> Option<Str
 /// The D4.5 summarizer contract (ds4 `misc/COMPACT.md`): durable task state
 /// only, no invention, reloadable bulk data recorded as path/range, and a
 /// hard stop after summarizing — the summarizer never continues the task.
+/// §45 P0 (B2): this rides as the fork's final user message — the system
+/// prompt must stay the parent conversation's for cache-prefix reuse.
 const SUMMARIZER_PROMPT: &str = "You summarize an earlier portion of a coding conversation that is being compacted. Produce a durable task-state summary with exactly these sections, each as a short bullet list, omitting any that are empty: Goal and constraints; Files read or changed; Commands run and their key results; Decisions made and approaches rejected; Known issues; Next steps. Rules: state only facts present in the conversation — never invent or guess; for large outputs or files, record the path or range instead of the content; keep it under 300 words; when you finish the summary, stop. Do not continue the user's task, do not ask questions, do not add commentary.";
 
 /// Tool-result ceiling in characters: larger outputs are head+tail truncated
@@ -2238,29 +2240,39 @@ where
         if keep_from == 0 {
             return Ok(None);
         }
-        const SUMMARY_INPUT_CAP: usize = 48_000;
         const SUMMARY_OUTPUT_CAP: usize = 16_000;
-        let mut transcript = String::new();
-        for message in &self.session.messages[..keep_from] {
-            for block in &message.blocks {
-                if let crate::session::ContentBlock::Text { text } = block {
-                    transcript.push_str(text);
-                    transcript.push('\n');
-                }
-            }
-            if transcript.len() >= SUMMARY_INPUT_CAP {
-                break;
-            }
-        }
-        if transcript.trim().is_empty() {
-            return Ok(None);
+        // §45 P0 (B2) cache-safe compaction fork: the summarize request
+        // reuses the parent conversation's exact prefix — same static system
+        // prompt, same per-turn context section, same toolset, same
+        // replay-projected messages — and appends the summarizer contract as
+        // the final user message. Only that message is new tokens: the prefix
+        // rides the provider's prompt cache (the just-finished main request
+        // already paid to write it), and the model summarizes the real
+        // conversation including tool calls, not a flattened text-only
+        // transcript. The fork also primes the prefix the imminent main
+        // request needs.
+        let mut system_prompt = self.system_prompt.clone();
+        if let Some(section) = &self.turn_context {
+            system_prompt.push(section.clone());
         }
         let request = ApiRequest {
-            system_prompt: vec![SUMMARIZER_PROMPT.to_string()],
-            messages: vec![ConversationMessage::user_blocks(vec![ContentBlock::Text {
-                text: format!("Conversation to summarize:\n\n{transcript}"),
-            }])],
-            tools: Vec::new(),
+            system_prompt,
+            messages: {
+                let mut messages = repair_tool_pairing(build_replay_messages(
+                    &self.session.messages,
+                    config.replay_verbatim_tail,
+                ));
+                messages.push(ConversationMessage::user_blocks(vec![ContentBlock::Text {
+                    text: format!(
+                        "{SUMMARIZER_PROMPT} The summary must cover only the portion before the \
+                         final {} messages (those are preserved verbatim and must not be repeated \
+                         in the summary). Do not call any tools; output only the summary.",
+                        config.preserve_recent_messages
+                    ),
+                }]));
+                messages
+            },
+            tools: self.tool_executor.specs(),
         };
         let Ok(mut stream) = self.api_client.stream(request) else {
             return Ok(None);
@@ -4083,10 +4095,7 @@ mod tests {
         impl ApiClient for SummaryHangs {
             fn stream(&mut self, request: ApiRequest) -> Result<TurnStream, RuntimeError> {
                 assert!(
-                    request
-                        .system_prompt
-                        .first()
-                        .is_some_and(|section| section.contains("durable task-state summary")),
+                    is_compaction_fork(&request),
                     "the turn must stop at the summary"
                 );
                 let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(4);
@@ -4148,10 +4157,7 @@ mod tests {
         }
         impl ApiClient for SummaryThenReply {
             fn stream(&mut self, request: ApiRequest) -> Result<TurnStream, RuntimeError> {
-                let is_summarizer = request
-                    .system_prompt
-                    .first()
-                    .is_some_and(|section| section.contains("durable task-state summary"));
+                let is_summarizer = is_compaction_fork(&request);
                 {
                     let mut guard = self
                         .requests
@@ -4239,6 +4245,91 @@ mod tests {
                 assert!(text.contains("Goal: land compaction."));
             }
         }
+    }
+
+    /// The compaction fork is identified by its appended final user message
+    /// (the summarizer contract); the system prompt must stay the parent's.
+    fn is_compaction_fork(request: &ApiRequest) -> bool {
+        request.messages.last().is_some_and(|message| {
+            message.blocks.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if text.contains("durable task-state summary"))
+            })
+        })
+    }
+
+    /// §45 P0 (B2/B3): the model-summary fork reuses the parent request's
+    /// exact prefix — same static system prompt, same per-turn section, same
+    /// toolset, same replay projection — and differs only by the appended
+    /// instruction. The provider cache then covers everything the parent
+    /// request already paid to write.
+    #[tokio::test]
+    async fn compaction_fork_reuses_the_main_request_prefix() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        #[derive(Clone)]
+        struct RecordingClient(Arc<StdMutex<Vec<ApiRequest>>>);
+        impl ApiClient for RecordingClient {
+            fn stream(&mut self, request: ApiRequest) -> Result<TurnStream, RuntimeError> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(request);
+                Ok(TurnStream::from_events(vec![
+                    AgentEvent::TextDelta("Goal: land compaction.".to_string()),
+                    AgentEvent::MessageStop,
+                ]))
+            }
+        }
+
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            fat_session(4),
+            RecordingClient(Arc::clone(&requests)),
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::Allow),
+            vec!["STATIC KERNEL SECTION".to_string()],
+        )
+        .with_compaction(CompactionConfig {
+            context_window_tokens: 1_000,
+            summary_mode: SummaryMode::Model,
+            ..CompactionConfig::default()
+        });
+        runtime.set_turn_context(Some("PER-TURN SECTION".to_string()));
+        let summary = runtime
+            .summarize_dropped_via_llm(&CancellationToken::new())
+            .await
+            .expect("the fork must not fail");
+        assert!(summary.is_some(), "the recorded reply is a valid summary");
+
+        let guard = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let [fork] = guard.as_slice() else {
+            panic!("exactly one fork request expected, got {}", guard.len());
+        };
+        assert!(is_compaction_fork(fork), "the fork is so identified");
+        // Prefix discipline: static sections plus the per-turn section in the
+        // same order the main request assembles them, and the fork's messages
+        // are the replay projection plus exactly one instruction message.
+        assert_eq!(fork.system_prompt[0], "STATIC KERNEL SECTION");
+        assert_eq!(fork.system_prompt.last().unwrap(), "PER-TURN SECTION");
+        assert!(
+            fork.tools.is_empty(),
+            "the executor advertises nothing here"
+        );
+        let expected_messages = repair_tool_pairing(build_replay_messages(
+            &runtime.session().messages,
+            CompactionConfig::default().replay_verbatim_tail,
+        ));
+        assert_eq!(fork.messages.len(), expected_messages.len() + 1);
+        assert_eq!(fork.messages[..expected_messages.len()], expected_messages);
+        let last = fork.messages.last().unwrap();
+        assert!(last.blocks.iter().any(|block| matches!(
+            block, ContentBlock::Text { text }
+            if text.contains("durable task-state summary")
+                && text.contains("final 4 messages")
+        )));
     }
 
     /// `TurnSummary::turn_usage` is the turn's own spend, never the session

@@ -92,9 +92,9 @@ pub use permissions::{
 pub use private_fs::{harden_dir, harden_file};
 pub use prompt::{inventory_changes, workspace_context_inventory, ContextInventoryEntry};
 pub use prompt::{
-    load_on_demand_constraints, load_system_prompt, load_system_prompt_with_manifest, ContextFile,
-    ProjectContext, PromptBuildError, SystemPromptBuilder, FRONTIER_MODEL_NAME,
-    SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    load_on_demand_constraints, load_on_demand_constraints_with_hits, load_system_prompt,
+    load_system_prompt_with_manifest, ContextFile, ProjectContext, PromptBuildError,
+    SystemPromptBuilder, FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use redact::{redact_messages, redact_session, redact_text, REDACTED};
 pub use schedule::{

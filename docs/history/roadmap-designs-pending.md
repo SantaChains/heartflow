@@ -1786,7 +1786,7 @@ SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、
 
 | # | 方向 | 依据 | 机制与判据 | 复杂度 |
 |---|---|---|---|---|
-| B1 | tool result microcompact 清除 | Claude Code context editing (platform.claude.com/docs/en/build-with-claude/context-editing) | 每轮将过期 tool_result 替换为占位符保留 tool_use 块（「调用发生过」），纯机械编辑零缓存破坏——上下文膨胀的第一刀 | 低 |
+| B1 | tool result microcompact 清除 | Claude Code context editing (platform.claude.com/docs/en/build-with-claude/context-editing) | **已存在（2026-12-10 复核改判）**：`build_replay_messages` 已将 verbatim 尾之外的工具结果与陈旧图像折为占位符并保留 tool_use 配对（conversation.rs），与 microcompact 同构；缺的只是压缩 fork 的缓存安全（B2） | — |
 | B2 | 缓存安全压缩 fork | Claude Code prompt caching (claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything) | 压缩请求与父对话完全同前缀、末尾追加压缩指令——只有新增 token 付费，压缩调用不再全价 | 低 |
 | B3 | 前缀稳定性审计 | StreamingLLM attention sink (arXiv 2309.17453) | 分层纪律：静态系统提示+工具 → 项目上下文 → 会话 → 消息；时间戳/易变内容绝不进前缀；会话内永不增删工具（deferred 桩代替移除）；状态更新走 system-reminder 消息 | 低 |
 | B4 | 选块打分加时间衰减 + 命中计数 | context rot (research.trychroma.com/context-rot) | context rot 实证：18 模型远未满窗召回即不可靠；打分函数加 e^(-λt) 与 read_ledger 命中计数（A3 同构） | 低 |
@@ -1800,9 +1800,9 @@ SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、
 
 | # | 方向 | 依据 | 机制与判据 | 复杂度 |
 |---|---|---|---|---|
-| C1 | doom loop 熔断 | 循环失败实证 (arXiv 2607.01641) | 工具调用指纹 = (tool, args 哈希)，窗口内同指纹超阈直接熔断并回报；与 64 步预算互补（指纹管重复、预算管总量） | 极低 |
-| C2 | 错误分级重试表 | agentguard 分类 (pypi.org/project/agentguard-llm) | 429→指数退避重试；503 过载→退避或切换；token 超限与逻辑错→不重试直接上报；对照既有 401/404 hint 纪律 | 低 |
-| C3 | 预工具自动 git 快照 | Codex hooks 模式 (codex.danielvaughan.com/2026/04/25/...) | 写工具执行前自动 git 快照（复用既有快照基建），失败可回滚；触发条件=风险分级 ≥Confirm | 极低 |
+| C1 | doom loop 熔断 | 循环失败实证 (arXiv 2607.01641) | **已存在（2026-12-10 复核改判）**：`stop.rs` StopPolicy 双臂（同指纹连击 3 次 + 滑窗 10 内重复 4 次，batch 哈希 name+input）+ S6 全错批次保险丝（conversation.rs）——与论文对策同型，指纹管重复、64 步预算管总量 | — |
+| C2 | 错误分级重试表 | agentguard 分类 (pypi.org/project/agentguard-llm) | **已存在（2026-12-10 复核改判）**：`classify_stream_error` 按状态码分级（401/403→Auth、408/409/425/429/5xx→Transport、404/413/422→Other 不重试）+ 回合内 transport 线性退避重试（MAX_TRANSPORT_RETRIES）+ autopilot 429 不入 blocked streak；余项=503 换路（provider 降级切换）未做，P2 观测 | — |
+| C3 | 预工具自动 git 快照 | Codex hooks 模式 (codex.danielvaughan.com/2026/04/25/...) | **已存在（2026-12-10 复核改判）**：§6 checkpoints——写类工具前自动 shadow-git 快照（main.rs 私有仓 per project），`/checkpoints` 列出 | — |
 | C4 | .git 与自身配置只读不变式 | Codex 跨平台不变式 | .git 恒只读、环境变量脱敏剥离 token 类、symlink 先解析防逃逸——写成架构测试钉死 | 低 |
 | C5 | 不可信内容统一包装 + 污点最小子集 | Spotlighting (arXiv 2403.14720) + CaMeL (arXiv 2503.18813) | 网页/文件外部内容统一 delimiting 包装并挂污点标记；污点值禁入命令参数与网络请求参数（CaMeL IFC 的最小可落子集）；注意 ADI 攻击证明纯文本标签可伪造——污点绑定必须在 harness 内部结构而非提示词文本 | 中 |
 | C6 | 工具调用结构化日志 + 回放 | 事故后分析地基 | 每次工具调用（tool/args/结果摘要/耗时）落结构化日志，与 §41 journal 埋点、§18 回溯共用——事故复盘从「猜」变「查」 | 低 |
@@ -1826,10 +1826,12 @@ SDK 5.6.1 本地源码实读（v2 模块 SetSessionConfigOption/ResumeSession、
 
 #### 45.5 判决汇总与分相
 
-- **P0 首轮（全低成本高收益，内存换性能首批兑现）**：C1 doom loop 熔断 → B1 tool result 清除 → B3 前缀稳定性审计 + B2 缓存安全压缩 fork → C2 错误分级重试表 → C3 预工具 git 快照 → B4/A3 检索打分时间衰减 + 命中计数。六件合计预估 <800 行，互不依赖可小批拆落。
-- **P1 第二轮（记忆与验证成型）**：A1 条目化注入 + CoALA 标注（依赖 §40 P2 后半晋升管线骨架）→ A4 经验记忆库（与 §41 信号源合流）→ A2 双时态字段 → D1 终态 verifier → D2 plan 二次审 → B5 SQLite mmap + D6 快照/LRU → C4/C9 架构不变式测试 → C5 污点最小子集。
-- **P2 观测后立项**：A5 sleep-time 整理（走 §44 P1 hooks 通道）→ B6 压缩门禁 → B7 folding → C6 结构化日志 → D5 并行 subagent → D8 simhash → C7 Windows 沙箱。
+**复核改判（2026-12-10 落地批）**：P0 六件逐项对照源码后，C1/C2/C3/B1 四件确认**已存在**（45.3/45.2 各行标注）——初版调研的「缺口」判断系勘察深度不足，实作前逐行复核纠偏。真实缺口为 B2/B3/B4 三件，已于本批落地；A3 记忆衰减因注入面为全文直读（无打分位）移入 P1 与 A1 条目化合流（审计表 created_at 已备）。
+
+- **P0 已落地（2026-12-10）**：B2 缓存安全压缩 fork（summarize_dropped_via_llm 重用父对话前缀——系统提示+回合段+工具集+回放投影全同、指令作末尾 user 消息，模型摘真对话含工具调用，且为紧随的主请求预热前缀）→ B3 前缀不变式测试（compaction_fork_reuses_the_main_request_prefix 钉住 fork 前缀==主请求前缀纪律）→ B4 T3 选节命中账本（match_sections_with_hits + SessionState.t3_section_hits 会话内存活，先验只强化已正相关节、每记录命中 +0.25 单位封顶 4 次）。
+- **P1 第二轮（记忆与验证成型）**：A1 条目化注入 + CoALA 标注 + A3 时间衰减（同一批落地，打分位随条目化产生）→ A4 经验记忆库（与 §41 信号源合流）→ A2 双时态字段 → D1 终态 verifier → D2 plan 二次审 → B5 SQLite mmap + D6 快照/LRU → C4/C9 架构不变式测试 → C5 污点最小子集。
+- **P2 观测后立项**：A5 sleep-time 整理（走 §44 P1 hooks 通道）→ B6 压缩门禁 → B7 folding → C6 结构化日志 → D5 并行 subagent → D8 simhash → C7 Windows 沙箱 → C2 余项 503 换路。
 - **不做**：B9 GraphRAG、C9 注入检测器、训练类压缩方案（SAC/LongAttnComp）、AppContainer 优先路线。
-- **三线合流注记**：A4 经验库 = §40 晋升管线 = §41 journal 信号源 = §44 ironclaw memory-curation hook——四份路线指向同一接缝，落地时一次设计四个消费面；B4 与 A3 是同一衰减函数的两个调用点；C6 与 §18 回溯、§41 埋点共用。
+- **三线合流注记**：A4 经验库 = §40 晋升管线 = §41 journal 信号源 = §44 ironclaw memory-curation hook——四份路线指向同一接缝，落地时一次设计四个消费面；B4 与 A3 是同一衰减/命中函数的两个调用点（B4 已落，A3 随 A1）；C6 与 §18 回溯、§41 埋点共用。
 
 **来源（2026-12-10 网络核实，未克隆仓库）**：记忆轴 arXiv 2310.08560 (MemGPT) / 2504.19413 (mem0) / 2501.13956 (Zep) / 2405.14831 与 2502.14802 (HippoRAG 1/2) / 2502.12110 (A-MEM) / 2505.22101 (MemOS) / 2309.02427 (CoALA) / 2310.10134 (CLIN)；上下文轴 anthropic.com/engineering/effective-context-engineering-for-ai-agents / platform.claude.com/docs/en/build-with-claude/context-editing / claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything / arXiv 2309.17453 (StreamingLLM) / 2510.11967 (AgentFold) / research.trychroma.com/context-rot / arXiv 2403.12968 (LLMLingua-2)；安全轴 arXiv 2503.18813 (CaMeL) / 2505.22852 / 2403.14720 (Spotlighting) / 2406.13352 (AgentDojo) / 2606.27567 (防御不可达) / 2607.01641 (循环失败) / 2505.14534 (Gemini 检测经验) / codex.danielvaughan.com 沙箱与回滚系列 / owasp.org AST10；思考轴 arXiv 2504.13828 (TTS 综述) / 2502.20379 (MAV) / 2509.02761 (plan 验证) / 2505.15400 (ASRR) / 2505.02811 (SIM-RAG) / anthropic.com/research/multi-agent-research-system / arXiv 2607.23933 (SpecBox) / 2607.03333 (SPORK)。许可证核实：本文档仅采设计判据与论文思想，未移植代码，不入 NOTICE。

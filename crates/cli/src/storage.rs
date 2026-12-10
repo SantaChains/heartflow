@@ -192,6 +192,12 @@ pub(crate) struct SessionState {
     /// flag is armed, then stays silent — repeating it every turn would be the
     /// noise the reminder controller exists to prevent.
     pub(crate) tools_reminder_shown: bool,
+    /// §45 P0 (B4): T3 section hit ledger for this session, keyed
+    /// `{path}#{title}` — sections matched on earlier requests gain a mild
+    /// selection prior next turn (context-rot counter-signal). In-memory
+    /// session scope only: a resumed session starts fresh, matching how the
+    /// T3 projection itself is recomputed every turn.
+    pub(crate) t3_section_hits: std::collections::BTreeMap<String, u32>,
     /// Append-only segment writer for this conversation. Created lazily by
     /// [`ensure_journal`] when a runtime is built; shared by every runtime
     /// rebuild so there is exactly one writer (and one open file) per session.
@@ -219,6 +225,7 @@ impl Default for SessionState {
             turn_summaries_inject_pending: false,
             deferred_tools_active: false,
             tools_reminder_shown: false,
+            t3_section_hits: std::collections::BTreeMap::new(),
             journal: None,
         }
     }

@@ -671,7 +671,7 @@ pub(crate) fn build_turn_context(
     // §27 P1 T3: full text of the constraint sections this request matches.
     // Recomputed every turn on purpose — turn context never persists into the
     // transcript, so last turn's hits are invisible to this turn's model.
-    let on_demand = on_demand_constraints(request);
+    let on_demand = on_demand_constraints(state, request);
     // §41: today's journal tail when `inject_today_head` opts in — the
     // cross-session same-day continuity knob (default off; the journal is
     // the operator's file, never context stuffing unless asked).
@@ -768,13 +768,27 @@ fn deferred_tools_reminder(state: &SessionShared) -> Option<String> {
 
 /// §27 P1: the request-driven full text of workspace constraint sections.
 /// Silent when the request is empty (a pure continuation turn) or matches
-/// nothing — the T1 index already advertises every section.
-fn on_demand_constraints(request: &str) -> Option<String> {
+/// nothing — the T1 index already advertises every section. §45 P0 (B4):
+/// matched sections are recorded into the session hit ledger, and prior
+/// entries gain a mild selection prior — a section that kept matching is
+/// evidence of active relevance, never fabricated relevance.
+fn on_demand_constraints(state: &SessionShared, request: &str) -> Option<String> {
     if request.trim().is_empty() {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    runtime::load_on_demand_constraints(cwd, request)
+    let ledger = {
+        let guard = crate::storage::lock_state(state);
+        guard.t3_section_hits.clone()
+    };
+    let (rendered, keys) = runtime::load_on_demand_constraints_with_hits(cwd, request, &ledger)?;
+    {
+        let mut guard = crate::storage::lock_state(state);
+        for key in keys {
+            *guard.t3_section_hits.entry(key).or_insert(0) += 1;
+        }
+    }
+    Some(rendered)
 }
 
 /// The todo ledger's projection (§26 P1.5): carried into every turn's context
