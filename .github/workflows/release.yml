@@ -208,6 +208,10 @@ jobs:
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 0) { Write-Host "manifest already current for $tag"; exit 0 }
           git commit -m "chore(bucket): update manifest for $tag [skip ci]"
+          # 竞态加固(v1.9.0 事故): 发版窗口内作者可能并行 push main,本 job 处于
+          # detached HEAD,直接推必被非 fast-forward 拒。先重放到远端 main 顶部再推。
+          git fetch origin main
+          git rebase origin/main
           git push origin HEAD:main
 
   linux-gnu:

@@ -1,5 +1,5 @@
 {
-  "version": "1.8.1",
+  "version": "1.9.0",
   "description": "Terminal-native coding agent in Rust (binary: hf).",
   "homepage": "https://github.com/SantaChains/heartflow",
   "license": "Apache-2.0",
@@ -24,8 +24,8 @@
   ],
   "architecture": {
     "64bit": {
-      "url": "https://github.com/SantaChains/heartflow/releases/download/v1.8.1/heartflow-1.8.1-win-amd64.zip",
-      "hash": "1496db298f651ece2c1541ac00513d060f857be68f3d3776bae5cf9ca16a9ff4"
+      "url": "https://github.com/SantaChains/heartflow/releases/download/v1.9.0/heartflow-1.9.0-win-amd64.zip",
+      "hash": "a7b9b47be0f249fcfead4617a22fbd3e3f4b8f96f2338af894d8dca95e344a6c"
     }
   },
   "bin": "hf.exe",
