@@ -21,14 +21,15 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::v1::schema::{
     self as v1, AgentCapabilities, AvailableCommand, AvailableCommandInput,
     AvailableCommandsUpdate, CancelNotification, ContentBlock as AcpContentBlock,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
-    SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent, ToolCall,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnstructuredCommandInput,
+    CurrentModeUpdate, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    LoadSessionResponse, McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse,
+    PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionId, SessionMode,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    UnstructuredCommandInput,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, ConnectTo, Lines, Responder, V1};
@@ -37,6 +38,7 @@ use runtime::{PermissionPromptDecision, PermissionPrompter, PermissionRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::McpServerConfig;
 use crate::storage::{self, SessionShared};
 use crate::ProviderSelection;
 
@@ -64,6 +66,9 @@ enum HfCommand {
     /// the session's config options (§43 批次 B).
     NewSession {
         cwd: PathBuf,
+        /// §43 批次 C (G-ACP5): client-provided MCP servers ride the
+        /// request; already converted to hf's config shape.
+        mcp_servers: Vec<(String, McpServerConfig)>,
         reply: oneshot::Sender<Result<(String, Vec<SessionConfigOption>), String>>,
     },
     /// Resume the persisted session `id`; reply carries the id and config
@@ -71,6 +76,8 @@ enum HfCommand {
     LoadSession {
         id: String,
         cwd: PathBuf,
+        /// Same as [`HfCommand::NewSession::mcp_servers`].
+        mcp_servers: Vec<(String, McpServerConfig)>,
         reply: oneshot::Sender<Result<(String, Vec<SessionConfigOption>), String>>,
     },
     /// Run one turn; the stream flows through the shared outbound channel.
@@ -252,6 +259,10 @@ async fn run_acp_over(
                             // so neither capability is advertised for them).
                             AgentCapabilities::new()
                                 .load_session(true)
+                                // §43 批次 C (G-ACP5): hf can reach http/sse
+                                // MCP servers, so the client may hand them in
+                                // session/new's `mcpServers`.
+                                .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
                                 .prompt_capabilities(
                                     PromptCapabilities::new().image(true).embedded_context(true),
                                 ),
@@ -267,6 +278,7 @@ async fn run_acp_over(
                 let (reply, reply_rx) = oneshot::channel();
                 let _ = new_tx.send(HfCommand::NewSession {
                     cwd: request.cwd,
+                    mcp_servers: mcp_servers_from_request(&request.mcp_servers),
                     reply,
                 });
                 match reply_rx.await {
@@ -305,6 +317,7 @@ async fn run_acp_over(
                 let _ = load_tx.send(HfCommand::LoadSession {
                     id: id.clone(),
                     cwd: request.cwd,
+                    mcp_servers: mcp_servers_from_request(&request.mcp_servers),
                     reply,
                 });
                 match reply_rx.await {
@@ -596,7 +609,11 @@ fn run_hf_side(
                 in_flight = None;
             }
             match command {
-                HfCommand::NewSession { cwd, reply } => {
+                HfCommand::NewSession {
+                    cwd,
+                    mcp_servers,
+                    reply,
+                } => {
                     if in_flight.is_some() {
                         let _ = reply.send(Err(turn_in_flight_message()));
                         continue;
@@ -604,7 +621,7 @@ fn run_hf_side(
                     // Entering the request cwd is process-global; no turn is
                     // running, so the window is unobserved.
                     let mut guard = lock_sessions(&sessions);
-                    match new_session(&mut guard, selection.clone(), cwd) {
+                    match new_session(&mut guard, selection.clone(), cwd, &mcp_servers) {
                         Ok(id) => {
                             let catalog = provider::load_catalog(&crate::storage::home_dir());
                             let options = guard
@@ -618,13 +635,18 @@ fn run_hf_side(
                         }
                     }
                 }
-                HfCommand::LoadSession { id, cwd, reply } => {
+                HfCommand::LoadSession {
+                    id,
+                    cwd,
+                    mcp_servers,
+                    reply,
+                } => {
                     if in_flight.is_some() {
                         let _ = reply.send(Err(turn_in_flight_message()));
                         continue;
                     }
                     let mut guard = lock_sessions(&sessions);
-                    match load_session(&mut guard, selection.clone(), &id, cwd) {
+                    match load_session(&mut guard, selection.clone(), &id, cwd, &mcp_servers) {
                         Ok(id) => {
                             let catalog = provider::load_catalog(&crate::storage::home_dir());
                             let options = guard
@@ -667,7 +689,19 @@ fn run_hf_side(
                         continue;
                     }
                     let mut guard = lock_sessions(&sessions);
-                    let _ = reply.send(set_mode(&mut guard, &session_id, &mode));
+                    let switched = set_mode(&mut guard, &session_id, &mode);
+                    if switched.is_ok() {
+                        // §43 批次 C (G-ACP4): the client-side mode picker and
+                        // any second panel only resync via this notification —
+                        // the response alone doesn't carry the new mode.
+                        let _ = out.send(Outbound::Update {
+                            session: SessionId::new(session_id.clone()),
+                            update: Box::new(SessionUpdate::CurrentModeUpdate(
+                                CurrentModeUpdate::new(mode),
+                            )),
+                        });
+                    }
+                    let _ = reply.send(switched);
                 }
                 HfCommand::SetConfigOption {
                     session_id,
@@ -948,25 +982,77 @@ fn rebuild_session_runtime(
 }
 
 /// Build a fresh session runtime rooted at the requested cwd. hf's prompt
-/// builder, MCP connections, and git snapshot all read the process cwd, so
+/// Convert an ACP `session/new`'s `mcpServers` into hf's config shape
+/// (§43 批次 C, G-ACP5). HTTP and SSE both map onto the URL transport; the
+/// client only sends those because initialize advertised the capability.
+/// Stdio is mandatory support in the protocol, so it always maps through.
+fn mcp_servers_from_request(servers: &[v1::McpServer]) -> Vec<(String, McpServerConfig)> {
+    servers
+        .iter()
+        .filter_map(|server| match server {
+            McpServer::Http(http) => Some((
+                http.name.clone(),
+                McpServerConfig {
+                    url: Some(http.url.clone()),
+                    headers: http
+                        .headers
+                        .iter()
+                        .map(|header| (header.name.clone(), header.value.clone()))
+                        .collect(),
+                    ..McpServerConfig::default()
+                },
+            )),
+            McpServer::Sse(sse) => Some((
+                sse.name.clone(),
+                McpServerConfig {
+                    url: Some(sse.url.clone()),
+                    headers: sse
+                        .headers
+                        .iter()
+                        .map(|header| (header.name.clone(), header.value.clone()))
+                        .collect(),
+                    ..McpServerConfig::default()
+                },
+            )),
+            McpServer::Stdio(stdio) => Some((
+                stdio.name.clone(),
+                McpServerConfig {
+                    command: stdio.command.display().to_string(),
+                    args: stdio.args.clone(),
+                    env: stdio
+                        .env
+                        .iter()
+                        .map(|variable| (variable.name.clone(), variable.value.clone()))
+                        .collect(),
+                    ..McpServerConfig::default()
+                },
+            )),
+            // Non-exhaustive enum: future transports arrive before hf can
+            // declare their capability, so they are simply ignored.
+            _ => None,
+        })
+        .collect()
+}
+
+/// Create a fresh hf session rooted at `cwd`. The runtime builder, MCP
+/// connections, and git snapshot all read the process cwd, so
 /// the process enters the requested workspace for the build; ACP runs one
 /// turn at a time on the hf thread, so no other session observes the window.
 fn new_session(
     sessions: &mut HashMap<String, AcpSession>,
     selection: ProviderSelection,
     cwd: PathBuf,
+    mcp_servers: &[(String, McpServerConfig)],
 ) -> Result<String, String> {
     std::env::set_current_dir(&cwd)
         .map_err(|error| format!("cannot enter {}: {error}", cwd.display()))?;
     let state: SessionShared = storage::new_session_state();
-    let runtime = crate::build_runtime(
+    let runtime = build_runtime_for_acp(
         &state,
         crate::Session::new(),
         selection.clone(),
-        false,
-        "acp",
-    )
-    .map_err(|error| error.to_string())?;
+        mcp_servers,
+    )?;
     let id = storage::current_session_id(&state);
     lock_state_mode(&state, ACP_DEFAULT_MODE);
     sessions.insert(
@@ -989,6 +1075,7 @@ fn load_session(
     selection: ProviderSelection,
     id: &str,
     request_cwd: PathBuf,
+    mcp_servers: &[(String, McpServerConfig)],
 ) -> Result<String, String> {
     if sessions.contains_key(id) {
         return Ok(id.to_string());
@@ -1002,8 +1089,7 @@ fn load_session(
     }
     let state: SessionShared = storage::new_session_state();
     storage::rebind_conversation(&state, id.to_string());
-    let runtime = crate::build_runtime(&state, session, selection.clone(), false, "acp")
-        .map_err(|error| error.to_string())?;
+    let runtime = build_runtime_for_acp(&state, session, selection.clone(), mcp_servers)?;
     lock_state_mode(&state, ACP_DEFAULT_MODE);
     // §26 P2: a resumed snapshot's summaries inject once into the next turn
     // context ("already done, do not redo") — same contract as the REPL
@@ -1022,6 +1108,25 @@ fn load_session(
         },
     );
     Ok(id.to_string())
+}
+
+/// Build a runtime for the ACP surface with the process cwd already entered:
+/// the merged local MCP set plus the client's `mcpServers` entries (client
+/// wins on name collision, G-ACP5) connect once here.
+fn build_runtime_for_acp(
+    state: &SessionShared,
+    session: crate::Session,
+    selection: ProviderSelection,
+    mcp_servers: &[(String, McpServerConfig)],
+) -> Result<crate::AgentRuntime, String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mcp = std::sync::Arc::new(crate::connect_mcp_servers_with(
+        &cwd,
+        &crate::home_dir(),
+        mcp_servers,
+    ));
+    crate::build_runtime_with_mcp(state, session, selection, false, "acp", mcp)
+        .map_err(|error| error.to_string())
 }
 
 /// Swap a live session to an ACP mode id (one of [`ACP_MODES`]): the runtime

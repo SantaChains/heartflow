@@ -698,7 +698,21 @@ impl ToolExecutor for AgentToolExecutor {
 /// Connect every configured MCP server; failures isolate to one server and
 /// never block startup.
 pub(crate) fn connect_mcp_servers(cwd: &Path, home: &Path) -> McpToolset {
-    let settings = load_merged_mcp(cwd, home);
+    connect_mcp_servers_with(cwd, home, &[])
+}
+
+/// [`connect_mcp_servers`] with caller-provided additions (§43 批次 C: an
+/// ACP client's `mcpServers` ride the session/new request). Extra entries
+/// win on name collision — the client explicitly named what it wants.
+pub(crate) fn connect_mcp_servers_with(
+    cwd: &Path,
+    home: &Path,
+    extra: &[(String, McpServerConfig)],
+) -> McpToolset {
+    let mut settings = load_merged_mcp(cwd, home);
+    for (name, config) in extra {
+        settings.servers.insert(name.clone(), config.clone());
+    }
     let mut servers = Vec::new();
     for (name, config) in settings.servers {
         match connect_mcp_server(&name, &config) {

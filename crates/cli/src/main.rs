@@ -2565,7 +2565,7 @@ pub(crate) fn build_runtime(
 /// each section, so N sections cost one set of MCP server processes rather than
 /// N. `McpClient` serializes requests per connection (internal mutex), so the
 /// shared handle stays correct even once sections run turns concurrently.
-fn build_runtime_with_mcp(
+pub(crate) fn build_runtime_with_mcp(
     state: &SessionShared,
     session: Session,
     selection: ProviderSelection,
