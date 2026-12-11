@@ -46,9 +46,9 @@ use crossterm::style::Stylize;
 use inquire::Confirm;
 use runtime::{
     execute_bash, is_dangerous_command, load_system_prompt, load_system_prompt_with_manifest,
-    truncate_chars, AgentEvent, BashCommandInput, CompactionConfig, ContentBlock,
-    ConversationRuntime, InstructionScope, MessageRole, Session, TokenUsage, ToolSpec,
-    WorkspaceScopeParams,
+    truncate_chars, workspace_context_brief, AgentEvent, BashCommandInput, CompactionConfig,
+    ContentBlock, ConversationRuntime, InstructionProjection, InstructionScope, MessageRole,
+    Session, TokenUsage, ToolSpec, WorkspaceContextBrief, WorkspaceScopeParams,
 };
 use store::{role_str, SearchHit, SearchMethod, Store};
 use tokio_util::sync::CancellationToken;
@@ -1258,6 +1258,9 @@ async fn run_repl(
     let mut restart = false;
     mascot::draw_banner(&theme::Theme::current(), &mut io::stdout())?;
     print_repl_preamble();
+    // §42 observability: which constraint files this session injected, with
+    // source paths (G3 — small verbatim injections were invisible before).
+    print_workspace_brief(lock_state(state).workspace_brief.as_ref(), &home_dir());
     // §41: the day file opens with the session's start line — model,
     // transport and workspace, so the day reads as a session timeline.
     {
@@ -1608,6 +1611,99 @@ fn print_repl_preamble() {
         "Input: Enter sends, Alt/Shift+Enter newline, Up/Down history, Tab completes / commands."
     );
     println!("Quit with /exit or Ctrl+D. Ctrl+C interrupts a running turn; on an idle line it just clears it.");
+}
+
+/// Startup line (§42 observability): show the injected constraint set with
+/// source paths right after the preamble, before the first turn. Plain
+/// `println!` is safe here — the turn dock does not exist yet (same as the
+/// preamble itself). `None` degrades to an honest unavailable note.
+fn print_workspace_brief(brief: Option<&WorkspaceContextBrief>, home: &Path) {
+    let Some(brief) = brief else {
+        println!("context injected: (unavailable)");
+        return;
+    };
+    println!("{}", workspace_brief_summary(brief));
+    for line in workspace_brief_details(brief, home) {
+        println!("  {line}");
+    }
+}
+
+/// §42 observability: one-line summary of the injected constraint set. The
+/// `instruction=cwd` tag appears only when non-default (dock status-line
+/// convention: deviations are shown, defaults stay silent).
+pub(crate) fn workspace_brief_summary(brief: &WorkspaceContextBrief) -> String {
+    let memory = match (brief.memory_user, brief.memory_project) {
+        (true, true) => "memory user+project",
+        (true, false) => "memory user",
+        (false, true) => "memory project",
+        (false, false) => "memory none",
+    };
+    let git = match (brief.git_snapshot, brief.git_status_subtree) {
+        (true, true) => "git cwd-subtree",
+        (true, false) => "git repo",
+        (false, _) => "git none",
+    };
+    let mut line = format!(
+        "context injected: agents {} · rules {} · skills {} · {memory} · {git}",
+        brief.instruction_files.len(),
+        brief.rules.len(),
+        brief.skill_count
+    );
+    if brief.instruction_cwd {
+        line.push_str(" · instruction=cwd");
+    }
+    line
+}
+
+/// Indented detail lines under the summary: every injected instruction file
+/// with its source path and real projection, then the rule file paths (G3 —
+/// ≤8KB verbatim injections previously had no visible source path).
+pub(crate) fn workspace_brief_details(brief: &WorkspaceContextBrief, home: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    for file in &brief.instruction_files {
+        let display = file
+            .path
+            .strip_prefix(&brief.cwd)
+            .unwrap_or(file.path.as_path())
+            .display()
+            .to_string();
+        let projection = match file.projection {
+            InstructionProjection::Inline => "inline".to_string(),
+            InstructionProjection::Index { sections } => format!("index ({sections} sections)"),
+        };
+        lines.push(format!(
+            "{} — {}, {projection}",
+            display,
+            human_bytes(file.bytes)
+        ));
+    }
+    if !brief.rules.is_empty() {
+        let rendered = brief
+            .rules
+            .iter()
+            .map(|path| abbreviate_home(path, home))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("rules: {rendered}"));
+    }
+    lines
+}
+
+fn human_bytes(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}K", bytes as f64 / KIB)
+    } else {
+        format!("{:.1}M", bytes as f64 / (KIB * KIB))
+    }
+}
+
+fn abbreviate_home(path: &Path, home: &Path) -> String {
+    path.strip_prefix(home)
+        .map(|rest| format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()))
+        .unwrap_or_else(|_| path.display().to_string())
 }
 
 /// Turn boundary: a finished turn's queued follow-ups are merged into one
@@ -2644,6 +2740,13 @@ pub(crate) fn build_runtime_with_mcp(
         os_version,
         workspace,
     )?;
+    // §42 observability: capture what this build just injected (instruction
+    // files with source paths, rules, skills, memory layers, git snapshot
+    // scope) for the startup line and `/status`. Same discovery under the
+    // same scope, computed right after the prompt itself, so presentation
+    // matches injection; a failure degrades to no presentation, never a
+    // failed startup.
+    lock_state(state).workspace_brief = workspace_context_brief(&cwd, home_dir(), workspace).ok();
     // §27 P2/P3: arm the deferred-tool predicate on the shared state so the
     // reminder controller knows discovery is active. Computed from the same
     // threshold `specs()` uses, so the reminder can never contradict the
@@ -2777,13 +2880,14 @@ fn protocol_label(protocol: provider::ProviderProtocol) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        compose_prompt, current_date, expand_attachments, mention_paths, resolve_max_iterations,
-        resume_cwd_decision, write_agents_skeleton, Action, Cli, ResumeCwdChoice,
+        compose_prompt, current_date, expand_attachments, human_bytes, mention_paths,
+        resolve_max_iterations, resume_cwd_decision, workspace_brief_details,
+        workspace_brief_summary, write_agents_skeleton, Action, Cli, ResumeCwdChoice,
     };
     use clap::Parser;
     use provider::ProviderSettings;
-    use runtime::TurnStop;
-    use std::path::PathBuf;
+    use runtime::{InstructionFileBrief, InstructionProjection, TurnStop, WorkspaceContextBrief};
+    use std::path::{Path, PathBuf};
 
     /// KI-015: `[turn] max_iterations` reaches the runtime, and an untouched
     /// config leaves the runtime's own default alone.
@@ -2818,6 +2922,96 @@ mod tests {
         let notice = crate::turn::budget_stop_notice(TurnStop::TokenBudget { budget: 5_000 })
             .expect("a token budget stop is announced");
         assert!(notice.contains("5000 tokens"), "{notice}");
+    }
+
+    /// §42 observability fixture: one cwd-relative inline file, one ancestor
+    /// index file, a user rule, every layer present, default scopes.
+    fn brief_fixture() -> WorkspaceContextBrief {
+        WorkspaceContextBrief {
+            cwd: PathBuf::from("/repo"),
+            instruction_files: vec![
+                InstructionFileBrief {
+                    path: PathBuf::from("/repo/AGENTS.md"),
+                    bytes: 4300,
+                    projection: InstructionProjection::Inline,
+                },
+                InstructionFileBrief {
+                    path: PathBuf::from("/elsewhere/AGENTS.md"),
+                    bytes: 12 * 1024,
+                    projection: InstructionProjection::Index { sections: 14 },
+                },
+            ],
+            rules: vec![PathBuf::from("/home/u/.agent/rules/style.md")],
+            skill_count: 12,
+            memory_user: true,
+            memory_project: true,
+            git_snapshot: true,
+            git_status_subtree: false,
+            instruction_cwd: false,
+        }
+    }
+
+    #[test]
+    fn workspace_brief_summary_reports_each_segment() {
+        let line = workspace_brief_summary(&brief_fixture());
+        assert!(
+            line.starts_with("context injected: agents 2 · rules 1 · skills 12"),
+            "{line}"
+        );
+        assert!(line.contains("memory user+project"), "{line}");
+        assert!(line.contains("git repo"), "{line}");
+        // Default scopes stay silent (dock status-line convention).
+        assert!(!line.contains("instruction=cwd"), "{line}");
+    }
+
+    #[test]
+    fn workspace_brief_summary_marks_non_default_scope_and_absence() {
+        let mut brief = brief_fixture();
+        brief.instruction_files.clear();
+        brief.rules.clear();
+        brief.memory_user = false;
+        brief.memory_project = false;
+        brief.git_snapshot = false;
+        brief.instruction_cwd = true;
+        brief.git_status_subtree = true;
+        let line = workspace_brief_summary(&brief);
+        assert!(line.contains("agents 0 · rules 0"), "{line}");
+        assert!(line.contains("memory none"), "{line}");
+        // No snapshot attached: the scope it would have used stays out.
+        assert!(line.contains("git none"), "{line}");
+        assert!(!line.contains("git cwd-subtree"), "{line}");
+        assert!(line.contains("instruction=cwd"), "{line}");
+    }
+
+    #[test]
+    fn workspace_brief_details_render_paths_and_projection() {
+        let brief = brief_fixture();
+        let home = Path::new("/home/u");
+        let lines = workspace_brief_details(&brief, home);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        // The cwd-relative file shows its relative path; the ancestor file
+        // keeps the full path; the projection names match the injection.
+        assert!(
+            lines[0].starts_with("AGENTS.md — 4.2K, inline"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].contains("elsewhere"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("12.0K, index (14 sections)"),
+            "{}",
+            lines[1]
+        );
+        // User rules abbreviate the home prefix (separator-agnostic assert).
+        assert!(lines[2].starts_with("rules: ~"), "{}", lines[2]);
+        assert!(lines[2].contains("style.md"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn human_bytes_stays_readable_across_scales() {
+        assert_eq!(human_bytes(512), "512B");
+        assert_eq!(human_bytes(4300), "4.2K");
+        assert_eq!(human_bytes(3 * 1024 * 1024), "3.0M");
     }
 
     #[test]

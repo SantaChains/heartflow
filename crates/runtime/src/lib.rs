@@ -90,7 +90,10 @@ pub use permissions::{
     PermissionPrompter, PermissionRequest,
 };
 pub use private_fs::{harden_dir, harden_file};
-pub use prompt::{inventory_changes, workspace_context_inventory, ContextInventoryEntry};
+pub use prompt::{
+    inventory_changes, workspace_context_brief, workspace_context_inventory, ContextInventoryEntry,
+    InstructionFileBrief, InstructionProjection, WorkspaceContextBrief,
+};
 pub use prompt::{
     load_on_demand_constraints, load_on_demand_constraints_with_hits, load_system_prompt,
     load_system_prompt_with_manifest, ContextFile, InstructionScope, ProjectContext,

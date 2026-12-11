@@ -577,28 +577,54 @@ fn render_project_context(project_context: &ProjectContext) -> String {
 /// headings cannot be indexed without losing content, so it stays verbatim.
 const MAX_INLINE_INSTRUCTION_BYTES: usize = 8 * 1024;
 
+/// How one instruction file reaches the prompt: verbatim inline text, or a
+/// §27 P1 section index whose full sections load on demand. Shared by the
+/// renderer and the §42 workspace brief so the presentation can never
+/// disagree with the injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstructionProjection {
+    /// Full text injected verbatim (≤8KB, or oversized with no `##` headings
+    /// to index).
+    Inline,
+    /// Oversized file projected to a section index; sections load on demand.
+    Index { sections: usize },
+}
+
+fn classify_instruction_file(file: &ContextFile) -> InstructionProjection {
+    if file.content.len() <= MAX_INLINE_INSTRUCTION_BYTES {
+        return InstructionProjection::Inline;
+    }
+    let display = file.path.display().to_string();
+    let cut = crate::context_budget::split_sections(&display, &file.content);
+    if cut.is_empty() {
+        // Nothing to index: full injection is the only lossless option.
+        InstructionProjection::Inline
+    } else {
+        InstructionProjection::Index {
+            sections: cut.len(),
+        }
+    }
+}
+
 fn render_instruction_files(files: &[ContextFile]) -> String {
     let mut sections = vec!["Project instructions.".to_string()];
     for file in files {
         let display = file.path.display().to_string();
-        if file.content.len() <= MAX_INLINE_INSTRUCTION_BYTES {
-            sections.push(format!("From {display}:"));
-            sections.push(file.content.trim().to_string());
-            continue;
+        match classify_instruction_file(file) {
+            InstructionProjection::Inline => {
+                sections.push(format!("From {display}:"));
+                sections.push(file.content.trim().to_string());
+            }
+            InstructionProjection::Index { .. } => {
+                let cut = crate::context_budget::split_sections(&display, &file.content);
+                let index = crate::context_budget::build_index(
+                    cut,
+                    file.content.len(),
+                    crate::context_budget::MAX_GIST_CHARS,
+                );
+                sections.push(crate::context_budget::render_index(&index));
+            }
         }
-        let cut = crate::context_budget::split_sections(&display, &file.content);
-        if cut.is_empty() {
-            // Nothing to index: full injection is the only lossless option.
-            sections.push(format!("From {display}:"));
-            sections.push(file.content.trim().to_string());
-            continue;
-        }
-        let index = crate::context_budget::build_index(
-            cut,
-            file.content.len(),
-            crate::context_budget::MAX_GIST_CHARS,
-        );
-        sections.push(crate::context_budget::render_index(&index));
     }
     sections.join("\n\n")
 }
@@ -904,6 +930,89 @@ pub fn inventory_changes(
         String::new()
     };
     Some(format!("workspace context changed: {listed}{tail}"))
+}
+
+/// One injected instruction file as the §42 observability brief reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionFileBrief {
+    /// Path exactly as the prompt prints it (`From <path>:`).
+    pub path: PathBuf,
+    pub bytes: usize,
+    pub projection: InstructionProjection,
+}
+
+/// §42 observability: the injected constraint set with source paths — what
+/// the startup line and `/status` render. The [`workspace_context_inventory`]
+/// fingerprints the workspace for drift detection and deliberately keeps the
+/// repo-wide, default-scope view; this brief instead projects the *injected*
+/// asset set under the session's actual [`WorkspaceScopeParams`], so a
+/// `cwd`-scoped session does not list ancestor files that never reached the
+/// prompt. Pure observation: it never feeds permission decisions (AGENTS.md
+/// content stays out of authorization inputs, §27 P4 invariant).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceContextBrief {
+    /// The working directory the build ran against; hosts use it to render
+    /// file paths cwd-relative the same way the drift inventory labels do.
+    pub cwd: PathBuf,
+    pub instruction_files: Vec<InstructionFileBrief>,
+    /// Rule files at both layers, in injection order (user first).
+    pub rules: Vec<PathBuf>,
+    pub skill_count: usize,
+    pub memory_user: bool,
+    pub memory_project: bool,
+    /// A git status snapshot was attached to the prompt (git succeeded and
+    /// produced non-empty output).
+    pub git_snapshot: bool,
+    /// `git_status_scope = "cwd_subtree"` was in effect for that snapshot.
+    pub git_status_subtree: bool,
+    /// `instruction_scope = "cwd"` was in effect.
+    pub instruction_cwd: bool,
+}
+
+/// Build the brief from the same discovery the system-prompt builder consumes,
+/// under the session's scope params, so the presentation matches injection.
+///
+/// # Errors
+/// Propagates a read failure on an instruction file that exists but cannot be
+/// read, exactly like the prompt builder does.
+pub fn workspace_context_brief(
+    cwd: impl AsRef<Path>,
+    home: impl AsRef<Path>,
+    workspace: WorkspaceScopeParams,
+) -> std::io::Result<WorkspaceContextBrief> {
+    let cwd = cwd.as_ref();
+    let home = home.as_ref();
+    let roots = [home, cwd];
+    let mut instruction_files = Vec::new();
+    for file in discover_instruction_files_in(cwd, workspace.instruction)? {
+        instruction_files.push(InstructionFileBrief {
+            path: file.path.clone(),
+            bytes: file.content.len(),
+            projection: classify_instruction_file(&file),
+        });
+    }
+    Ok(WorkspaceContextBrief {
+        cwd: cwd.to_path_buf(),
+        skill_count: discover_skills(&roots).len(),
+        rules: discover_rules(&roots)
+            .into_iter()
+            .map(|rule| rule.path)
+            .collect(),
+        memory_user: memory_present(home),
+        memory_project: memory_present(cwd),
+        git_snapshot: read_git_status(cwd, workspace.git_status_subtree).is_some(),
+        git_status_subtree: workspace.git_status_subtree,
+        instruction_cwd: workspace.instruction == InstructionScope::Cwd,
+        instruction_files,
+    })
+}
+
+/// Same emptiness test the memory section applies ([`load_memory`]): a
+/// missing file and a blank file both mean "no memory injected".
+fn memory_present(root: &Path) -> bool {
+    fs::read_to_string(root.join(".heartflow").join("MEMORY.md"))
+        .map(|content| !content.trim().is_empty())
+        .unwrap_or(false)
 }
 
 /// Truncate to at most `max_bytes` while dropping the trailing lines that would
@@ -1332,6 +1441,130 @@ mod tests {
         assert!(scoped.contains("pkg_note.txt"), "subtree file must survive");
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn workspace_context_brief_respects_instruction_scope() {
+        // §42 observability: the brief projects the *injected* set, so a
+        // cwd-scoped session must not list ancestor files that never reached
+        // the prompt (unlike the drift inventory, which stays repo-wide).
+        let root = temp_dir();
+        let nested = root.join("sub");
+        fs::create_dir_all(&nested).expect("nested dirs");
+        fs::create_dir_all(root.join(".git")).expect("git boundary dir");
+        fs::write(root.join("AGENTS.md"), "outer rules").expect("outer instructions");
+        fs::write(nested.join("AGENTS.md"), "inner rules").expect("inner instructions");
+        let home = temp_dir();
+        fs::create_dir_all(&home).expect("home dir");
+
+        let scoped = super::workspace_context_brief(
+            &nested,
+            &home,
+            WorkspaceScopeParams {
+                instruction: InstructionScope::Cwd,
+                git_status_subtree: false,
+            },
+        )
+        .expect("brief should load");
+        assert_eq!(scoped.instruction_files.len(), 1);
+        assert_eq!(
+            scoped.instruction_files[0]
+                .path
+                .file_name()
+                .unwrap_or_default(),
+            "AGENTS.md"
+        );
+        assert_eq!(scoped.instruction_files[0].bytes, "inner rules".len());
+        assert_eq!(
+            scoped.instruction_files[0].projection,
+            super::InstructionProjection::Inline
+        );
+        assert!(scoped.instruction_cwd);
+        assert!(!scoped.git_status_subtree);
+
+        let default_scope =
+            super::workspace_context_brief(&nested, &home, WorkspaceScopeParams::default())
+                .expect("brief should load");
+        assert_eq!(default_scope.instruction_files.len(), 2);
+        assert!(!default_scope.instruction_cwd);
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        fs::remove_dir_all(home).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn workspace_context_brief_classifies_inline_index_and_fallback() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).expect("root dir");
+        // Oversized with ## headings: projected to a section index.
+        let mut big = String::from("# Big\n\nintro\n");
+        for i in 0..60 {
+            let _ = std::fmt::Write::write_str(
+                &mut big,
+                &format!("\n## Section {i}\n\n{}", "some prose body ".repeat(10)),
+            );
+        }
+        assert!(big.len() > super::MAX_INLINE_INSTRUCTION_BYTES);
+        fs::write(root.join("AGENTS.md"), &big).expect("big file");
+        // Oversized with no headings: nothing to index, stays verbatim.
+        let headingless = "x".repeat(9 * 1024);
+        fs::write(root.join("AGENTS.local.md"), &headingless).expect("headingless file");
+        let home = temp_dir();
+        fs::create_dir_all(&home).expect("home dir");
+
+        let brief = super::workspace_context_brief(&root, &home, WorkspaceScopeParams::default())
+            .expect("brief should load");
+        assert_eq!(brief.instruction_files.len(), 2);
+        let indexed = brief
+            .instruction_files
+            .iter()
+            .find(|file| file.bytes == big.len())
+            .expect("big file entry");
+        assert_eq!(
+            indexed.projection,
+            super::InstructionProjection::Index { sections: 60 }
+        );
+        let inline = brief
+            .instruction_files
+            .iter()
+            .find(|file| file.bytes == headingless.len())
+            .expect("headingless entry");
+        assert_eq!(inline.projection, super::InstructionProjection::Inline);
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        fs::remove_dir_all(home).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn workspace_context_brief_reports_rules_memory_and_git_presence() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".agent").join("rules")).expect("project rules dir");
+        fs::write(
+            root.join(".agent").join("rules").join("style.md"),
+            "be terse",
+        )
+        .expect("project rule");
+        fs::create_dir_all(root.join(".heartflow")).expect("project heartflow dir");
+        fs::write(root.join(".heartflow").join("MEMORY.md"), "project memory")
+            .expect("project memory");
+        let home = temp_dir();
+        // A whitespace-only user memory counts as absent, mirroring the
+        // prompt's memory section (trim-then-empty skip).
+        fs::create_dir_all(home.join(".heartflow")).expect("user heartflow dir");
+        fs::write(home.join(".heartflow").join("MEMORY.md"), "  \n\t ").expect("blank user memory");
+
+        let brief = super::workspace_context_brief(&root, &home, WorkspaceScopeParams::default())
+            .expect("brief should load");
+        assert_eq!(brief.rules.len(), 1);
+        assert!(brief.rules[0].ends_with("style.md"));
+        assert!(brief.memory_project);
+        assert!(!brief.memory_user);
+        // The temp root is not a git repository: no snapshot was attached.
+        assert!(!brief.git_snapshot);
+        assert!(!brief.git_status_subtree);
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        fs::remove_dir_all(home).expect("cleanup temp dir");
     }
 
     #[test]

@@ -198,6 +198,12 @@ pub(crate) struct SessionState {
     /// session scope only: a resumed session starts fresh, matching how the
     /// T3 projection itself is recomputed every turn.
     pub(crate) t3_section_hits: std::collections::BTreeMap<String, u32>,
+    /// §42 observability: what the current runtime injected (instruction files
+    /// with source paths, rules, skills, memory layers, git snapshot scope) so
+    /// the startup line and `/status` can show it. Captured at every runtime
+    /// build; in-memory only like `context_inventory` — the snapshot never
+    /// persists it. `None` degrades presentation silently.
+    pub(crate) workspace_brief: Option<runtime::WorkspaceContextBrief>,
     /// Append-only segment writer for this conversation. Created lazily by
     /// [`ensure_journal`] when a runtime is built; shared by every runtime
     /// rebuild so there is exactly one writer (and one open file) per session.
@@ -226,6 +232,7 @@ impl Default for SessionState {
             deferred_tools_active: false,
             tools_reminder_shown: false,
             t3_section_hits: std::collections::BTreeMap::new(),
+            workspace_brief: None,
             journal: None,
         }
     }

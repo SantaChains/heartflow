@@ -317,7 +317,7 @@ pub(crate) async fn dispatch_slash_command(
             LoopControl::Continue
         }
         "/status" => {
-            print_status(runtime, selection.model(), mode);
+            print_status(state, runtime, selection.model(), mode);
             LoopControl::Continue
         }
         "/save" => {
@@ -1055,7 +1055,7 @@ pub(crate) fn format_search_hits(hits: &[SearchHit]) -> Vec<String> {
         .collect()
 }
 
-fn print_status(runtime: &AgentRuntime, model: &str, mode: &str) {
+fn print_status(state: &SessionShared, runtime: &AgentRuntime, model: &str, mode: &str) {
     let usage = runtime.usage().cumulative_usage();
     println!(
         "status: model={} mode={} messages={} turns={} in={} out={} cache_read={} cache_write={}",
@@ -1068,6 +1068,18 @@ fn print_status(runtime: &AgentRuntime, model: &str, mode: &str) {
         usage.cache_read_input_tokens,
         usage.cache_creation_input_tokens,
     );
+    // §42 observability: the injected constraint set with source paths.
+    // Cloned under the lock, printed after it drops; the module `println!`
+    // keeps the lines sink-routed like every other handler.
+    let brief = lock_state(state).workspace_brief.clone();
+    let Some(brief) = brief else {
+        println!("context injected: (unavailable)");
+        return;
+    };
+    println!("{}", workspace_brief_summary(&brief));
+    for line in workspace_brief_details(&brief, &home_dir()) {
+        println!("  {line}");
+    }
 }
 
 /// Summarize MCP servers and their tools from the live tool advertisements.
