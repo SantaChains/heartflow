@@ -32,7 +32,7 @@
     },
     {
       "title": "REPL & Slash Commands",
-      "purpose": "REPL 内联视口交互与全部 slash 命令(/help /model /provider /models /mode /status /compact /pin /focus /save /sessions /open /remember /mcp /search /expand /checkpoints /restore /jobs /schedule /mission /init /restart /exit 与 !CMD,/plan /spec /guide /queue 等,/summary off|brief|detailed 回合摘要开关),权限六档(read-only/workspace-write/full/plan/spec/loop)与 plan/spec 门禁;回合末 usage 行(ctx 进度条/cache 命中/成本估算,[status] 可配置;上限截断回合 out 段显示 N/上限)与 OSC 133 终端标记"
+      "purpose": "REPL 内联视口交互与全部 slash 命令(/help /model /provider /models /mode /status /compact /pin /focus /save /sessions /open /remember /mcp /search /expand /checkpoints /restore /jobs /schedule /mission /init /restart /exit 与 !CMD,/plan /spec /guide /queue 等,/summary off|brief|detailed 回合摘要开关),权限六档(read-only/workspace-write/full/plan/spec/loop)与 plan/spec 门禁;回合末 usage 行(ctx 进度条/cache 命中/成本估算,[status] 可配置;上限截断回合 out 段显示 N/上限)与 OSC 133 终端标记;REPL 启动行与 /status 的上下文注入清单(§42:agents/rules/skills/memory/git 摘要+逐文件路径·inline/index 投影明细,按 [workspace] scope 投影,纯观测不进权限判定)"
     },
     {
       "title": "Configuration",

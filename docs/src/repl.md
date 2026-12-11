@@ -4,7 +4,7 @@
 /help     帮助              /model [NAME] 显示或切换模型
 /provider NAME [MODEL] 显示或切换 provider（+可选模型；切换写回 config.toml 跨启动生效）  /models  从端点刷新模型目录
 /mode     [NAME] 显示或切换权限模式（read-only/workspace-write/full/plan/spec/loop）
-/status   会话状态          /compact      手动强制压缩会话历史（忽略阈值）
+/status   会话状态 + 本会话注入的上下文清单（约束文件与来源层）   /compact      手动强制压缩会话历史（忽略阈值）
 /pin      切换末条消息的永不压缩标记（跨 /compact 逐字存活）
 /checkpoints 列出 shadow-git 快照（写类工具执行前自动记录）
 /restore N 恢复 tracked 文件到第 N 个快照（也可传 sha；/checkpoints 编号）
@@ -30,6 +30,10 @@
 ```
 
 每个提示与回合都输出 OSC 133 shell 集成标记（A 提示 / B+C 提交与输出 / D 完成），ghostty、tmux 3.4+、iTerm2 等终端可原生跳转上一条提示、接收回合完成通知。
+
+## 上下文注入清单（§42 可观测性）
+
+REPL 启动行与 `/status` 会列出本会话注入的约束资产与来源层（§42 G3：≤8KB 全文注入的小文件此前常规流程不可见）：`context injected: agents N · rules N · skills N · memory user+project · git repo`，缩进明细逐文件给出路径、字节与真实投影（inline = 全文注入；index (N sections) = §27 P1 节索引，正文按请求命中加载）。清单按会话真实的 `[workspace]` scope 投影——`instruction_scope = "cwd"` 时祖先链文件不会出现，并尾加 `· instruction=cwd` 标签（偏离默认才显示）；`git` 段描述注入快照口径（`repo` / `cwd-subtree` / 无快照 `none`），与漂移检测刻意保持的全仓口径是两本账。清单在每次 runtime 构建时捕获（启动、`/clear`、`/model`、`/effort`、config 热重载），纯观测，永不进权限判定。
 
 ## 回合 dock（回合期间照常可输入）
 

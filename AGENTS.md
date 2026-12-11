@@ -135,6 +135,8 @@ REPL 循环在 crates/cli/src/main.rs，slash 分发在 crates/cli/src/slash.rs�
 
 /quit 是 /exit 的别名。!CMD 前缀不经模型直接执行。
 
+REPL 启动行与 /status 列出本会话注入的约束资产与来源层（§42 可观测性）。runtime 每次构建把注入面捕获为 SessionState.workspace_brief（纯内存，不入 snapshot），两个呈现面共享同一投影：`context injected: agents N · rules N · skills N · memory … · git repo|cwd-subtree|none` 摘要 + 逐文件路径·字节·inline/index 投影缩进明细。清单按 [workspace] scope 投影——cwd 档不列祖先文件并尾加 `instruction=cwd` 标签（偏离默认才显示）；git 段只描述注入快照口径，与漂移检测刻意保持的全仓口径是两本账。纯观测，永不进权限判定（§27 P4 不变量不受扰）。
+
 /focus 切换聚焦模式，隐藏 mascot 伴侣，把输入区收窄为最小 chrome。
 
 /mode 六值含 plan（写门禁至 .heartflow/plans，省 token 提示段）、spec（写门禁至 .heartflow/specs，先搜后设计不实现）、loop（full 加自主驱动提示段）。

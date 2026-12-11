@@ -1681,6 +1681,15 @@ P0 = `git_status_scope` + 可观测性（小批：一个 flag、一个呈现面�
 - 门禁：全仓 1222 passed / 0 failed，fmt/clippy/panic（debt=0 justified=7）全绿。
 - 余项：可观测性呈现（ContextManifest 已有数据，缺 `/status` 与启动行呈现，原 P0 后半）；`instruction_scope=depth:N`；`read_scope=workspace`（P2，动权限策略）；`[workspace]` 热重载（config 重建 runtime 已覆盖，无需专行）。
 
+**可观测性呈现落地（2026-12-11，余项第一格）**：
+
+- runtime（prompt.rs）：`WorkspaceContextBrief` + `InstructionFileBrief` + `InstructionProjection`（Inline / Index{sections}）与 `workspace_context_brief(cwd, home, workspace)`。与漂移清单（`workspace_context_inventory`）的关键分野：inventory 刻意走默认 GitRoot 全域口径喂漂移比对，cwd 档会话下会列出并未注入的祖先文件；brief 接收 `WorkspaceScopeParams`，投影的是**真正注入的**资产集（指令文件带来源路径与字节、rules 路径、skills 数、两层 memory 有无、git 快照有无与口径）。§42 G3 缺口（≤8KB 全文注入小文件无来源路径）由此补上。
+- 防漂移：`render_instruction_files` 的投影判定抽出为共享 `classify_instruction_file`，渲染与 brief 同走一个分类器，呈现与注入永不分叉；`memory_present` 镜像 `load_memory` 的 trim-then-empty 语义。
+- cli：`SessionState.workspace_brief`（Option，纯内存不入 snapshot，`context_inventory` 同先例），捕获点在 `build_runtime_with_mcp` 的 prompt 构建之后——同一时刻同一 scope，Err 静默降级 None，观测失败绝不阻断启动；REPL/TUI/`/clear`/`/model`/`/effort`/config 热重载全部 runtime 重建点自动刷新。两个呈现面共享 `workspace_brief_summary` / `workspace_brief_details`（main.rs，slash.rs 经 crate 根 glob 桥接）：**启动行**在 `print_repl_preamble` 之后打印（dock 建立前裸 println，preamble 同先例）；**`/status`** 在原状态行后接摘要 + 缩进明细（`print_mcp_status` 的「一行 summary + 缩进明细」同构，模块 `println!` 宏保 sink 路由）。摘要格式 `context injected: agents N · rules N · skills N · memory … · git repo|cwd-subtree|none`，`instruction=cwd` 标签仅非默认出现（dock「偏离默认才显示」惯例）。
+- 测试：runtime 三单测（scope 截断、投影三态分类、rules/memory/git 报告含空白 memory 判无）+ cli 四单测（摘要段拼装、非默认标签与缺席态、路径相对/全路径与投影文案、home 缩写、human_bytes）。门禁 fmt/clippy/panic 全绿。
+- 边界遵守：brief 纯观测，doc comment 写明永不进权限判定（§27 P4 不变量不受扰）；呈现不引用 depth:N / read_scope（未落地）；git 段只描述注入快照口径，与漂移检测全仓口径在文档里明确分账。
+- 不做（本批边界）：漂移提示（drift note）上屏另行立项；TUI header 呈现留位（brief 已捕获随时可接）；`/context` 新命令留位（§27）。
+
 ### 42.4 来源
 
 用户反馈（2026-12-08）；`crates/runtime/src/prompt.rs:398` ancestor_chain 与 `:417` discover_instruction_files 实读；探针三条（临时目录真机 `hf system-prompt --cwd`，跑后已删）。
