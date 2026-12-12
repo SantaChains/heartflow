@@ -36,11 +36,11 @@
     },
     {
       "title": "Configuration",
-      "purpose": "config.toml 优先级链(CLI 参数 > -c/--config 显式文件 > 项目 > 用户 > {NAME}_BASE_URL 基址重定向 > 内置 provider > 环境变量)、[provider]/[mcp.servers]/[status]/[summary] 结构([summary] mode=off|brief|detailed 回合摘要开关,与 compact::SummaryMode 正交)、theme/keymap/settings 三面 shell 配置(各自独立 toml、用户+项目两层逐项覆盖、config export 导出生效值)、provider.toml 模型目录(context_window/price_in/price_out/note,成对价格才显示成本)、Dracula 等主题色板预设、内置七家 provider 与 {NAME}_BASE_URL 重定向、密钥解析(env 优先)、热重载"
+      "purpose": "config.toml 优先级链(CLI 参数 > -c/--config 显式文件 > 项目 > 用户 > {NAME}_BASE_URL 基址重定向 > 内置 provider > 环境变量)、[provider]/[mcp.servers]/[status]/[summary]/[journal]/[workspace]/[memory.promotion] 结构([summary] mode=off|brief|detailed 回合摘要开关,与 compact::SummaryMode 正交;[memory.promotion] §40 记忆晋升管线默认关:三信号源纯函数+提议面 notice/agent,管线只提议永不写盘)、theme/keymap/settings 三面 shell 配置(各自独立 toml、用户+项目两层逐项覆盖、config export 导出生效值)、provider.toml 模型目录(context_window/price_in/price_out/note,成对价格才显示成本)、Dracula 等主题色板预设、内置七家 provider 与 {NAME}_BASE_URL 重定向、密钥解析(env 优先)、热重载"
     },
     {
       "title": "Context Engineering",
-      "purpose": ">50% 预压缩 summarize-then-compact、HEARTFLOW_AUTO_COMPACT_TOKENS 与 [provider] context_window、/pin 免疫、replay_verbatim_tail 注入折叠;§27 P1-P4 分级注入(context_budget.rs 大 AGENTS 章节索引+请求命中全文加载 ≤3节/6KB,manifest 观测 hf system-prompt --explain)、MCP 工具>24 延迟 schema+search_tools 元工具(Codex 四步协议)、可选提醒封顶 2 条/回合(一次性的 deferred 工具发现提醒与 Recent work、漂移短节,沉默默认)、hf capabilities 能力矩阵(system/shared/agent 三归属)"
+      "purpose": ">50% 预压缩 summarize-then-compact、HEARTFLOW_AUTO_COMPACT_TOKENS 与 [provider] context_window、/pin 免疫、replay_verbatim_tail 注入折叠;§27 P1-P4 分级注入(context_budget.rs 大 AGENTS 章节索引+请求命中全文加载 ≤3节/6KB,manifest 观测 hf system-prompt --explain)、MCP 工具>24 延迟 schema+search_tools 元工具(Codex 四步协议)、可选提醒封顶 2 条/回合(一次性的 deferred 工具发现提醒与 Recent work、漂移短节、§40 记忆晋升候选,沉默默认)、hf capabilities 能力矩阵(system/shared/agent 三归属)"
     },
     {
       "title": "Sessions & History Store",

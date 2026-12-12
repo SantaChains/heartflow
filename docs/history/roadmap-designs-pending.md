@@ -1567,6 +1567,20 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 - **不变量红线**：§26 摘要账本仍永不直接写 MEMORY（管线只读）；§33 模型提议+用户批准不破；§27 封顶与沉默默认不破。唯一既有例外是 `record_pitfalls` 的静默写——收编进管线时顺带过审批面（或至少进配置开关），特例转正。
 - **成本**：骨架 ≈ 配置表 + 三个纯函数源 + 一个提醒接入点 + 落层函数，约 300–400 行 + 测试，一个小批次；默认关，无需陪测即可安全发版。排期待裁。
 
+**P2 后半骨架落地（2026-12-12）**
+
+按设计改判段全量兑现，实测 320 行生产码 + 11 单测（cli 10 + provider 1）：
+
+- **配置面**：`[memory.promotion]` 表五键（enabled/min_repeats/window_turns/per_turn_proposals/mode）全部 Option 纪律，两层逐字段覆盖，坏值 warn+skip，0 视为未设（沿 `[turn]` 先例），`to_toml_string` 导出。provider `MemoryPromotionConfig`。
+- **信号源三纯函数**（crates/cli/src/promotion.rs）：`plan_pitfalls`（SKIPPED 过滤，与 record_pitfalls 同判据）；`read_ledger_hot`（输入为数据非账本，纯函数可测）；`summary_repeats`（复用 store `memory_candidates` FTS5 trigram 相似度，**查询先过 runtime 新导出的 `query_keywords`**——落地即踩坑：不滤停用词时「the/why/does」这类 OR 词把所有目标连成一簇，§40 P0 的停用词表正是为此而生，导出复用而非重写第二份漂移副本）。
+- **候选形状**：`PromotionCandidate{source,text,key}`——key 与重复计数解耦（3x→4x 不重扰），pitfall key=原文、hot-file key=路径、repeat key=目标小写。
+- **落层单点**：`decide_layer` 纯函数（路径分隔符/12 个构建命令标记/12 个源码扩展名 → project，否则 user），文档注释明示「默认规则可争议=改一个函数」。
+- **提议面**：`render_proposals` 两档（notice 指向 /remember + 标注落层；agent 指示 memory_append——Prompt 门仍在，写入永不绕审批）；接入 turn.rs `optional_reminders` 第四源（最低优先级，deferred→recent→drift→promotion），§27 封顶 2 条在外层继续兜底；冷却账本 `SessionState.promotion_proposed`。
+- **特例转正**：slash.rs 两处 plan/spec 收尾改 `route_pitfalls(state, cwd, &memory)`——enabled 时挂 `SessionState.promotion_pending` 由下回合提醒消费，关闭时保留原静默写（默认行为逐字节不变）。
+- **基建**：`ReadLedger` 变 `Arc` 共享（SessionState 持有，executor 构造时 clone——**运行时重建不丢重读历史**；构造函数签名加 `reads` 入参而非内部锁，因为 main.rs 在 `ConversationRuntime::new` 参数位内联 `lock_state`，guard 临时活到整条语句结束，内部再锁会撞 debug 重入绊线，KI-014 同款）；`ReadLedger::hot_entries(threshold)` 按路径求和取热。runtime `context_budget::query_keywords` 新导出。
+- **测试**：config 解析/合并/导出/坏值（provider 1）；pitfall 过滤/聚簇一次性/退化阈值/窗口排除/热文件形状/落层规则/聚合封顶与冷却/两档渲染/关→静默与开→一次性/pitfall 路由与消费（cli 10）。测试纪律自查：初稿让测试改写真实 `~/.heartflow/config.toml`——立即返工为 `_with_settings` 注入式内核 + settings_for 薄壳，测试零文件触碰；窗口测试初稿的 18 条「噪声」彼此全同自己构成合法聚簇，改为只断言旧聚簇是否被窗口排除。
+- 全仓测试绿，fmt/clippy(-D warnings)/panic 预算（debt=0 justified=7）全过。诚实边界：CJK 目标在 trigram 索引下聚簇弱（二字组低于 trigram 下限），是索引固有限制，已在 promotion.rs 文档注释里写明不掩饰；journal 尚未成为信号源（§41 后续）；`memory_read`（§18 B3）不在本批。
+
 ### 40.6 来源
 
 复盘者提交的复盘文档（2026-12-06，本节 40.1/40.2 正文为其结论的逐字保留，行号按 2026-12-07 HEAD 复核并修正）；`crates/runtime/src/context_budget.rs`、`crates/runtime/src/prompt.rs`、`crates/runtime/src/conversation.rs`、根 `AGENTS.md` 当前行号；§18 S1 / §19 / §26 / §27 / §33 既有裁决（见本文件对应节）。

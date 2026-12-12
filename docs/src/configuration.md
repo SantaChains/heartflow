@@ -221,6 +221,21 @@ instruction_scope = "git_root"  # 默认 git_root（祖先链到 git 根）；cw
 
 `cwd_subtree` 治 monorepo 专注：站在 `pkg/` 里只见本子树脏文件，仓库根无关角落的脏文件名不再进上下文。`cwd` 是最强专注档：只注入启动目录的 AGENTS.md，上层链（含 git 根）全部不进。漂移检测（回合边界的 AGENTS/rules/skills/memory/git 变化提醒）刻意**保持全仓口径**——漂移检测要看见全仓变化，不随本表收紧。字段非法值跳过并告警（warn），两层（用户/项目）逐字段覆盖，导出面（`hf config export config`）回写本表。
 
+## 记忆晋升管线（config.toml `[memory.promotion]`）
+
+会话里反复出现的信号——同一请求跨回合重现、某文件被一再重读、plan 任务三试失败被跳过——是「值得记进长期记忆」的典型形状。`[memory.promotion]` 把它们聚合为**提议**：回合边界作为可选提醒注入一次，提醒里给出候选与建议落层，仅此而已——**管线自身永不写 MEMORY.md**，`notice` 档请你用 `/remember` 落住它，`agent` 档让模型走 `memory_append`（写入照旧过 §33 的审批与审计）。同一候选本会话只提一次：
+
+```toml
+[memory.promotion]
+enabled = false            # 默认 false：整条管线关时零提议，plan 收尾保留原静默写
+mode = "notice"            # notice（默认，提醒人）/ agent（提醒模型走 memory_append）
+min_repeats = 3            # 重复阈值：请求重现 ≥3 次或文件重读 ≥3 次才算候选（0 视为未设）
+window_turns = 20          # 重复扫描只看最近 N 条回合摘要
+per_turn_proposals = 1     # 每回合最多提几个候选（可选提醒组整体仍封顶 2 条）
+```
+
+三个信号源全部来自既有账本：回合摘要重复（FTS5 trigram 相似聚合，停用词已滤）、读账本热文件（同窗重读计数）、plan/spec 收尾的 SKIPPED 坑（晋升开启时收编原来的静默写入，改为过提议面）。落层建议是单一纯函数：提到仓库路径、源码树或构建命令的判 project，其余判 user——错了改一个函数，且写入永远经人批准。字段非法值跳过并告警，两层逐字段覆盖，热重载下回合生效。
+
 ## ACP 客户端的会话选择器（model / effort / web）
 
 通过 ACP 客户端（Zed / JetBrains 等）驱动时，`session/new` 与 `session/load` 响应声明三组 configOptions 选择器：模型（catalog 当前 provider 列表）、reasoning effort 五档、web 三态——客户端原生 UI 直接切换，等价于终端的 `/model` `/effort` `/web`。切换是**会话级**的：改在会话的 selection 上并重建会话 runtime，**永不写 provider.toml / config.toml**（持久化仍走终端命令）；`session/set_mode` 保留并存（权限模式）。

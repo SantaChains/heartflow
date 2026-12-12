@@ -231,6 +231,8 @@ web_search 是多引擎。crates/tools/src/search.rs 扇出与装配，search/no
 
 [workspace] 字段（§42 P0）：git_status_scope（repo 默认 / cwd_subtree，后者给 git status 加 `-- .` pathspec 只看启动目录子树）、instruction_scope（git_root 默认 / cwd，后者祖先链截断为本层）。全可选缺省零变化，非法值 warn+skip，两层逐字段覆盖，随 config 热重载生效。漂移检测刻意保持全仓口径，不随本表收紧。解析在 crates/provider/src/config.rs 的 WorkspaceConfig，映射点在 crates/cli/src/main.rs 的 workspace_scope_params。
 
+[memory.promotion] 字段（§40 P2 后半，记忆晋升管线，默认关）：enabled（默认 false——关时零提议零路由）、min_repeats（默认 3，摘要重复与热文件共用的重复阈值，0 视为未设）、window_turns（默认 20，重复扫描只看最近 N 条回合摘要）、per_turn_proposals（默认 1，单回合候选封顶，§27 提醒组 2 条封顶仍在外层兜底）、mode（notice 默认——提醒指向操作者 /remember；agent——提醒指示模型走 memory_append，Prompt 门仍在）。管线只提议永不写盘：三个信号源全是纯函数、全部来自既有账本——plan_pitfalls（plan/spec 收尾 SKIPPED 笔记，收编 record_pitfalls 特例：enabled 时改走管线挂 promotion_pending，关闭时保留原静默写逐字节不变）、read_ledger_hot（ReadLedger 同窗重读超阈值的文件，经 SessionState 共享 Arc）、summary_repeats（turn_summaries 跨回合重复目标，相似度复用 store memory_candidates FTS5 trigram，查询经 runtime 新导出的 query_keywords 过停用词——防「the/why」把所有目标连成一簇）。候选带冷却账本（SessionState.promotion_proposed，键与重复计数解耦防 3x→4x 重扰），写入永远过既有审批（§33 Prompt 门 / /remember）落 memory_history 审计表。落层判据单点 decide_layer 纯函数（路径/构建命令/源码树 → project，否则 user，默认规则可争议改一个函数即可）。接入点在 crates/cli/src/promotion.rs，提醒挂 turn.rs optional_reminders 第四源（最低优先级）。
+
 [proxy] 字段：mode（direct、global、auto，默认 auto）、address（如 http://127.0.0.1:7890、socks5://…）、rules（Clash 风格 TYPE,VALUE,ACTION 行数组）、no_proxy（绕过列表）。解析归 crates/proxy 的 ProxyConfig::from_table，空表折叠为无意见。
 
 代理生效链：[proxy] config.toml（项目层盖用户层，字段级）> HEARTFLOW_PROXY* env > HTTPS_PROXY→ALL_PROXY→HTTP_PROXY 加 NO_PROXY > Windows WinINET 注册表（crates/proxy/src/system.rs，仅 Windows）> direct。回环、RFC1918、link-local、IPv6 ULA 永不走代理。启动时做 1s TCP 探测，死代理降级 direct 并 tracing::warn。所有 reqwest 客户端构造点（api/retry.rs、tools/web.rs、tools/image.rs、mcp/http.rs）一律用 .no_proxy() 加 hfproxy::resolution() 闭包，禁止裸 Client::new()。
@@ -276,7 +278,7 @@ ConfigWatcher 在 crates/cli/src/config.rs，每回合边界按 mtime 逐面探�
 
 磁盘转录不等于注入视图。crates/runtime/src/conversation.rs 的 build_replay_messages 把超出 replay_verbatim_tail（默认 12）条的旧 tool_result 正文折成占位，落盘仍存全文。tool_use 与 tool_result 的配对与顺序不可破。/pin 标记的消息逐字存活于压缩之后。窗口压缩阈值取半窗，即大于 50%，采用 summarize-then-compact。
 
-回合上下文是单一出口。REPL 与 TUI 两宿主都经 crates/cli/src/turn.rs 的 build_turn_context 组装回合投影——mission 提醒、mode 契约、todo 账本投影（Task ledger 段，压缩后模型靠它看任务状态）、可选提醒组、按请求命中的约束全文——禁止宿主各自拼接。工作区漂移由 runtime::workspace_context_inventory 在回合边界比对（AGENTS/rules/skills/memory/git，内容 hash），第一条建立基线不提示，其后每次漂移提示一次并刷新基线。可选提醒（§27 P3）：deferred 工具发现提醒（一次性）、recent work（恢复后一次）、工作区漂移（每次漂移一次）三者按优先级封顶 2 条/回合，沉默默认。
+回合上下文是单一出口。REPL 与 TUI 两宿主都经 crates/cli/src/turn.rs 的 build_turn_context 组装回合投影——mission 提醒、mode 契约、todo 账本投影（Task ledger 段，压缩后模型靠它看任务状态）、可选提醒组、按请求命中的约束全文——禁止宿主各自拼接。工作区漂移由 runtime::workspace_context_inventory 在回合边界比对（AGENTS/rules/skills/memory/git，内容 hash），第一条建立基线不提示，其后每次漂移提示一次并刷新基线。可选提醒（§27 P3）：deferred 工具发现提醒（一次性）、recent work（恢复后一次）、工作区漂移（每次漂移一次）、记忆晋升候选（§40，[memory.promotion] enabled 才有）四者按优先级封顶 2 条/回合，沉默默认。
 
 分级注入（§27 P1-P4，2026-12-01 落地）：超 8KB 且带 ## 标题的 AGENTS.md 注入改为章节索引（路径+行号区间+首句 gist）+ 显式 read_file 契约，正文由 build_turn_context 按当前请求关键词命中后注入全文（≤3 节、6KB/回合）；小文件与无标题大文件保持全文注入。MCP 工具超 24 个时 schema 不再逐请求下发，改由 search_tools 元工具按需物化（Codex tool_search 四步协议：schema 进 tool_result，tools 数组不重建）。hf capabilities 输出系统能力矩阵（system 保证 vs agent 判断）；权限不变量测试坐实 AGENTS.md 内容永远进不了权限判定输入。实测本仓注入 42,439 → 6,778 字节（-84%）。实现面 crates/runtime/src/context_budget.rs、capabilities.rs，crates/cli/src/tool_exec.rs、turn.rs。
 
