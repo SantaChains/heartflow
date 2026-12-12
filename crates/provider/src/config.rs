@@ -606,6 +606,122 @@ impl WorkspaceConfig {
     }
 }
 
+/// `[memory.promotion]` table (§40 P2 back half): the memory promotion
+/// pipeline — recurring signals from existing ledgers (turn summaries, the
+/// read ledger, plan wrap-up pitfalls) become *proposals* surfaced at the
+/// turn boundary; nothing is ever written to MEMORY.md by the pipeline
+/// itself, every write goes through the existing approval paths (`/remember`
+/// or the Prompt-gated `memory_append`). `enabled` defaults to **false** —
+/// the whole feature ships inert, so an untouched config changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryPromotionConfig {
+    /// Master switch. False (the default) means no proposals are ever built
+    /// and the plan wrap-up keeps its legacy silent pitfall write.
+    pub enabled: Option<bool>,
+    /// Repeat threshold shared by the summary and hot-file sources: a goal
+    /// recurring in at least this many turns of the window, or a file re-read
+    /// at least this many times, becomes a candidate. Zero is treated as
+    /// unset (the same guard as `[turn] max_iterations`).
+    pub min_repeats: Option<u32>,
+    /// How many of the newest turn summaries the repeat scan looks at.
+    pub window_turns: Option<u32>,
+    /// Candidates surfaced per turn (§27 P3 cap discipline applies on top:
+    /// the whole optional-reminder group stays capped at two).
+    pub per_turn_proposals: Option<u32>,
+    /// Proposal face: `notice` (default) tells the operator to keep the
+    /// candidate with `/remember`; `agent` asks the model to persist it via
+    /// the Prompt-gated `memory_append`. Neither writes by itself.
+    pub mode: Option<String>,
+}
+
+impl MemoryPromotionConfig {
+    #[must_use]
+    pub fn from_table(table: &toml::Table, source: &str) -> Self {
+        let Some(memory) = table.get("memory").and_then(toml::Value::as_table) else {
+            return Self::default();
+        };
+        for key in memory.keys() {
+            if key != "promotion" {
+                debug!(file = %source, field = %key, "unknown [memory] field; ignored");
+            }
+        }
+        let Some(promotion) = memory.get("promotion").and_then(toml::Value::as_table) else {
+            return Self::default();
+        };
+        for key in promotion.keys() {
+            if !matches!(
+                key.as_str(),
+                "enabled" | "min_repeats" | "window_turns" | "per_turn_proposals" | "mode"
+            ) {
+                debug!(file = %source, field = %key, "unknown [memory.promotion] field; ignored");
+            }
+        }
+        let mode = string_field(promotion, "mode", source).filter(|value| {
+            let ok = matches!(value.as_str(), "notice" | "agent");
+            if !ok {
+                warn!(file = %source, value = %value, "unknown promotion mode; skipped");
+            }
+            ok
+        });
+        Self {
+            enabled: bool_field(promotion, "enabled", source),
+            min_repeats: u32_field(promotion, "min_repeats", source).filter(|value| *value > 0),
+            window_turns: u32_field(promotion, "window_turns", source).filter(|value| *value > 0),
+            per_turn_proposals: u32_field(promotion, "per_turn_proposals", source)
+                .filter(|value| *value > 0),
+            mode,
+        }
+    }
+
+    pub fn merge(&mut self, source: Self) {
+        if source.enabled.is_some() {
+            self.enabled = source.enabled;
+        }
+        if source.min_repeats.is_some() {
+            self.min_repeats = source.min_repeats;
+        }
+        if source.window_turns.is_some() {
+            self.window_turns = source.window_turns;
+        }
+        if source.per_turn_proposals.is_some() {
+            self.per_turn_proposals = source.per_turn_proposals;
+        }
+        if source.mode.is_some() {
+            self.mode = source.mode;
+        }
+    }
+
+    /// Absent means off — the whole pipeline is opt-in.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(false)
+    }
+
+    /// Absent means 3 repeats.
+    #[must_use]
+    pub fn min_repeats(&self) -> usize {
+        self.min_repeats.map_or(3, |value| value as usize)
+    }
+
+    /// Absent means the last 20 turn summaries.
+    #[must_use]
+    pub fn window_turns(&self) -> usize {
+        self.window_turns.map_or(20, |value| value as usize)
+    }
+
+    /// Absent means one candidate per turn.
+    #[must_use]
+    pub fn per_turn_proposals(&self) -> usize {
+        self.per_turn_proposals.map_or(1, |value| value as usize)
+    }
+
+    /// Absent means `notice` — the operator stays the writer.
+    #[must_use]
+    pub fn mode(&self) -> &str {
+        self.mode.as_deref().unwrap_or("notice")
+    }
+}
+
 /// `[turn]` table: the per-turn step budget, i.e. how many model requests one
 /// turn may spend before it soft-lands (KI-015). Same `Option` discipline as
 /// the other tables, so a layer that does not mention it never erases a value
@@ -680,6 +796,9 @@ pub struct ProviderSettings {
     /// `[workspace]` table: prompt reach scopes (§42 P0). See
     /// [`WorkspaceConfig`].
     pub workspace: WorkspaceConfig,
+    /// `[memory.promotion]` table: the memory promotion pipeline (§40). See
+    /// [`MemoryPromotionConfig`].
+    pub memory: MemoryPromotionConfig,
 }
 
 impl ProviderSettings {
@@ -712,6 +831,7 @@ impl ProviderSettings {
         let journal = JournalConfig::from_table(table, source);
         let turn = TurnConfig::from_table(table, source);
         let workspace = WorkspaceConfig::from_table(table, source);
+        let memory = MemoryPromotionConfig::from_table(table, source);
 
         let Some(provider) = table.get("provider").and_then(toml::Value::as_table) else {
             return Self {
@@ -722,6 +842,7 @@ impl ProviderSettings {
                 turn,
                 journal,
                 workspace,
+                memory,
                 ..Self::default()
             };
         };
@@ -786,6 +907,7 @@ impl ProviderSettings {
             turn,
             journal,
             workspace,
+            memory,
         }
     }
 
@@ -854,6 +976,7 @@ impl ProviderSettings {
         self.turn.merge(source.turn);
         self.journal.merge(source.journal);
         self.workspace.merge(source.workspace);
+        self.memory.merge(source.memory);
     }
 
     /// Render as canonical config.toml text (version header plus `[provider]`).
@@ -979,6 +1102,34 @@ impl ProviderSettings {
             }
             if let Some(scope) = &self.workspace.instruction_scope {
                 let _ = writeln!(out, "instruction_scope = {}", quote_toml_string(scope));
+            }
+        }
+        let promotion = &self.memory;
+        if promotion.enabled.is_some()
+            || promotion.mode.is_some()
+            || promotion.min_repeats.is_some()
+            || promotion.window_turns.is_some()
+            || promotion.per_turn_proposals.is_some()
+        {
+            out.push_str(
+                "
+[memory.promotion]
+",
+            );
+            if let Some(enabled) = promotion.enabled {
+                let _ = writeln!(out, "enabled = {enabled}");
+            }
+            if let Some(mode) = &promotion.mode {
+                let _ = writeln!(out, "mode = {}", quote_toml_string(mode));
+            }
+            if let Some(value) = promotion.min_repeats {
+                let _ = writeln!(out, "min_repeats = {value}");
+            }
+            if let Some(value) = promotion.window_turns {
+                let _ = writeln!(out, "window_turns = {value}");
+            }
+            if let Some(value) = promotion.per_turn_proposals {
+                let _ = writeln!(out, "per_turn_proposals = {value}");
             }
         }
         out
@@ -2217,6 +2368,13 @@ mod tests {
                 git_status_scope: Some("cwd_subtree".to_string()),
                 instruction_scope: Some("cwd".to_string()),
             },
+            memory: super::MemoryPromotionConfig {
+                enabled: Some(true),
+                mode: Some("agent".to_string()),
+                min_repeats: Some(4),
+                window_turns: Some(12),
+                per_turn_proposals: Some(2),
+            },
         };
         let parsed = settings(&original.to_toml_string());
         assert_eq!(parsed, original);
@@ -2316,6 +2474,47 @@ instruction_scope = \"repo\"
         ] {
             assert_eq!(settings(bad).turn.max_iterations, None, "{bad}");
         }
+    }
+
+    #[test]
+    fn memory_promotion_parses_merges_exports_and_defaults_to_off() {
+        let parsed = settings(
+            "[memory.promotion]\nenabled = true\nmode = \"agent\"\nmin_repeats = 4\nwindow_turns = 10\nper_turn_proposals = 2\n",
+        );
+        assert!(parsed.memory.enabled());
+        assert_eq!(parsed.memory.mode(), "agent");
+        assert_eq!(parsed.memory.min_repeats(), 4);
+        assert_eq!(parsed.memory.window_turns(), 10);
+        assert_eq!(parsed.memory.per_turn_proposals(), 2);
+        let exported = parsed.to_toml_string();
+        assert!(
+            exported.contains("[memory.promotion]"),
+            "export must carry the table: {exported}"
+        );
+        assert!(exported.contains("mode = \"agent\""), "{exported}");
+        assert!(exported.contains("min_repeats = 4"), "{exported}");
+
+        // A later layer wins field-wise; an absent layer keeps every value.
+        let mut merged = settings("[memory.promotion]\nenabled = true\nmode = \"notice\"\n");
+        merged.merge(settings("[memory.promotion]\nmode = \"agent\"\n"));
+        assert!(merged.memory.enabled(), "absent field never erases");
+        assert_eq!(merged.memory.mode(), "agent");
+        merged.merge(settings("[summary]\nmode = \"off\"\n"));
+        assert_eq!(merged.memory.mode(), "agent");
+
+        // Defaults: the whole feature ships inert.
+        let bare = settings("");
+        assert!(!bare.memory.enabled());
+        assert_eq!(bare.memory.min_repeats(), 3);
+        assert_eq!(bare.memory.window_turns(), 20);
+        assert_eq!(bare.memory.per_turn_proposals(), 1);
+        assert_eq!(bare.memory.mode(), "notice");
+        // Bad values are skipped, not fatal; zero counts as unset.
+        let bad =
+            settings("[memory.promotion]\nmode = \"bogus\"\nmin_repeats = 0\nwindow_turns = -1\n");
+        assert_eq!(bad.memory.mode(), "notice");
+        assert_eq!(bad.memory.min_repeats(), 3);
+        assert_eq!(bad.memory.window_turns(), 20);
     }
 
     #[test]

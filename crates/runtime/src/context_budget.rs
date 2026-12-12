@@ -211,6 +211,16 @@ fn request_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
+/// The topic-bearing keywords of a request, whitespace-joined: the same
+/// token filter the relevance scorer uses (stopword tables included),
+/// packaged as a ready query for store's FTS5 trigram ranking. Public so the
+/// §40 promotion pipeline reuses the noise tables instead of re-deriving a
+/// second copy that would drift.
+#[must_use]
+pub fn query_keywords(text: &str) -> String {
+    request_tokens(text).join(" ")
+}
+
 /// ASCII tokens shorter than this never become a request token (§40 D40.1):
 /// two-character identifiers like `md`, `go`, `ai`, `ui`, `db`, `sh` are
 /// generic suffixes that collide with every contract document — the §40.1

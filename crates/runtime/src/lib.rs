@@ -50,9 +50,9 @@ pub use config::{
     HEARTFLOW_SETTINGS_SCHEMA_NAME,
 };
 pub use context_budget::{
-    build_index, index_documents, match_sections, render_hits, render_index, split_sections,
-    ContextHit, ContextIndex, ContextIndexEntry, ContextSection as IndexedSection, MAX_GIST_CHARS,
-    MAX_ON_DEMAND_BYTES, MAX_ON_DEMAND_SECTIONS,
+    build_index, index_documents, match_sections, query_keywords, render_hits, render_index,
+    split_sections, ContextHit, ContextIndex, ContextIndexEntry, ContextSection as IndexedSection,
+    MAX_GIST_CHARS, MAX_ON_DEMAND_BYTES, MAX_ON_DEMAND_SECTIONS,
 };
 pub use context_manifest::{ContextManifest, ContextSection};
 pub use conversation::{

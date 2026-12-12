@@ -208,6 +208,20 @@ pub(crate) struct SessionState {
     /// [`ensure_journal`] when a runtime is built; shared by every runtime
     /// rebuild so there is exactly one writer (and one open file) per session.
     pub(crate) journal: Option<Arc<DiskJournal>>,
+    /// §40 promotion cooldown ledger: candidate keys already surfaced this
+    /// session, so a recurring theme never nags twice. In-memory session
+    /// scope, like `t3_section_hits` — a resumed session starts fresh.
+    pub(crate) promotion_proposed: Vec<String>,
+    /// §40 promotion: pitfall notes armed by a plan/spec wrap-up, consumed
+    /// (and cleared) by the next turn's proposal face. Only ever filled when
+    /// `[memory.promotion] enabled` — the default keeps the legacy silent
+    /// write and this stays empty.
+    pub(crate) promotion_pending: Vec<String>,
+    /// §40 promotion signal source: the duplicate-read detector, shared with
+    /// the native tool executor so the executor records into the same ledger
+    /// the proposal face reads. Session-lifetime in-process (the executor's
+    /// own discipline), never persisted.
+    pub(crate) read_ledger: Arc<crate::tool_exec::ReadLedger>,
 }
 
 impl Default for SessionState {
@@ -234,6 +248,9 @@ impl Default for SessionState {
             t3_section_hits: std::collections::BTreeMap::new(),
             workspace_brief: None,
             journal: None,
+            promotion_proposed: Vec::new(),
+            promotion_pending: Vec::new(),
+            read_ledger: Arc::new(crate::tool_exec::ReadLedger::default()),
         }
     }
 }

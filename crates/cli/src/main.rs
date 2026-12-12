@@ -12,6 +12,7 @@ mod markdown;
 mod mascot;
 mod permissions;
 mod plan;
+mod promotion;
 mod render;
 mod session_tools;
 mod settings;
@@ -2824,16 +2825,15 @@ pub(crate) fn build_runtime_with_mcp(
         guard.selection = Some(snapshot_provider);
         Arc::clone(&guard.todo)
     };
+    // Hoisted to its own statement on purpose: the state lock may never be
+    // held across the executor construction below (AgentToolExecutor::new
+    // locks the same state for the shared read ledger; the debug tripwire
+    // turns a nested lock into a loud panic instead of a silent hang).
+    let web_access = std::sync::Arc::clone(&lock_state(state).web_access);
     let runtime = ConversationRuntime::new(
         session,
         client,
-        AgentToolExecutor::new(
-            mcp,
-            questioner,
-            std::sync::Arc::clone(&lock_state(state).web_access),
-            todo,
-            state.clone(),
-        ),
+        AgentToolExecutor::new(mcp, questioner, web_access, todo, state.clone()),
         permission_policy_for_mode(mode, &mcp_read_only),
         system_prompt,
     )
@@ -3168,6 +3168,7 @@ mod tests {
                 crate::tool_exec::WebAccess::On as u8,
             )),
             std::sync::Arc::new(tools::TodoLedger::new()),
+            std::sync::Arc::new(crate::tool_exec::ReadLedger::default()),
             crate::storage::new_session_state(),
         );
         // Pure reads/searches/fetches may overlap.

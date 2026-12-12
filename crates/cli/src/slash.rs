@@ -3022,7 +3022,12 @@ async fn approve_plan(
             println!("reflection saved to {}", reflection_path.display());
             // Durable, cross-session memory: auto-record hard pitfalls (tasks
             // that failed every attempt) so later sessions dodge the same trap.
-            record_pitfalls(&home_dir(), &memory);
+            // §40: when promotion is enabled the pitfall notes become pipeline
+            // proposals (next turn's reminder) instead of this silent write;
+            // the default keeps the legacy behaviour byte-identical.
+            if !crate::promotion::route_pitfalls(state, &cwd, &memory) {
+                record_pitfalls(&home_dir(), &memory);
+            }
             let has_experience = memory.iter().any(|note| !note.contains("SKIPPED"));
             let mut confirm = || {
                 Confirm::new("Distill a reusable skill from this run into .agent/skills?")
@@ -3295,7 +3300,12 @@ async fn execute_spec(
     match write_reflection(&cwd, path, &final_tasks, &memory, &usage, &goal) {
         Ok(reflection_path) => {
             println!("reflection saved to {}", reflection_path.display());
-            record_pitfalls(&home_dir(), &memory);
+            // §40: when promotion is enabled the pitfall notes become pipeline
+            // proposals (next turn's reminder) instead of this silent write;
+            // the default keeps the legacy behaviour byte-identical.
+            if !crate::promotion::route_pitfalls(state, &cwd, &memory) {
+                record_pitfalls(&home_dir(), &memory);
+            }
             let has_experience = memory.iter().any(|note| !note.contains("SKIPPED"));
             let mut confirm = || {
                 Confirm::new("Distill a reusable skill from this run into .agent/skills?")

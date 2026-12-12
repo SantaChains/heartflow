@@ -87,7 +87,7 @@ impl WebAccess {
 /// Session-lifetime state, never persisted: a resumed session legitimately
 /// re-reads (its earlier transcript was replayed, not guaranteed visible).
 #[derive(Debug, Default)]
-struct ReadLedger {
+pub(crate) struct ReadLedger {
     records: Mutex<HashMap<ReadWindowKey, ReadRecord>>,
 }
 
@@ -159,13 +159,34 @@ impl ReadLedger {
             }
         }
     }
+
+    /// §40 promotion: per-path re-read totals (summed across windows of the
+    /// same file), hottest first, for files whose window count crossed
+    /// `threshold`. A threshold hit is "the session keeps opening this file"
+    /// — the raw material of the promotion pipeline's hot-file source.
+    pub(crate) fn hot_entries(&self, threshold: u64) -> Vec<(String, u64)> {
+        let records = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut totals: HashMap<String, u64> = HashMap::new();
+        for (key, record) in records.iter() {
+            if record.times >= threshold {
+                *totals.entry(key.path.clone()).or_default() += record.times;
+            }
+        }
+        let mut out: Vec<(String, u64)> = totals.into_iter().collect();
+        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
 }
 
 pub(crate) struct NativeToolExecutor {
     todo: Arc<TodoLedger>,
     questioner: Option<Arc<dyn UserQuestioner>>,
-    /// §27 P5: duplicate-read detector; see [`ReadLedger`].
-    reads: ReadLedger,
+    /// §27 P5: duplicate-read detector; see [`ReadLedger`]. Shared with
+    /// `SessionState` so the §40 promotion pipeline reads the same ledger.
+    reads: Arc<ReadLedger>,
     /// Shared with `SessionState` so the 联网三态 flips from anywhere (REPL
     /// command or TUI keybind) without a runtime rebuild: the model sees the
     /// new tool advertisement on its very next request.
@@ -181,13 +202,14 @@ impl NativeToolExecutor {
         questioner: Option<Arc<dyn UserQuestioner>>,
         web_access_arc: Arc<AtomicU8>,
         todo: Arc<TodoLedger>,
+        reads: Arc<ReadLedger>,
         state: SessionShared,
     ) -> Self {
         Self {
             // §26 P1: the ledger lives in `SessionState`, so the save path can
             // stamp its projection into snapshots and a resume can restore it.
             todo,
-            reads: ReadLedger::default(),
+            reads,
             web_access: web_access_arc,
             questioner,
             state,
@@ -431,8 +453,14 @@ impl AgentToolExecutor {
         todo: Arc<TodoLedger>,
         state: SessionShared,
     ) -> Self {
+        // The read ledger belongs to the session, not to one executor: a
+        // runtime rebuild (/effort, /model) constructs a fresh executor that
+        // must keep counting against the same duplicate-read history. Cloned
+        // in its own statement — the state lock is never held across the
+        // construction below (the debug tripwire forbids it).
+        let reads = crate::storage::lock_state(&state).read_ledger.clone();
         Self {
-            native: NativeToolExecutor::new(questioner, web_access_arc, todo, state),
+            native: NativeToolExecutor::new(questioner, web_access_arc, todo, reads, state),
             mcp,
         }
     }
@@ -921,6 +949,7 @@ mod read_ledger_tests {
             None,
             Arc::new(AtomicU8::new(0)),
             Arc::new(tools::TodoLedger::new()),
+            Arc::new(super::ReadLedger::default()),
             crate::storage::new_session_state(),
         )
     }

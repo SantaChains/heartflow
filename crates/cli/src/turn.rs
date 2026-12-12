@@ -741,6 +741,9 @@ fn optional_reminders(state: &SessionShared) -> Option<String> {
         deferred_tools_reminder(state),
         recent_work_section(state),
         workspace_drift_note(state),
+        // §40 P2: promotion candidates ride last — the least urgent source,
+        // so a busy turn drops them before any operational advisory.
+        crate::promotion::promotion_reminder(state),
     ]
     .into_iter()
     .flatten()
