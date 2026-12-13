@@ -1,4 +1,32 @@
 
+# heartflow 1.11.0 - 2026-12-13
+
+## 新功能
+
+- **cli,provider,runtime**: §41 hooks 生命周期面——九事件/信任按来源固定/fail-open 默认空表零成本 (`8de1249`)
+
+- **cli,provider,runtime**: §40 P2 后半记忆晋升管线骨架——三信号源提议面默认关 (`58d5035`)
+
+- **cli,runtime**: §42 可观测性呈现——REPL 启动行与 /status 列出注入的约束文件与来源层 (`e1e8f21`)
+
+- **tools**: §48 搜索引擎实测复判与引擎面增强——bing 国际化/hn 引擎/freshness (`73aae28`)
+
+- **cli**: §46 会话链重构批次 1-3——用户块/思考标题/工具语义摘要与 keep:end (`16a89e7`)
+
+- **runtime,cli,provider**: §42 P0 工作路径隔离——[workspace] 表 git_status_scope/instruction_scope (`336b5dc`)
+
+
+## 缺陷修复
+
+- **cli**: Acp harness 测试密封化——三选择器断言不再吃 ambient 配置 (`f01acc0`)
+
+- **runtime**: 压缩续传头双前缀去重——输出侧剥模型复读层 (`2a4337d`)
+
+- **provider,runtime,cli**: §24 P3 输出预算链+空流回落+截断文案 (`c831818`)
+
+- **acp**: 权限补强——request_permission 四选项与会话级 always 记忆 (`18ec8f2`)
+
+
 # heartflow 1.10.0 - 2026-12-10
 
 ## 新功能
