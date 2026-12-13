@@ -1,10 +1,13 @@
 version: 2
 updates:
-  # Rust 依赖:minor/patch 合并为单个 PR,减少噪音;major 单独出 PR 便于审查
+  # Rust 依赖:minor/patch 合并为单个 PR,减少噪音;major 单独出 PR 便于审查。
+  # open-pull-requests-limit 3(2026-12-13 收紧,默认 5):同时挂着的 PR 各自
+  # 触发一次 CI,封顶即在陈旧 PR 被处理前不堆新堆。
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
+    open-pull-requests-limit: 3
     groups:
       minor-and-patch:
         update-types:

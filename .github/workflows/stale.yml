@@ -1,5 +1,6 @@
 # Issue/PR 腐烂治理:30 天无活动标记 stale,再 7 天无回复自动关闭。
-# 每日一次 cron,开销极小,不违背仓库"不为 push 烧 CI 额度"的策略。
+# 每周一次 cron(2026-12-13 自每日降频:判定粒度本来就是天,30 天阈值
+# 下周一跑与明天跑无差别,少烧 6 次额度)。
 # 注:docs.yml 策略是 action 钉 commit SHA;此处用 tag 便于首启,
 #     dependabot 的 github-actions 生态会跟进版本,稳定后可自行换成 SHA。
 #     标记为 pinned/security 的 issue 豁免;有 assignee 的豁免(维护者跟进中)。
@@ -8,7 +9,7 @@ name: Stale
 
 on:
   schedule:
-    - cron: "30 1 * * *" # 每日 01:30 UTC,避开整点高峰
+    - cron: "30 1 * * 1" # 每周一 01:30 UTC
   workflow_dispatch:
 
 permissions:

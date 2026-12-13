@@ -1765,6 +1765,10 @@ P0 = `git_status_scope` + 可观测性（小批：一个 flag、一个呈现面�
 
 ### 43.2 ACP 常用能力覆盖矩阵（2026-12-08 对照，批次后打勾）
 
+**批次 B 线面测试的 Linux 事故闭环（2026-12-13，三个 dependabot PR 连红根因）**
+
+PR #33/#34/#35 的 CI 全部红在同一个断言：`config_options_declared_and_applied_over_the_wire` 的三选择器检查只拿到 `["web"]`（442 passed / 1 failed，三次独立复现）。依赖升级是无辜的——根因是批次 B 测试的非密封性：`resolve_selection(None, None)` 吃 ambient 配置，跑机无用户 config 时 selection 落 env-anthropic，而 `session_config_options` 对 env 只声明 web。2026-12-10 的占位密钥补丁只修了 spawn 半边（客户端构造），没修 selection 半边。dependabot PR 是套件在 Linux 上的唯一执行点（ci.yml 只挂 pull_request，main 零 CI），所以三周来只在 bot PR 上红。修复：harness 三个测试统一改 `seeded_profile_selection()`——Profile 钉编译内置 deepseek seed（`builtin_base_url`），`provider_by_host` 命中目录，三选择器任何机器确定性声明；本机 acp 9 测试全绿。附带修正：三个 PR 的依赖升级本身未被本批判定（jsonschema 0.65/windows-registry 0.101 待真实采纳时本地全量门禁验证后合入）。
+
 | 能力 | 协议状态 | hf 现状 | 批次 |
 |---|---|---|---|
 | initialize（协议版本/能力声明） | v1 稳定 | ✅ loadSession+image+embedded_context | — |

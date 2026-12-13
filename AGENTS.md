@@ -66,9 +66,9 @@ clippy::all 零告警是硬门。pedantic 已降为提示，存量基线约 27 �
 
 ### CI
 
-CI 有三条链。release.yml 负责发版。docs.yml 负责文档站，仅当 docs/** 或 scripts/gen-llms.sh 变动时触发。ci.yml 是 fmt、clippy、test 质量门，只在 pull_request 上跑，不接任何 secrets，不阻断写权限。ci.yml.bak 是旧形态备份，GitHub 不识别 .bak 后缀。
+CI 有三条链。release.yml 负责发版。docs.yml 负责文档站，仅当 docs/** 或 scripts/gen-llms.sh 变动时触发。ci.yml 是 fmt、clippy、test 质量门，只在 pull_request 上跑（paths-ignore：docs/**、**/*.md、llms*.txt 纯文档 PR 跳过——质量门对 markdown 无输入；依赖类 PR 照跑），不接任何 secrets，不阻断写权限；test 步注入占位 ANTHROPIC_API_KEY 让离线 wire 测试的客户端构造通过（2026-12-10 事故补丁），ACP harness 测试一律用 `seeded_profile_selection` 钉编译内置目录 seed——ambient `resolve_selection` 会让三选择器断言在无配置跑机上塌成 `["web"]`（2026-12-11 事故根因）。stale.yml 每周一跑（2026-12-13 自每日降频）。ci.yml.bak 是旧形态备份，GitHub 不识别 .bak 后缀。
 
-本仓库无每 push 质量门，作者自推不烧 Actions 额度，质量门在本地跑。外部 PR 会过 ci.yml。Actions 不跑发布以外的代码检查。
+本仓库无每 push 质量门，作者自推不烧 Actions 额度，质量门在本地跑。外部 PR 会过 ci.yml——dependabot PR 是套件在 Linux 上的唯一执行点，main 自身零 CI 覆盖，PR 红不等于依赖坏，先查是否暴露了非密封测试。Actions 不跑发布以外的代码检查。
 
 ## 接口面
 

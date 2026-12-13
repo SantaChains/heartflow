@@ -4,11 +4,18 @@
 #   - fork PR 走 pull_request,checkout 的是 PR 合并结果,不发放任何 secrets,
 #     本 job 不需要写权限
 # 工具链经 `rustup show` 交给 rust-toolchain.toml 决定,不在此写版本(见 ci.yml.bak 头注)。
+# 纯文档 PR(只动 docs/**、*.md、llms*)跳过整个质量门——fmt/clippy/test
+# 对 markdown 无输入;依赖类 PR(Cargo.toml/Cargo.lock)不在此列,照跑。
 
 name: CI
 
 on:
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "llms.txt"
+      - "llms-full.txt"
 
 permissions:
   contents: read
