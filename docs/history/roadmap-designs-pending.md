@@ -1633,6 +1633,18 @@ P0+P1+P2 一批全部落地，实现面与定案的偏差只有两处，都记�
 
 **B 级（能力补强，中批）**：5. 子代理编排（§30 定案：btw 侧聊/spawn/best-of-N 的并行底座）；6. A2A 出站 adapter（hf acp 已是 ACP 入站；A2A 出站让 150 组织生态的编排器可调度 hf——未来接口，等生态信号再动）；7. checkpoint 时间线 UI（基建已有，缺浏览/对比面）；8. 沙箱（§37 判据：MXC → AppContainer → Kilo 实操）。
 
+**A 级 #2 hooks 生命周期面落地（2026-12-13）**
+
+骨架全量兑现，约 300 行生产码 + 11 单测（hooks.rs 9 + executor 接线 1 + 权限不变量 1）+ provider 配置 1：
+
+- **配置面**：`[[hooks]]` 数组表逐条规则（event/command/match/timeout_ms），两层**拼接**合并（不去重——同文规则=两次触发是操作者自己写的），坏条目整条跳过 warn（未知名/空命令/非表项），timeout 0 视为未设，导出面回写 `[[hooks]]`。provider `HooksConfig`/`HookRule`，`HOOK_EVENTS` 九枚常量。
+- **信任分层按来源固定（§44 P1 兑现）**：配置文件安装=installed，sink 两档——observe（全事件）+ deny（仅 `tool_pre`，exit code 2 拒绝，stderr 截 500 字符作 tool_result 错误回给模型）；规则不可自声明更高信任；会话内临时层（self-authored）与变更 sink（改入参）不做。**fail-open 纪律**：spawn 失败/超时/非 deny 非零退出一律 tracing warn 继续——hook 是顾问不是权威，权限策略输入永不包含 hooks（main.rs 不变量测试钉 policy 决策表 + tool_exec executor 级 deny 接线测试双钉）。
+- **执行器**：spawn 经 runtime 新导出的 `resolve_shell`（与 bash 工具同一 HEARTFLOW_SHELL 语义，不重推第二份）；stdin 喂 JSON payload；stderr 线程排水防管道死锁；`try_wait` 50ms 轮询到 deadline 后 kill；payload 序列化超 56KB 丢 `tool_input` 字段。
+- **埋点七处**：`tool_pre`/`tool_post` 在 `AgentToolExecutor::execute`（门禁先于一切分发，native 与 MCP 同盖；bus 在 build_runtime_with_mcp 构造，runtime 重建自动刷新，**全宿主生效**含 ACP/prompt/jobs）；`turn_start`/`turn_end`/`budget_stop` 在 `run_turn_interactive_in` **单一漏斗**（REPL/TUI/docked/piped 同覆盖，零签名变更）；`session_start`/`session_end` 在 REPL 启动行与 `exit_with_resume_hint`，与 journal 同埋点两消费者（journal 直写未重构——渐进，turn summary bullet 仍在 save 路径直写）。
+- **诚实边界**：`permission_denied` 与 `compact` 留枚举不埋——策略与压缩都在 runtime 循环内，cli 无可见点（`AgentEvent` 无对应变体；策略是具体结构体非 trait，装饰器要动 runtime 面），后续单独小批；§41.3 原文「八个事件」列表实为九枚，按列表实现并在 HOOK_EVENTS 文档注明。
+- **测试**：临时目录夹具真 spawn（Windows pwsh / unix sh 双形状）——payload stdin 到达、无匹配不 spawn、matcher 按工具名收窄、exit 2 deny 携 stderr、exit 1 fail-open、挂起钩 300ms 天花板被杀、200KB 输入丢字段不卡管道、空 bus 零成本；executor deny → ToolError 端到端。**测试教训**：临时目录名别拼线程名——`::` 是 Windows 路径非法字符（mkdir 必崩），用进程内计数器。
+- 全仓门禁绿（fmt/clippy -D warnings/panic debt=0）；文档六面同步。
+
 **C 级（不做/观察）**：cloud tasks（违背本地优先）、voice、插件市场（生态不足）、模型内嵌训练（轻量定位）。已领先点（对外叙事清单）：分级注入 -84%、agent 自检索会话回溯、步数预算收尾链、站点策略表、回合 dock、turn_usage 口径。
 
 ### 41.3+ 增补（2026-12-08 第二轮用户反馈，两项入目录）

@@ -236,6 +236,28 @@ per_turn_proposals = 1     # 每回合最多提几个候选（可选提醒组整
 
 三个信号源全部来自既有账本：回合摘要重复（FTS5 trigram 相似聚合，停用词已滤）、读账本热文件（同窗重读计数）、plan/spec 收尾的 SKIPPED 坑（晋升开启时收编原来的静默写入，改为过提议面）。落层建议是单一纯函数：提到仓库路径、源码树或构建命令的判 project，其余判 user——错了改一个函数，且写入永远经人批准。字段非法值跳过并告警，两层逐字段覆盖，热重载下回合生效。
 
+## 生命周期钩子（config.toml `[[hooks]]`）
+
+在几个生命周期事件上运行你自己的命令：事件以 JSON 从 stdin 喂给钩子进程，钩子可以记录审计日志、推送通知，或在工具执行前把关。每条规则一个 `[[hooks]]` 表，可写多条：
+
+```toml
+[[hooks]]
+event = "tool_pre"          # 事件名（九枚，见下）
+command = "python audit.py" # 平台 shell 执行，stdin 收 JSON
+match = "bash"              # 可选：仅 bash 工具触发（tool 事件）
+timeout_ms = 5000           # 可选：墙钟上限，超时杀进程
+
+[[hooks]]
+event = "budget_stop"
+command = "pwsh -File notify.ps1"
+```
+
+事件九枚：`turn_start` / `turn_end` / `tool_pre` / `tool_post` / `permission_denied` / `budget_stop` / `compact` / `session_start` / `session_end`。本批埋点七个——`permission_denied` 与 `compact` 的发生点在 runtime 循环内部，暂无埋点（规则写了不会触发，留待后续小批）。工具与会话事件覆盖全部宿主（REPL/TUI/ACP/prompt 同走执行器门禁），会话起止只在 REPL 进程里。
+
+**信任与安全语义**：信任等级按来源固定——配置文件里安装的规则是「操作者安装」，拿到的只有两个能力：观察（所有事件）与拦截（仅 `tool_pre`，钩子以 exit code 2 退出即拒绝该次工具调用，其 stderr 前 500 字符作为错误回给模型）。规则无法声明更高信任；会话内临时钩子与改写工具入参的「变更」能力本批不做。**fail-open 纪律**：钩子 spawn 失败、超时、非 2 的非零退出都只记一条警告，绝不阻断工作——钩子是顾问不是权威，权限策略的判定输入永不包含钩子（不变量测试钉住）。事件 payload 超 56KB 时丢弃 `tool_input` 字段防管道阻塞；命令走与 bash 工具相同的 `HEARTFLOW_SHELL` 解析。
+
+两层（用户/项目）的规则**拼接**安装（不去重）；未知名/空命令的规则整条跳过并告警；`[hooks]` 空表（默认）时零 spawn 零开销。热重载随 config 面：重建 runtime（回合边界）后生效。
+
 ## ACP 客户端的会话选择器（model / effort / web）
 
 通过 ACP 客户端（Zed / JetBrains 等）驱动时，`session/new` 与 `session/load` 响应声明三组 configOptions 选择器：模型（catalog 当前 provider 列表）、reasoning effort 五档、web 三态——客户端原生 UI 直接切换，等价于终端的 `/model` `/effort` `/web`。切换是**会话级**的：改在会话的 selection 上并重建会话 runtime，**永不写 provider.toml / config.toml**（持久化仍走终端命令）；`session/set_mode` 保留并存（权限模式）。
