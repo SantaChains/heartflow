@@ -27,7 +27,8 @@ mod usage;
 
 pub use agent_assets::{discover_rules, discover_skills, RuleFile, SkillSummary};
 pub use bash::{
-    execute_bash, is_dangerous_command, scrub_credential_env, BashCommandInput, BashCommandOutput,
+    execute_bash, is_dangerous_command, resolve_shell, scrub_credential_env, BashCommandInput,
+    BashCommandOutput,
 };
 pub use capabilities::{render_capabilities, Capability, CapabilityOwner, CAPABILITIES};
 pub use checkpoint::{

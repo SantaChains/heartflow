@@ -443,6 +443,10 @@ impl McpToolset {
 pub(crate) struct AgentToolExecutor {
     native: NativeToolExecutor,
     mcp: Arc<McpToolset>,
+    /// §41: the lifecycle hook bus — `tool_pre` gates every execution here
+    /// (exit 2 denies), `tool_post` observes the outcome. An unconfigured
+    /// workspace holds an empty bus, which spawns nothing.
+    hooks: Arc<crate::hooks::HookBus>,
 }
 
 impl AgentToolExecutor {
@@ -451,6 +455,7 @@ impl AgentToolExecutor {
         questioner: Option<Arc<dyn UserQuestioner>>,
         web_access_arc: Arc<AtomicU8>,
         todo: Arc<TodoLedger>,
+        hooks: Arc<crate::hooks::HookBus>,
         state: SessionShared,
     ) -> Self {
         // The read ledger belongs to the session, not to one executor: a
@@ -462,6 +467,7 @@ impl AgentToolExecutor {
         Self {
             native: NativeToolExecutor::new(questioner, web_access_arc, todo, reads, state),
             mcp,
+            hooks,
         }
     }
 
@@ -663,10 +669,24 @@ impl ToolExecutor for AgentToolExecutor {
         if tool_name == "search_tools" {
             return self.run_search_tools(input);
         }
-        if let Some(route) = tool_name.strip_prefix("mcp__") {
-            return self.call_mcp(route, input);
-        }
-        self.native.execute(tool_name, input)
+        // §41: the hook gate runs before every execution, native and MCP
+        // alike. Exit 2 denies and its stderr becomes the refusal; anything
+        // else fails open. An empty bus returns at once, costing nothing.
+        self.hooks
+            .pre_tool(tool_name, input)
+            .map_err(ToolError::new)?;
+        let started = std::time::Instant::now();
+        let result = if let Some(route) = tool_name.strip_prefix("mcp__") {
+            self.call_mcp(route, input)
+        } else {
+            self.native.execute(tool_name, input)
+        };
+        self.hooks.post_tool(
+            tool_name,
+            result.is_err(),
+            started.elapsed().as_millis() as u64,
+        );
+        result
     }
 
     fn pending_tasks(&self) -> usize {
@@ -952,6 +972,57 @@ mod read_ledger_tests {
             Arc::new(super::ReadLedger::default()),
             crate::storage::new_session_state(),
         )
+    }
+
+    /// §41 wiring invariant, executor-level half: a `tool_pre` hook exit 2
+    /// surfaces as a tool error through [`AgentToolExecutor::execute`] —
+    /// the gate runs before any dispatch, native and MCP alike. The other
+    /// half (the policy denies first, so a denied tool never reaches this
+    /// gate) is the runtime's authorize-then-execute order, pinned by the
+    /// permissions tests.
+    #[test]
+    fn a_denying_hook_surfaces_as_a_tool_error_through_the_executor() {
+        let bus = crate::hooks::HookBus::from_rules(&[provider::HookRule {
+            event: Some("tool_pre".to_string()),
+            command: Some(if cfg!(windows) {
+                "$host.ui.WriteErrorLine('blocked by audit'); exit 2".to_string()
+            } else {
+                "echo blocked-by-audit >&2; exit 2".to_string()
+            }),
+            matcher: None,
+            timeout_ms: None,
+        }]);
+        let exec = super::AgentToolExecutor::new(
+            Arc::new(super::McpToolset {
+                servers: Vec::new(),
+            }),
+            None,
+            Arc::new(AtomicU8::new(0)),
+            Arc::new(tools::TodoLedger::new()),
+            Arc::new(bus),
+            crate::storage::new_session_state(),
+        );
+        let error = exec.execute("glob_search", "{}").expect_err("hook denies");
+        assert!(error.to_string().contains("blocked by audit"), "{error}");
+        // And the empty bus passes everything through untouched — whatever
+        // the native outcome, it carries no hook refusal.
+        let clean = super::AgentToolExecutor::new(
+            Arc::new(super::McpToolset {
+                servers: Vec::new(),
+            }),
+            None,
+            Arc::new(AtomicU8::new(0)),
+            Arc::new(tools::TodoLedger::new()),
+            Arc::new(crate::hooks::HookBus::default()),
+            crate::storage::new_session_state(),
+        );
+        match clean.execute("glob_search", "{}") {
+            Ok(_) => {}
+            Err(error) => assert!(
+                !error.to_string().contains("blocked by audit"),
+                "an empty bus never denies: {error}"
+            ),
+        }
     }
 
     fn temp_file(tag: &str, content: &str) -> String {

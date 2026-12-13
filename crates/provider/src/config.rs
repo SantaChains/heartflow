@@ -606,6 +606,104 @@ impl WorkspaceConfig {
     }
 }
 
+/// One `[[hooks]]` entry (§41 A-level #2): an external command run at a
+/// lifecycle event, fed the event as JSON on stdin. Trust follows the
+/// source (§44 P1: ironclaw's fixed-trust criterion) — anything in a config
+/// file is operator-installed and gets the observe/deny sinks; there is no
+/// way for a rule to claim a higher trust level.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookRule {
+    /// One of the lifecycle event names; unknown names skip the whole entry.
+    pub event: Option<String>,
+    /// The command line, run through the platform shell (the bash tool's
+    /// `HEARTFLOW_SHELL` resolution). Empty skips the entry.
+    pub command: Option<String>,
+    /// Config key `match`: for tool events, only fire when the tool name
+    /// equals this value. Ignored by other events.
+    pub matcher: Option<String>,
+    /// Per-rule wall-clock ceiling in milliseconds; the child is killed at
+    /// the deadline and the miss degrades to a warning (fail-open).
+    pub timeout_ms: Option<u64>,
+}
+
+/// `[hooks]` table (§41): the lifecycle hook face. An **array of tables** —
+/// `[[hooks]]` per rule — so one file can install several. Empty (the
+/// default) means no hooks are ever spawned and the whole face costs
+/// nothing at runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HooksConfig {
+    pub rules: Vec<HookRule>,
+}
+
+/// The event names a rule may name. Nine — §41.3 said "eight" but listed
+/// nine; the list wins. `permission_denied` and `compact` are declared for
+/// forward compatibility: their burying points need runtime-side visibility
+/// (policy/compaction happen inside the runtime loop) and are a later
+/// small batch, so a rule naming them today simply never fires.
+pub const HOOK_EVENTS: [&str; 9] = [
+    "turn_start",
+    "turn_end",
+    "tool_pre",
+    "tool_post",
+    "permission_denied",
+    "budget_stop",
+    "compact",
+    "session_start",
+    "session_end",
+];
+
+impl HooksConfig {
+    #[must_use]
+    pub fn from_table(table: &toml::Table, source: &str) -> Self {
+        let Some(entries) = table.get("hooks").and_then(toml::Value::as_array) else {
+            return Self::default();
+        };
+        let mut rules = Vec::new();
+        for entry in entries {
+            let Some(hook) = entry.as_table() else {
+                warn!(file = %source, "a [hooks] entry must be a table; skipped");
+                continue;
+            };
+            for key in hook.keys() {
+                if !matches!(key.as_str(), "event" | "command" | "match" | "timeout_ms") {
+                    debug!(file = %source, field = %key, "unknown [[hooks]] field; ignored");
+                }
+            }
+            let event = string_field(hook, "event", source).filter(|value| {
+                let ok = HOOK_EVENTS.contains(&value.as_str());
+                if !ok {
+                    warn!(file = %source, value = %value, "unknown hook event; entry skipped");
+                }
+                ok
+            });
+            let command = string_field(hook, "command", source).filter(|value| {
+                let ok = !value.trim().is_empty();
+                if !ok {
+                    warn!(file = %source, "a hook command is empty; entry skipped");
+                }
+                ok
+            });
+            let (Some(event), Some(command)) = (event, command) else {
+                continue;
+            };
+            rules.push(HookRule {
+                event: Some(event),
+                command: Some(command),
+                matcher: string_field(hook, "match", source),
+                timeout_ms: u64_field(hook, "timeout_ms", source).filter(|value| *value > 0),
+            });
+        }
+        Self { rules }
+    }
+
+    /// Layers concatenate: user and project hooks both install, project
+    /// rules appended after user rules. Nothing deduplicates — two identical
+    /// rules are two firings, and the operator wrote both.
+    pub fn merge(&mut self, source: Self) {
+        self.rules.extend(source.rules);
+    }
+}
+
 /// `[memory.promotion]` table (§40 P2 back half): the memory promotion
 /// pipeline — recurring signals from existing ledgers (turn summaries, the
 /// read ledger, plan wrap-up pitfalls) become *proposals* surfaced at the
@@ -799,6 +897,8 @@ pub struct ProviderSettings {
     /// `[memory.promotion]` table: the memory promotion pipeline (§40). See
     /// [`MemoryPromotionConfig`].
     pub memory: MemoryPromotionConfig,
+    /// `[hooks]` table: lifecycle hooks (§41). See [`HooksConfig`].
+    pub hooks: HooksConfig,
 }
 
 impl ProviderSettings {
@@ -832,6 +932,7 @@ impl ProviderSettings {
         let turn = TurnConfig::from_table(table, source);
         let workspace = WorkspaceConfig::from_table(table, source);
         let memory = MemoryPromotionConfig::from_table(table, source);
+        let hooks = HooksConfig::from_table(table, source);
 
         let Some(provider) = table.get("provider").and_then(toml::Value::as_table) else {
             return Self {
@@ -843,6 +944,7 @@ impl ProviderSettings {
                 journal,
                 workspace,
                 memory,
+                hooks,
                 ..Self::default()
             };
         };
@@ -908,6 +1010,7 @@ impl ProviderSettings {
             journal,
             workspace,
             memory,
+            hooks,
         }
     }
 
@@ -977,6 +1080,7 @@ impl ProviderSettings {
         self.journal.merge(source.journal);
         self.workspace.merge(source.workspace);
         self.memory.merge(source.memory);
+        self.hooks.merge(source.hooks);
     }
 
     /// Render as canonical config.toml text (version header plus `[provider]`).
@@ -1130,6 +1234,21 @@ impl ProviderSettings {
             }
             if let Some(value) = promotion.per_turn_proposals {
                 let _ = writeln!(out, "per_turn_proposals = {value}");
+            }
+        }
+        for rule in &self.hooks.rules {
+            out.push_str("\n[[hooks]]\n");
+            if let Some(event) = &rule.event {
+                let _ = writeln!(out, "event = {}", quote_toml_string(event));
+            }
+            if let Some(command) = &rule.command {
+                let _ = writeln!(out, "command = {}", quote_toml_string(command));
+            }
+            if let Some(matcher) = &rule.matcher {
+                let _ = writeln!(out, "match = {}", quote_toml_string(matcher));
+            }
+            if let Some(timeout) = rule.timeout_ms {
+                let _ = writeln!(out, "timeout_ms = {timeout}");
             }
         }
         out
@@ -2375,6 +2494,14 @@ mod tests {
                 window_turns: Some(12),
                 per_turn_proposals: Some(2),
             },
+            hooks: super::HooksConfig {
+                rules: vec![super::HookRule {
+                    event: Some("tool_pre".to_string()),
+                    command: Some("python audit.py".to_string()),
+                    matcher: Some("bash".to_string()),
+                    timeout_ms: Some(2000),
+                }],
+            },
         };
         let parsed = settings(&original.to_toml_string());
         assert_eq!(parsed, original);
@@ -2474,6 +2601,48 @@ instruction_scope = \"repo\"
         ] {
             assert_eq!(settings(bad).turn.max_iterations, None, "{bad}");
         }
+    }
+
+    #[test]
+    fn hooks_rules_parse_concatenate_and_export_round_trip() {
+        let parsed = settings(
+            "[[hooks]]\nevent = \"tool_pre\"\ncommand = \"python audit.py\"\nmatch = \"bash\"\ntimeout_ms = 2000\n\n[[hooks]]\nevent = \"session_end\"\ncommand = \"pwsh -File notify.ps1\"\n",
+        );
+        assert_eq!(parsed.hooks.rules.len(), 2);
+        assert_eq!(parsed.hooks.rules[0].event.as_deref(), Some("tool_pre"));
+        assert_eq!(parsed.hooks.rules[0].matcher.as_deref(), Some("bash"));
+        assert_eq!(parsed.hooks.rules[0].timeout_ms, Some(2000));
+        assert_eq!(parsed.hooks.rules[1].event.as_deref(), Some("session_end"));
+        assert!(parsed.hooks.rules[1].matcher.is_none());
+        let exported = parsed.to_toml_string();
+        assert!(exported.contains("[[hooks]]"), "{exported}");
+        assert!(exported.contains("event = \"tool_pre\""), "{exported}");
+        assert!(exported.contains("match = \"bash\""), "{exported}");
+        let reparsed = settings(&exported);
+        assert_eq!(reparsed.hooks, parsed.hooks, "export reloads identically");
+
+        // Layers concatenate — both layers' rules install, project appended
+        // after user.
+        let mut merged = settings("[[hooks]]\nevent = \"turn_start\"\ncommand = \"one\"\n");
+        merged.merge(settings(
+            "[[hooks]]\nevent = \"turn_end\"\ncommand = \"two\"\n",
+        ));
+        assert_eq!(merged.hooks.rules.len(), 2);
+        assert_eq!(merged.hooks.rules[0].command.as_deref(), Some("one"));
+        assert_eq!(merged.hooks.rules[1].command.as_deref(), Some("two"));
+
+        // Defaults: no table means no rules — the face ships inert.
+        assert!(settings("").hooks.rules.is_empty());
+        // Bad entries are skipped whole: unknown event, empty command,
+        // non-table entry, unknown fields ignored without killing the rest.
+        let bad = settings(
+            "[[hooks]]\nevent = \"martian\"\ncommand = \"x\"\n\n[[hooks]]\nevent = \"tool_post\"\ncommand = \"\"\n\n[[hooks]]\nevent = \"tool_pre\"\ncommand = \"kept\"\n",
+        );
+        assert_eq!(bad.hooks.rules.len(), 1, "{bad:?}");
+        assert_eq!(bad.hooks.rules[0].command.as_deref(), Some("kept"));
+        // Zero timeout counts as unset, the same discipline as the numbers.
+        let zero = settings("[[hooks]]\nevent = \"tool_pre\"\ncommand = \"x\"\ntimeout_ms = 0\n");
+        assert_eq!(zero.hooks.rules[0].timeout_ms, None);
     }
 
     #[test]

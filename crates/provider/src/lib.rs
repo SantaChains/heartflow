@@ -10,9 +10,9 @@ pub use adapter::{AnthropicStreamClient, TransportClient};
 pub use cassette::{read_entries, CassetteClient, CassetteMode, RecordedEntry, CASSETTE_ENV};
 pub use config::{
     builtin_base_url, builtin_provider_names, config_file_paths, env_base_url_override,
-    load_merged_settings, set_config_override, CredentialSource, ProviderProfile, ProviderProtocol,
-    ProviderSelection, ProviderSettings, StatusConfig, SummaryConfig, TurnConfig, TurnSummaryMode,
-    CONFIG_VERSION,
+    load_merged_settings, set_config_override, CredentialSource, HookRule, ProviderProfile,
+    ProviderProtocol, ProviderSelection, ProviderSettings, StatusConfig, SummaryConfig, TurnConfig,
+    TurnSummaryMode, CONFIG_VERSION,
 };
 pub use load::{
     catalog_file_paths, catalog_write_path, default_catalog, load_catalog, persist_discovered,

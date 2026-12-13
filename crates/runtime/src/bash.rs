@@ -1147,7 +1147,12 @@ fn current_shell() -> (String, Vec<&'static str>) {
 /// `-NoLogo -NoProfile -Command`; nushell (W4) gets `-c` — it has no login
 /// mode (`-l` is not a nu flag) and emits UTF-8 natively, so it needs no
 /// encoding wrapper; everything else gets `-lc`.
-fn resolve_shell(explicit: Option<&str>, windows: bool) -> (String, Vec<&'static str>) {
+///
+/// Public so the §41 hook runner launches its commands through the same
+/// shell contract as the bash tool — one `HEARTFLOW_SHELL` semantics, never
+/// a second diverging copy.
+#[must_use]
+pub fn resolve_shell(explicit: Option<&str>, windows: bool) -> (String, Vec<&'static str>) {
     let program = match explicit.map(str::trim).filter(|shell| !shell.is_empty()) {
         Some(shell) => shell.to_string(),
         None if windows && exists_on_path("pwsh") => String::from("pwsh"),

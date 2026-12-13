@@ -1134,6 +1134,13 @@ async fn run_turn_interactive_in(
     let window = runtime.compaction().context_window_tokens;
     let mut turn = TurnRenderer::with_sink(state.clone(), sink, window);
     turn.phase_tick("Thinking");
+    // §41: the turn lifecycle fires from this single funnel so every host
+    // (REPL/TUI/docked/piped) emits the same events. The bus re-resolves the
+    // config once per turn — the same one-read-per-turn cost the journal and
+    // the promotion reminders already pay — so a hot-reloaded [hooks] table
+    // applies from the next turn.
+    let hooks = crate::hooks::HookBus::for_cwd(&crate::slash::cwd_dir());
+    hooks.turn_started(input_text);
 
     // D1.3 mission reminder: projected onto this turn by
     // [`arm_turn_context`] (§26 P1, one assembly for every host). The
@@ -1230,7 +1237,9 @@ async fn run_turn_interactive_in(
             // muted line, which read as the program going quiet.
             if let Some(notice) = budget_stop_notice(summary.stop) {
                 turn.write(&format!("{}\n", notice.with(turn.theme.error())));
+                hooks.budget_stopped(stop_kind(summary.stop));
             }
+            hooks.turn_finished(true, Some(stop_kind(summary.stop)), false);
             TurnOutcome {
                 ok: true,
                 tool_errors: count_tool_errors(&summary.tool_results),
@@ -1292,6 +1301,7 @@ async fn run_turn_interactive_in(
                     format!("· session saved to {}", path.display()).with(turn.theme.muted())
                 ));
             }
+            hooks.turn_finished(false, None, interrupted);
             return Ok(TurnOutcome {
                 ok: false,
                 tool_errors: 0,

@@ -5,6 +5,7 @@ mod core;
 mod dock;
 mod doctor;
 mod editor;
+mod hooks;
 mod interact;
 mod journal;
 mod keymap;
@@ -1263,7 +1264,8 @@ async fn run_repl(
     // source paths (G3 — small verbatim injections were invisible before).
     print_workspace_brief(lock_state(state).workspace_brief.as_ref(), &home_dir());
     // §41: the day file opens with the session's start line — model,
-    // transport and workspace, so the day reads as a session timeline.
+    // transport and workspace, so the day reads as a session timeline. The
+    // hook bus fires at the same burying point: one burial, two consumers.
     {
         let cwd = std::env::current_dir().unwrap_or_default();
         let settings = crate::journal::settings_for(&cwd);
@@ -1275,6 +1277,7 @@ async fn run_repl(
                 cwd.display()
             ),
         );
+        crate::hooks::HookBus::for_cwd(&cwd).session_started(selection.model(), &cwd);
     }
     // §35 P0: slash commands captured by the turn dock run between turns, one
     // per loop iteration, in the order they were typed; the loop drains the
@@ -1960,16 +1963,19 @@ async fn exit_with_resume_hint(state: &SessionShared, runtime: &AgentRuntime) {
         Ok(path) => {
             println!("session saved -> {}", path.display());
             println!("to resume this section: hf --resume=\"{}\"", path.display());
-            // §41: the day file closes with the session's exit line.
+            // §41: the day file closes with the session's exit line; the
+            // hook bus fires at the same burying point.
             let cwd = std::env::current_dir().unwrap_or_default();
             let settings = crate::journal::settings_for(&cwd);
             crate::journal::append_event(&settings, "session exited (saved)");
+            crate::hooks::HookBus::for_cwd(&cwd).session_ended(true, &cwd);
         }
         Err(error) => {
             println!("failed to save session: {error}");
             let cwd = std::env::current_dir().unwrap_or_default();
             let settings = crate::journal::settings_for(&cwd);
             crate::journal::append_event(&settings, "session exited (save failed)");
+            crate::hooks::HookBus::for_cwd(&cwd).session_ended(false, &cwd);
         }
     }
 }
@@ -2830,10 +2836,15 @@ pub(crate) fn build_runtime_with_mcp(
     // locks the same state for the shared read ledger; the debug tripwire
     // turns a nested lock into a loud panic instead of a silent hang).
     let web_access = std::sync::Arc::clone(&lock_state(state).web_access);
+    // §41: the lifecycle hook bus comes from the merged config layers; an
+    // unconfigured workspace installs no rules, and the empty bus spawns
+    // nothing. Rebuilt on every runtime build, so a hot-reloaded [hooks]
+    // table takes effect then.
+    let hooks = std::sync::Arc::new(crate::hooks::HookBus::for_cwd(&cwd));
     let runtime = ConversationRuntime::new(
         session,
         client,
-        AgentToolExecutor::new(mcp, questioner, web_access, todo, state.clone()),
+        AgentToolExecutor::new(mcp, questioner, web_access, todo, hooks, state.clone()),
         permission_policy_for_mode(mode, &mcp_read_only),
         system_prompt,
     )
@@ -3291,6 +3302,39 @@ mod tests {
             permission_policy_for_mode("full", &[]).mode_for("bash"),
             PermissionMode::Allow
         );
+    }
+
+    #[test]
+    fn hook_rules_never_enter_the_permission_decision_input() {
+        // §41 invariant (the §27 P4 family): hooks are an advisor bolted onto
+        // the executor — they fire after the policy has spoken, never shift a
+        // decision. The policy constructor takes a mode and read-only names
+        // only; this pins the resulting decisions for every mode so a future
+        // refactor that threads hooks into the policy input breaks here
+        // instead of silently. The executor-level half of the invariant (a
+        // policy-denied tool never runs, so its hooks never fire) lives in
+        // tool_exec's tests.
+        use super::permission_policy_for_mode;
+        use runtime::PermissionMode;
+        let expected_bash = [
+            ("read-only", PermissionMode::Deny),
+            ("plan", PermissionMode::Deny),
+            ("workspace-write", PermissionMode::Prompt),
+            ("full", PermissionMode::Allow),
+        ];
+        for (mode, expected) in expected_bash {
+            let policy = permission_policy_for_mode(mode, &[]);
+            assert_eq!(
+                policy.mode_for("read_file"),
+                PermissionMode::Allow,
+                "{mode}: reads stay allowed"
+            );
+            assert_eq!(
+                policy.mode_for("bash"),
+                expected,
+                "{mode}: bash is untouched by any hook configuration"
+            );
+        }
     }
 
     #[tokio::test]
