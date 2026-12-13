@@ -987,7 +987,9 @@ mod read_ledger_tests {
             command: Some(if cfg!(windows) {
                 "$host.ui.WriteErrorLine('blocked by audit'); exit 2".to_string()
             } else {
-                "echo blocked-by-audit >&2; exit 2".to_string()
+                // Quoted: the assertion below matches the spaced text, and an
+                // unquoted hyphenated literal fails it on unix (CI 2026-12-13).
+                "echo 'blocked by audit' >&2; exit 2".to_string()
             }),
             matcher: None,
             timeout_ms: None,
