@@ -1744,8 +1744,34 @@ mod tests {
     use super::{
         permission_kind_key, permission_options, run_acp_over, PermissionMemory, ProviderSelection,
     };
-    use crate::resolve_selection;
     use runtime::PermissionPromptDecision;
+
+    /// A selection pinned to the compiled-in catalog seed. The ambient
+    /// `resolve_selection(None, None)` made every harness test
+    /// machine-dependent: a runner without a user config falls to
+    /// env-anthropic, and `session_config_options` then declares only `web`
+    /// — the three-selector assertion saw `["web"]` and every dependabot PR
+    /// went red (CI 2026-12-10/12-11) while local machines with a config
+    /// profile stayed green. The 2026-12-10 placeholder-key patch fixed the
+    /// spawn half; this fixes the selection half. The seed ships in the
+    /// binary, so the declaration path (`provider_by_host` on
+    /// `api.deepseek.com`) is deterministic on any machine.
+    fn seeded_profile_selection() -> ProviderSelection {
+        ProviderSelection::Profile(provider::ProviderProfile {
+            protocol: provider::ProviderProtocol::OpenAi,
+            base_url: provider::builtin_base_url("deepseek")
+                .expect("deepseek seed ships in the binary")
+                .to_string(),
+            api_key: "hf-ci-placeholder".to_string(),
+            auth_token: None,
+            model: "deepseek-flash".to_string(),
+            max_tokens: 1024,
+            reasoning_effort: None,
+            context_window: None,
+            sampling: api::SamplingParams::default(),
+            credential_source: provider::CredentialSource::Inline,
+        })
+    }
 
     #[test]
     fn permission_options_offer_the_remember_choices() {
@@ -1838,7 +1864,7 @@ mod tests {
     /// cwd stays the process's own, so the parallel test suite is untouched.
     #[tokio::test(flavor = "current_thread")]
     async fn agent_answers_initialize_and_creates_a_session() {
-        let selection = resolve_selection(None, None).expect("provider resolution offline");
+        let selection = seeded_profile_selection();
         let (to_agent, mut from_agent) = spawn_agent(selection);
         let send = |to_agent: &mpsc::UnboundedSender<io::Result<String>>, message: Value| {
             let _ = to_agent.unbounded_send(Ok(message.to_string()));
@@ -1920,7 +1946,7 @@ mod tests {
     /// call involved (a real turn would fail with no provider).
     #[tokio::test(flavor = "current_thread")]
     async fn config_options_declared_and_applied_over_the_wire() {
-        let selection = resolve_selection(None, None).expect("provider resolution offline");
+        let selection = seeded_profile_selection();
         let (to_agent, mut from_agent) = spawn_agent(selection);
         let send = |to_agent: &mpsc::UnboundedSender<io::Result<String>>, message: Value| {
             let _ = to_agent.unbounded_send(Ok(message.to_string()));
@@ -2037,7 +2063,7 @@ mod tests {
     /// with no provider, so completing the turn proves the dispatch path).
     #[tokio::test(flavor = "current_thread")]
     async fn slash_prompt_dispatches_in_the_host_and_commands_are_announced() {
-        let selection = resolve_selection(None, None).expect("provider resolution offline");
+        let selection = seeded_profile_selection();
         let (to_agent, mut from_agent) = spawn_agent(selection);
         let send = |to_agent: &mpsc::UnboundedSender<io::Result<String>>, message: Value| {
             let _ = to_agent.unbounded_send(Ok(message.to_string()));
